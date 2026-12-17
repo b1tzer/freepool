@@ -31,3 +31,6 @@ MVP-DESIGN.md
 .vscode/
 
 dist/
+
+# TypeScript incremental build info
+*.tsbuildinfo
