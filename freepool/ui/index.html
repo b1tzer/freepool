@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FreePool 存储池</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #1c1e21; font-size: 15px; }
+  header { background: #1f2937; color: #fff; padding: 14px 16px; }
+  header h1 { margin: 0; font-size: 18px; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #9ca3af; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 12px; }
+  .tabs { display: flex; gap: 6px; margin: 4px 0 12px; flex-wrap: wrap; }
+  .tabs button { flex: 1; min-width: 70px; padding: 10px 6px; border: 1px solid #d1d5db; background: #fff; border-radius: 8px; font-size: 14px; cursor: pointer; }
+  .tabs button.on { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .card h2 { margin: 0 0 10px; font-size: 16px; }
+  .muted { color: #6b7280; font-size: 13px; }
+  .bar { height: 10px; background: #e5e7eb; border-radius: 5px; overflow: hidden; position: relative; }
+  .bar > i { display: block; height: 100%; background: #2563eb; }
+  .bar > em { position: absolute; top: 0; bottom: 0; width: 2px; background: #ef4444; }
+  .row { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid #f3f4f6; font-size: 14px; }
+  .row:last-child { border-bottom: none; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: #dcfce7; color: #166534; }
+  .badge.off { background: #fee2e2; color: #991b1b; }
+  .badge.warn { background: #fef3c7; color: #92400e; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+  th { color: #6b7280; font-weight: 600; font-size: 13px; }
+  .scroll { overflow-x: auto; }
+  button.act { padding: 6px 12px; border: 1px solid #d1d5db; background: #fff; border-radius: 6px; font-size: 13px; cursor: pointer; margin-right: 4px; }
+  button.act.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  button.act.danger { color: #dc2626; border-color: #fecaca; }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=text], input[type=password] { width: 100%; padding: 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 15px; }
+  .login { max-width: 420px; margin: 60px auto; }
+  .login h2 { margin-top: 0; }
+  .hidden { display: none !important; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #1f2937; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 14px; max-width: 90vw; display: none; z-index: 10; }
+  #prog { height: 8px; background: #e5e7eb; border-radius: 4px; overflow: hidden; margin-top: 8px; display: none; }
+  #prog > i { display: block; height: 100%; background: #2563eb; width: 0; }
+  #proginfo { font-size: 13px; color: #6b7280; margin-top: 6px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .topbar .muted { font-size: 12px; }
+  @media (max-width: 600px) { body { font-size: 14px; } th, td { padding: 6px 4px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>FreePool 存储池</h1>
+  <p>文件直传到存储后端，不经过本站服务器 · 小文件先装 U3，大文件进本地盘</p>
+</header>
+
+<div class="wrap">
+  <!-- 登录 -->
+  <div id="login" class="card login hidden">
+    <h2>登录</h2>
+    <p class="muted">输入 FreePool 的 API token（只存在本浏览器里，不会发给除本站以外的任何地方）。</p>
+    <input id="tokenInput" type="password" placeholder="API token" autocomplete="off">
+    <p style="margin:12px 0 0"><button class="act primary" id="loginBtn" style="width:100%;padding:10px">进入</button></p>
+    <p id="loginErr" class="muted" style="color:#dc2626"></p>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="app" class="hidden">
+    <div class="tabs">
+      <button data-tab="quota" class="on">存储总览</button>
+      <button data-tab="nodes">接入设备</button>
+      <button data-tab="files">文件管理</button>
+      <button data-tab="trash">回收站</button>
+    </div>
+    <div class="topbar"><span class="muted" id="statusLine"></span><span><button class="act" id="refreshBtn">刷新</button> <button class="act" id="logoutBtn">退出登录</button></span></div>
+
+    <section id="tab-quota" class="card">
+      <h2>存储总览</h2>
+      <div id="quotaList"><p class="muted">加载中…</p></div>
+      <p class="muted">红色竖线是 85% 停写线：用到这里就只读不写，不会自动扩容扣费。</p>
+    </section>
+
+    <section id="tab-nodes" class="card hidden">
+      <h2>接入设备（本地盘节点）</h2>
+      <div class="scroll"><table><thead><tr><th>节点</th><th>地址</th><th>状态</th><th>配额</th><th>磁盘剩余 / 总量</th><th>版本</th></tr></thead><tbody id="nodesBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table></div>
+      <p class="muted">每台节点各存完整文件，不切分；一台机器坏了只丢它上面那份文件，重要文件请另外备份。</p>
+    </section>
+
+    <section id="tab-files" class="card hidden">
+      <h2>文件管理</h2>
+      <p>
+        <input type="file" id="fileInput" style="display:none">
+        <button class="act primary" id="uploadBtn">选择文件上传</button>
+        <span class="muted">单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。</span>
+      </p>
+      <div id="prog"><i></i></div>
+      <div id="proginfo"></div>
+      <div class="scroll"><table><thead><tr><th>文件名</th><th>大小</th><th>后端</th><th>状态</th><th>时间</th><th>操作</th></tr></thead><tbody id="filesBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table></div>
+    </section>
+
+    <section id="tab-trash" class="card hidden">
+      <h2>回收站（保留 7 天）</h2>
+      <div class="scroll"><table><thead><tr><th>文件名</th><th>大小</th><th>后端</th><th>删除时间</th><th>操作</th></tr></thead><tbody id="trashBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table></div>
+      <p class="muted">删除只是软删除，远端文件保留 7 天，期间可以在这里恢复；到期后的真正清理需要手动确认执行。</p>
+    </section>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const TOKEN_KEY = "freepool_token";
+let token = localStorage.getItem(TOKEN_KEY) || "";
+
+function fmtSize(n) {
+  if (n == null) return "-";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v >= 100 || i === 0 ? v.toFixed(0) + " " + u[i] : v.toFixed(1) + " " + u[i];
+}
+function fmtTime(ts) {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" +
+    String(d.getDate()).padStart(2, "0") + " " +
+    String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+let toastTimer = null;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.style.display = "none", 3500);
+}
+
+async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({ "Authorization": "Bearer " + token }, opts.headers || {});
+  const r = await fetch(path, opts);
+  if (r.status === 401) { showLogin("Token 无效或已过期，请重新输入。"); throw new Error("unauthorized"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function showLogin(msg) {
+  token = ""; localStorage.removeItem(TOKEN_KEY);
+  $("app").classList.add("hidden");
+  $("login").classList.remove("hidden");
+  if (msg) $("loginErr").textContent = msg;
+}
+function showApp() {
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("loginErr").textContent = "";
+}
+
+// ---- 总览 ----
+async function loadQuota() {
+  const d = await api("/api/quota");
+  const el = $("quotaList");
+  if (!d.backends || !d.backends.length) { el.innerHTML = "<p class='muted'>没有配置后端。</p>"; return; }
+  el.innerHTML = d.backends.map(b => {
+    const pct = b.capacity_bytes ? Math.min(100, b.used_bytes / b.capacity_bytes * 100) : 0;
+    const stopPct = 85;
+    return `<div style="margin-bottom:14px">
+      <div class="row"><strong>${esc(b.name)}</strong><span class="muted">桶 ${esc(b.bucket)}</span></div>
+      <div class="bar"><i style="width:${pct}%"></i><em style="left:${stopPct}%"></em></div>
+      <div class="row"><span>已用 ${fmtSize(b.used_bytes)} / 总容量 ${fmtSize(b.capacity_bytes)}</span><span>有效剩余 ${fmtSize(b.effective_free_bytes)}</span></div>
+      <div class="row"><span class="muted">85% 停写线内可用 ${fmtSize(b.effective_capacity_bytes)}${b.reserved_bytes ? " · 已预留 " + fmtSize(b.reserved_bytes) : ""}</span>
+      <span>${b.write_allowed ? '<span class="badge">可写入</span>' : '<span class="badge warn">已停写</span>'}</span></div>
+    </div>`;
+  }).join("");
+}
+
+// ---- 节点 ----
+const NAME_MAP = { "arm64-1-142779": "titan", "gaia": "gaia", "sphinx": "sphinx" };
+async function loadNodes() {
+  const d = await api("/api/nodes");
+  const tb = $("nodesBody");
+  if (!d.nodes || !d.nodes.length) { tb.innerHTML = '<tr><td colspan="6" class="muted">没有节点数据。</td></tr>'; return; }
+  tb.innerHTML = d.nodes.map(n => {
+    const name = NAME_MAP[n.hostname] || n.hostname;
+    return `<tr><td><strong>${esc(name)}</strong><br><span class="muted">${esc(n.hostname)}</span></td>
+      <td>${esc(n.addr)}</td>
+      <td>${n.is_up ? '<span class="badge">在线</span>' : '<span class="badge off">离线</span>'}</td>
+      <td>${fmtSize(n.capacity_bytes)}</td>
+      <td>${fmtSize(n.data_available_bytes)} / ${fmtSize(n.data_total_bytes)}</td>
+      <td>${esc(n.version || "-")}</td></tr>`;
+  }).join("");
+}
+
+// ---- 文件 ----
+async function loadFiles() {
+  const d = await api("/api/files");
+  const tb = $("filesBody");
+  if (!d.files || !d.files.length) { tb.innerHTML = '<tr><td colspan="6" class="muted">还没有文件，先上传一个吧。</td></tr>'; return; }
+  tb.innerHTML = d.files.map(f => `<tr>
+    <td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
+    <td>${f.status === "completed" ? '<span class="badge">已完成</span>' : esc(f.status)}</td>
+    <td>${fmtTime(f.created_at)}</td>
+    <td><button class="act" data-dl="${esc(f.id)}">下载</button><button class="act danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">删除</button></td>
+  </tr>`).join("");
+  tb.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => downloadFile(b.getAttribute("data-dl")));
+  tb.querySelectorAll("[data-del]").forEach(b => b.onclick = () => deleteFile(b.getAttribute("data-del"), b.getAttribute("data-name")));
+}
+
+async function loadTrash() {
+  const d = await api("/api/files?trash=1");
+  const tb = $("trashBody");
+  if (!d.files || !d.files.length) { tb.innerHTML = '<tr><td colspan="5" class="muted">回收站是空的。</td></tr>'; return; }
+  tb.innerHTML = d.files.map(f => `<tr>
+    <td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
+    <td>${fmtTime(f.deleted_at)}</td>
+    <td><button class="act" data-res="${esc(f.id)}">恢复</button></td>
+  </tr>`).join("");
+  tb.querySelectorAll("[data-res]").forEach(b => b.onclick = () => restoreFile(b.getAttribute("data-res")));
+}
+
+async function downloadFile(id) {
+  try {
+    const d = await api("/api/download-url?id=" + encodeURIComponent(id));
+    window.open(d.url, "_blank");
+  } catch (e) { toast("下载失败：" + e.message); }
+}
+async function deleteFile(id, name) {
+  if (!confirm("删除「" + name + "」？只是放进回收站，7 天内可以恢复。")) return;
+  try {
+    await api("/api/files/" + encodeURIComponent(id), { method: "DELETE" });
+    toast("已放进回收站");
+    loadFiles();
+  } catch (e) { toast("删除失败：" + e.message); }
+}
+async function restoreFile(id) {
+  try {
+    await api("/api/files/" + encodeURIComponent(id) + "/restore", { method: "POST" });
+    toast("已恢复");
+    loadTrash(); loadFiles();
+  } catch (e) { toast("恢复失败：" + e.message); }
+}
+
+// ---- 上传：intent -> PUT 直传 -> complete ----
+function uploadFile(file) {
+  const MAX = 5 * 1024 * 1024 * 1024;
+  if (file.size > MAX) { toast("文件超过 5 GiB，网页暂不支持，请用 rclone 或 API 分片上传。"); return; }
+  if (file.size <= 0) { toast("空文件无法上传。"); return; }
+  const ctype = file.type || "application/octet-stream";
+  const prog = $("prog"), bar = prog.querySelector("i"), info = $("proginfo");
+  prog.style.display = "block"; bar.style.width = "0"; info.textContent = "正在申请上传…";
+  $("uploadBtn").disabled = true;
+  const done = msg => { $("uploadBtn").disabled = false; info.textContent = msg || ""; };
+
+  api("/api/upload-intent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: file.name, size: file.size, content_type: ctype })
+  }).then(intent => {
+    if (intent.dedup) { done("文件已存在，直接引用，不用重复上传。"); toast("去重：该文件已在库里"); return loadFiles(); }
+    info.textContent = "正在直传到 " + intent.backend + "…";
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", intent.upload_url);
+    xhr.setRequestHeader("Content-Type", ctype);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = Math.round(e.loaded / e.total * 100);
+        bar.style.width = pct + "%";
+        info.textContent = "正在直传到 " + intent.backend + "：" + pct + "%（" + fmtSize(e.loaded) + " / " + fmtSize(e.total) + "）";
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        done("上传失败，服务端返回 " + xhr.status);
+        toast("上传失败：HTTP " + xhr.status); return;
+      }
+      info.textContent = "正在确认…";
+      api("/api/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: intent.file_id })
+      }).then(() => {
+        bar.style.width = "100%";
+        done("上传完成，已存到 " + intent.backend + "。");
+        toast("上传完成"); loadFiles(); loadQuota();
+      }).catch(e => { done("确认失败：" + e.message); toast("确认失败：" + e.message); });
+    };
+    xhr.onerror = () => { done("上传失败：网络错误"); toast("上传失败：网络错误"); };
+    xhr.send(file);
+  }).catch(e => { done("申请上传失败：" + e.message); toast("申请上传失败：" + e.message); });
+}
+
+// ---- 标签页与启动 ----
+let currentTab = "quota";
+function switchTab(name) {
+  currentTab = name;
+  document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
+  ["quota", "nodes", "files", "trash"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== name));
+  refresh(false);
+}
+function refresh(showOk) {
+  const p = currentTab === "quota" ? loadQuota()
+    : currentTab === "nodes" ? loadNodes()
+    : currentTab === "files" ? loadFiles() : loadTrash();
+  p.then(() => { $("statusLine").textContent = "已更新 " + new Date().toLocaleTimeString(); })
+   .catch(e => { if (e.message !== "unauthorized") toast("加载失败：" + e.message); });
+}
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+$("refreshBtn").onclick = () => refresh(true);
+$("logoutBtn").onclick = () => showLogin();
+$("uploadBtn").onclick = () => $("fileInput").click();
+$("fileInput").addEventListener("change", e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) uploadFile(f);
+});
+$("loginBtn").onclick = async () => {
+  const t = $("tokenInput").value.trim();
+  if (!t) { $("loginErr").textContent = "请输入 token。"; return; }
+  token = t;
+  try {
+    await api("/api/quota");
+    localStorage.setItem(TOKEN_KEY, t);
+    $("tokenInput").value = "";
+    showApp(); refresh(false);
+  } catch (e) {
+    showLogin("Token 不对，请检查后重试。");
+  }
+};
+$("tokenInput").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
+
+if (token) { showApp(); refresh(false); } else { showLogin(); }
+</script>
+</body>
+</html>
