@@ -63,8 +63,8 @@ Drive-style storage. FreePool does the boring thing instead:
 │   ├── dav.go             # native WebDAV mount (v0.6.0): PROPFIND/PUT/GET/MOVE/COPY/LOCK/PROPPATCH
 │   ├── dav_test.go        # WebDAV tests (httptest + fake S3 backend)
 │   ├── nodes.go           # GET /api/nodes: polls pool-agents' /health
-│   ├── Dockerfile         # multi-stage build → ghcr.io/b1tzer/freepool
-│   └── ui/index.html      # management UI (single file, go:embed)
+│   ├── Dockerfile         # multi-stage build (node UI stage + Go) → ghcr.io/b1tzer/freepool
+│   └── ui/                # management UI (v0.7.0): Vite + React + TS + Tailwind + shadcn/ui; `npm run build` → dist, go:embed
 ├── pool-agent/            # minimal S3 store for one local disk (Go)
 │   ├── main.go            # config, quota, /health, startup disk scan
 │   ├── s3.go              # PUT/GET/HEAD/DELETE + multipart + ListObjectsV2
@@ -300,13 +300,17 @@ cookie.
 | `GET /api/settings` | All settings, secrets masked (`has_secret` + last 4 chars) |
 | `POST /api/settings` | Save settings (validated; cookie sessions need `X-CSRF-Token`; blank secret keeps the stored one) |
 
-The UI at `/` is a single-page Chinese management interface: login
-(GitHub / Google buttons or API token), quota overview with the
-write-stop line, node status, file upload/download/delete/restore
-with folder navigation, trash with per-file purge and empty-trash,
-an audit-log tab, and a settings tab (OAuth, allowlist, parameters).
-Browser upload is single-PUT only (≤ 5 GiB); larger files need
-rclone or API multipart upload.
+The UI at `/` is a single-page Chinese management interface (v0.7.0:
+Vite + React + TypeScript + Tailwind CSS + shadcn/ui, built to
+`freepool/ui/dist` and embedded in the binary; `npm run build` in
+`freepool/ui` is required before `go build`, the Dockerfile does it
+in a node stage): login (GitHub / Google buttons or API token), a
+sidebar with two sections — 存储 (概览：quota overview with the
+write-stop line + node status; 文件：upload/download/delete/restore
+with folder navigation, search and sorting; 回收站：per-file purge
+and empty-trash) and 系统 (审计日志 tab, 设置：OAuth, allowlist,
+parameters, WebDAV). Browser upload is single-PUT only (≤ 5 GiB);
+larger files need rclone or API multipart upload.
 
 ## Folders (v0.5.0, metadata-only)
 

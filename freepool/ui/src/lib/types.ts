@@ -1,0 +1,133 @@
+// API shapes (see freepool/handlers.go, freepool/auth.go, freepool/nodes.go).
+// Field names mirror the Go JSON tags exactly.
+
+export interface QuotaBackend {
+  name: string;
+  bucket: string;
+  capacity_bytes: number;
+  effective_capacity_bytes: number;
+  used_bytes: number;
+  reserved_bytes: number;
+  free_bytes: number;
+  effective_free_bytes: number;
+  write_allowed: boolean;
+}
+
+export interface QuotaResponse {
+  backends: QuotaBackend[];
+  write_stop_fraction: number;
+}
+
+export interface DiskNode {
+  id: string;
+  hostname: string;
+  addr: string;
+  is_up: boolean;
+  version: string;
+  zone: string;
+  capacity_bytes: number;
+  data_available_bytes: number;
+  data_total_bytes: number;
+  last_seen_secs_ago?: number | null;
+}
+
+export interface FileRow {
+  id: string;
+  name: string;
+  folder_id?: string;
+  size: number;
+  sha256?: string;
+  content_type: string;
+  backend: string;
+  bucket: string;
+  key: string;
+  status: string;
+  created_at: number;
+  version: number;
+  deleted_at?: number | null;
+}
+
+export interface FolderEntry {
+  id: string;
+  name: string;
+  count: number;
+  size: number;
+}
+
+export interface BreadcrumbItem {
+  id: string;
+  name: string;
+}
+
+export interface FolderView {
+  files: FileRow[];
+  folders: FolderEntry[];
+  folder_id: string;
+  breadcrumb: BreadcrumbItem[];
+  trash: boolean;
+}
+
+export interface TreeFolder {
+  id: string;
+  parent_id: string;
+  name: string;
+  path: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  ts: number;
+  action: string;
+  file_id?: string;
+  name?: string;
+  backend?: string;
+  key?: string;
+  detail?: string;
+  result: string;
+  error?: string;
+}
+
+export interface ProviderSettings {
+  enabled: boolean;
+  client_id: string;
+  has_secret: boolean;
+  secret_last4: string;
+}
+
+export interface WebdavSettings {
+  enabled: boolean;
+  username: string;
+  has_password: boolean;
+  password_last4: string;
+  backend: string;
+  relay_uploads: boolean;
+  max_upload_bytes: number;
+  lock_timeout_seconds: number;
+  max_depth: number;
+}
+
+export interface SettingsResponse {
+  github: ProviderSettings;
+  google: ProviderSettings;
+  allowlist: { github: string[]; google: string[] };
+  verify_on_complete: boolean;
+  write_stop_fraction: number;
+  trash_retention_days: number;
+  webdav: WebdavSettings;
+}
+
+export interface UploadIntent {
+  file_id: string;
+  backend: string;
+  bucket: string;
+  key: string;
+  upload_url?: string;
+  expires_in?: number;
+  expires_at?: number;
+  dedup?: boolean;
+}
+
+export interface AuthConfig {
+  github_enabled: boolean;
+  google_enabled: boolean;
+}
