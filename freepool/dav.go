@@ -25,6 +25,11 @@
 //   - Dead properties live in the dav_props table / Redis hash
 //     (Store.SetProp et al.), keyed by file id or folder id
 //     ("" = the root collection).
+//   - GET on a collection renders a plain HTML directory listing
+//     (v0.6.3): browsers speak GET, not PROPFIND, so opening /dav/
+//     in a browser used to hit 405 "GET on a collection is not
+//     supported". Folder links open the sub-collection, file links
+//     download through the normal GET flow (302 to presigned URL).
 //   - XML bodies are capped at 1 MiB and rejected when they
 //     contain <!DOCTYPE or <!ENTITY (XXE/entity-expansion guard;
 //     Go's encoding/xml never fetches external entities either).
@@ -39,6 +44,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -1252,7 +1258,9 @@ func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		return
 	}
 	if !t.isFile {
-		davError(w, http.StatusMethodNotAllowed, "GET on a collection is not supported")
+		// A collection has no bytes to download; browsers get a
+		// plain HTML listing instead of a 405 (v0.6.3).
+		davRenderCollection(w, t, head)
 		return
 	}
 	if head {
@@ -1283,6 +1291,71 @@ func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 	w.Header().Set("Location", url)
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusFound)
+}
+
+// davHumanSize formats a byte count for the HTML listing.
+func davHumanSize(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	f := float64(n)
+	i := -1
+	for f >= 1024 && i < len(units)-1 {
+		f /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", f, units[i])
+}
+
+// davRenderCollection renders a plain HTML directory listing for a
+// GET (or HEAD) on a collection (v0.6.3). Children come from
+// davChildren, so folders sort first, then files, each by name —
+// the same order PROPFIND returns. Names and hrefs are escaped for
+// the HTML context; hrefs themselves are already percent-escaped
+// by davHref. The listing is read-only navigation: it never
+// mutates anything and never exposes a backend URL.
+func davRenderCollection(w http.ResponseWriter, t *davTarget, head bool) {
+	children, err := davChildren(t)
+	if err != nil {
+		davError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if head {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	title := "FreePool WebDAV — " + t.vpath
+	var b strings.Builder
+	b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>" + html.EscapeString(title) + "</title></head><body>\n")
+	b.WriteString("<h1>" + html.EscapeString(title) + "</h1>\n")
+	b.WriteString("<p>WebDAV endpoint. Use a DAV client (rclone, Finder, Windows Explorer) to upload and manage files; the links below open folders or download files.</p>\n")
+	b.WriteString("<table><tr><th>Name</th><th>Size</th><th>Modified</th></tr>\n")
+	if segs := davPathSegments(t); len(segs) > 0 {
+		parent := davHref(davPrefix, segs[:len(segs)-1])
+		if !strings.HasSuffix(parent, "/") {
+			parent += "/"
+		}
+		b.WriteString("<tr><td><a href=\"" + html.EscapeString(parent) + "\">../</a></td><td>—</td><td></td></tr>\n")
+	}
+	for _, c := range children {
+		href := davHref(davPrefix, davPathSegments(c))
+		name := c.name
+		size := "—"
+		mod := ""
+		if c.isFile {
+			size = davHumanSize(c.file.Size)
+			mod = time.Unix(c.file.CreatedAt, 0).Format("2006-01-02 15:04")
+		} else {
+			href += "/"
+			name += "/"
+		}
+		b.WriteString("<tr><td><a href=\"" + html.EscapeString(href) + "\">" + html.EscapeString(name) + "</a></td><td>" + size + "</td><td>" + mod + "</td></tr>\n")
+	}
+	b.WriteString("</table>\n</body></html>\n")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, b.String())
 }
 
 // davParseRange parses a single "bytes=start-end" range. Suffix

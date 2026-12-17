@@ -439,6 +439,83 @@ func TestDavRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDavGetCollectionListing(t *testing.T) {
+	s, _ := setupDavTest(t)
+	_ = s
+	// Empty root: 200 HTML, no children yet.
+	rec := davReq(t, "GET", "/dav/", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET root collection: got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET root collection Content-Type %q, want text/html", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "FreePool WebDAV") {
+		t.Fatalf("listing missing title:\n%s", body)
+	}
+	// One folder + one file, then the listing shows both, folders first.
+	if rec := davReq(t, "MKCOL", "/dav/docs", "", nil); rec.Code != http.StatusCreated {
+		t.Fatalf("MKCOL: got %d", rec.Code)
+	}
+	if rec := davReq(t, "PUT", "/dav/docs/hello.txt", "hello dav", map[string]string{"Content-Type": "text/plain"}); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := davReq(t, "PUT", "/dav/top.txt", "top", nil); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT top: got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = davReq(t, "GET", "/dav/", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET root after uploads: got %d", rec.Code)
+	}
+	body = rec.Body.String()
+	for _, want := range []string{
+		`<a href="/dav/docs/">docs/</a>`,
+		`<a href="/dav/top.txt">top.txt</a>`,
+		"3 B", // "top" is 3 bytes
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("root listing missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Index(body, "docs/") > strings.Index(body, "top.txt") {
+		t.Fatalf("folders should list before files:\n%s", body)
+	}
+	// A name with HTML in it must be escaped, not executed.
+	if rec := davReq(t, "PUT", "/dav/<b>.txt", "x", nil); rec.Code != http.StatusCreated {
+		t.Fatalf("PUT html-ish name: got %d: %s", rec.Code, rec.Body.String())
+	}
+	body = davReq(t, "GET", "/dav/", "", nil).Body.String()
+	if strings.Contains(body, "<b>.txt</b>") || !strings.Contains(body, "&lt;b&gt;.txt") {
+		t.Fatalf("listing did not escape a file name:\n%s", body)
+	}
+	// Sub-collection: parent link, and the file inside.
+	rec = davReq(t, "GET", "/dav/docs/", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET sub-collection: got %d", rec.Code)
+	}
+	body = rec.Body.String()
+	for _, want := range []string{
+		`<a href="/dav/">../</a>`,
+		`<a href="/dav/docs/hello.txt">hello.txt</a>`,
+		"9 B",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("sub-collection listing missing %q:\n%s", want, body)
+		}
+	}
+	// HEAD on a collection: 200, no body.
+	rec = davReq(t, "HEAD", "/dav/", "", nil)
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("HEAD collection: got %d with %d body bytes", rec.Code, rec.Body.Len())
+	}
+	// GET on a file is still the download redirect, not a listing.
+	rec = davReq(t, "GET", "/dav/docs/hello.txt", "", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET file: got %d, want 302", rec.Code)
+	}
+}
+
 func TestDavChunkedUpload(t *testing.T) {
 	s, fake := setupDavTest(t)
 	_ = s
