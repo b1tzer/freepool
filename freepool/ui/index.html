@@ -69,6 +69,7 @@
       <button data-tab="nodes">接入设备</button>
       <button data-tab="files">文件管理</button>
       <button data-tab="trash">回收站</button>
+      <button data-tab="audit">审计日志</button>
     </div>
     <div class="topbar"><span class="muted" id="statusLine"></span><span><button class="act" id="refreshBtn">刷新</button> <button class="act" id="logoutBtn">退出登录</button></span></div>
 
@@ -91,6 +92,8 @@
         <button class="act primary" id="uploadBtn">选择文件上传</button>
         <span class="muted">单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。</span>
       </p>
+      <p><input type="text" id="folderInput" placeholder="文件夹（可选，如 照片/2026），留空则放根目录" autocomplete="off"></p>
+      <div id="crumbs" class="muted" style="margin:4px 0 8px"></div>
       <div id="prog"><i></i></div>
       <div id="proginfo"></div>
       <div class="scroll"><table><thead><tr><th>文件名</th><th>大小</th><th>后端</th><th>状态</th><th>时间</th><th>操作</th></tr></thead><tbody id="filesBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody></table></div>
@@ -98,8 +101,19 @@
 
     <section id="tab-trash" class="card hidden">
       <h2>回收站（保留 7 天）</h2>
+      <p><button class="act danger" id="purgeAllBtn">清空回收站</button>
+      <span class="muted">彻底删除会删掉远端文件，无法恢复。</span></p>
+      <div id="trashCrumbs" class="muted" style="margin:4px 0 8px"></div>
       <div class="scroll"><table><thead><tr><th>文件名</th><th>大小</th><th>后端</th><th>删除时间</th><th>操作</th></tr></thead><tbody id="trashBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table></div>
-      <p class="muted">删除只是软删除，远端文件保留 7 天，期间可以在这里恢复；到期后的真正清理需要手动确认执行。</p>
+      <p class="muted">删除只是软删除，远端文件保留 7 天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。</p>
+    </section>
+
+    <section id="tab-audit" class="card hidden">
+      <h2>审计日志</h2>
+      <p><input type="text" id="auditFilter" placeholder="按操作过滤，如 purge、delete、reconcile（留空看全部）" autocomplete="off">
+      <span style="display:inline-block;margin-top:8px"><button class="act" id="auditBtn">查询</button></span></p>
+      <div class="scroll"><table><thead><tr><th>时间</th><th>操作</th><th>文件</th><th>结果</th><th>详情</th></tr></thead><tbody id="auditBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table></div>
+      <p class="muted">记录上传、删除、彻底删除、恢复和对账；同一份日志还写在服务器的审计文件里。</p>
     </section>
   </div>
 </div>
@@ -194,31 +208,130 @@ async function loadNodes() {
   }).join("");
 }
 
-// ---- 文件 ----
+// ---- 文件（含逻辑目录） ----
+let currentPrefix = "";
+function renderCrumbs() {
+  const el = $("crumbs");
+  if (!currentPrefix) { el.innerHTML = "<strong>根目录</strong>"; return; }
+  const segs = currentPrefix.replace(/\/$/, "").split("/");
+  let html = '<a href="#" data-prefix="">根目录</a>';
+  let acc = "";
+  segs.forEach(s => {
+    acc += s + "/";
+    html += " / " + '<a href="#" data-prefix="' + esc(acc) + '">' + esc(s) + "</a>";
+  });
+  el.innerHTML = html;
+  el.querySelectorAll("[data-prefix]").forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    currentPrefix = a.getAttribute("data-prefix");
+    loadFiles();
+  });
+}
 async function loadFiles() {
-  const d = await api("/api/files");
+  const d = await api("/api/files?prefix=" + encodeURIComponent(currentPrefix));
+  renderCrumbs();
   const tb = $("filesBody");
-  if (!d.files || !d.files.length) { tb.innerHTML = '<tr><td colspan="6" class="muted">还没有文件，先上传一个吧。</td></tr>'; return; }
-  tb.innerHTML = d.files.map(f => `<tr>
-    <td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
+  let html = "";
+  (d.folders || []).forEach(f => {
+    html += `<tr><td><strong>${esc(f.name)}</strong> <span class="muted">文件夹 · ${f.count} 个文件</span></td>
+      <td>${fmtSize(f.size)}</td><td></td><td></td><td></td>
+      <td><button class="act" data-folder="${esc(currentPrefix + f.name + "/")}">打开</button></td></tr>`;
+  });
+  if ((!d.files || !d.files.length) && !(d.folders || []).length) {
+    tb.innerHTML = '<tr><td colspan="6" class="muted">这个目录是空的。</td></tr>';
+    return;
+  }
+  html += (d.files || []).map(f => {
+    const base = f.name.slice(currentPrefix.length);
+    return `<tr>
+    <td>${esc(base)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
     <td>${f.status === "completed" ? '<span class="badge">已完成</span>' : esc(f.status)}</td>
     <td>${fmtTime(f.created_at)}</td>
     <td><button class="act" data-dl="${esc(f.id)}">下载</button><button class="act danger" data-del="${esc(f.id)}" data-name="${esc(f.name)}">删除</button></td>
-  </tr>`).join("");
+  </tr>`;
+  }).join("");
+  tb.innerHTML = html;
+  tb.querySelectorAll("[data-folder]").forEach(b => b.onclick = () => { currentPrefix = b.getAttribute("data-folder"); loadFiles(); });
   tb.querySelectorAll("[data-dl]").forEach(b => b.onclick = () => downloadFile(b.getAttribute("data-dl")));
   tb.querySelectorAll("[data-del]").forEach(b => b.onclick = () => deleteFile(b.getAttribute("data-del"), b.getAttribute("data-name")));
 }
 
+let currentTrashPrefix = "";
+function renderTrashCrumbs() {
+  const el = $("trashCrumbs");
+  if (!currentTrashPrefix) { el.innerHTML = "<strong>根目录</strong>"; return; }
+  const segs = currentTrashPrefix.replace(/\/$/, "").split("/");
+  let html = '<a href="#" data-prefix="">根目录</a>';
+  let acc = "";
+  segs.forEach(s => {
+    acc += s + "/";
+    html += " / " + '<a href="#" data-prefix="' + esc(acc) + '">' + esc(s) + "</a>";
+  });
+  el.innerHTML = html;
+  el.querySelectorAll("[data-prefix]").forEach(a => a.onclick = ev => {
+    ev.preventDefault();
+    currentTrashPrefix = a.getAttribute("data-prefix");
+    loadTrash();
+  });
+}
 async function loadTrash() {
-  const d = await api("/api/files?trash=1");
+  const d = await api("/api/files?trash=1&prefix=" + encodeURIComponent(currentTrashPrefix));
+  renderTrashCrumbs();
   const tb = $("trashBody");
-  if (!d.files || !d.files.length) { tb.innerHTML = '<tr><td colspan="5" class="muted">回收站是空的。</td></tr>'; return; }
-  tb.innerHTML = d.files.map(f => `<tr>
-    <td>${esc(f.name)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
+  let html = "";
+  (d.folders || []).forEach(f => {
+    html += `<tr><td><strong>${esc(f.name)}</strong> <span class="muted">文件夹 · ${f.count} 个文件</span></td>
+      <td>${fmtSize(f.size)}</td><td></td><td></td>
+      <td><button class="act" data-tfolder="${esc(currentTrashPrefix + f.name + "/")}">打开</button></td></tr>`;
+  });
+  if ((!d.files || !d.files.length) && !(d.folders || []).length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted">回收站是空的。</td></tr>';
+    return;
+  }
+  html += (d.files || []).map(f => {
+    const base = f.name.slice(currentTrashPrefix.length);
+    return `<tr>
+    <td>${esc(base)}</td><td>${fmtSize(f.size)}</td><td>${esc(f.backend)}</td>
     <td>${fmtTime(f.deleted_at)}</td>
-    <td><button class="act" data-res="${esc(f.id)}">恢复</button></td>
-  </tr>`).join("");
+    <td><button class="act" data-res="${esc(f.id)}">恢复</button><button class="act danger" data-purge="${esc(f.id)}" data-name="${esc(f.name)}">彻底删除</button></td>
+  </tr>`;
+  }).join("");
+  tb.innerHTML = html;
+  tb.querySelectorAll("[data-tfolder]").forEach(b => b.onclick = () => { currentTrashPrefix = b.getAttribute("data-tfolder"); loadTrash(); });
   tb.querySelectorAll("[data-res]").forEach(b => b.onclick = () => restoreFile(b.getAttribute("data-res")));
+  tb.querySelectorAll("[data-purge]").forEach(b => b.onclick = () => purgeFile(b.getAttribute("data-purge"), b.getAttribute("data-name")));
+}
+
+async function purgeFile(id, name) {
+  if (!confirm("彻底删除「" + name + "」？远端文件也会删掉，无法恢复。")) return;
+  try {
+    await api("/api/files/" + encodeURIComponent(id) + "/purge", { method: "POST" });
+    toast("已彻底删除");
+    loadTrash();
+  } catch (e) { toast("彻底删除失败：" + e.message); }
+}
+async function purgeAllFiles() {
+  if (!confirm("清空回收站？所有回收站文件都会被彻底删除，无法恢复。")) return;
+  try {
+    const d = await api("/api/files/purge-all", { method: "POST" });
+    const ok = (d.purged || []).length, bad = (d.failed || []).length;
+    toast("清空完成：删掉 " + ok + " 个" + (bad ? "，失败 " + bad + " 个" : ""));
+    loadTrash();
+  } catch (e) { toast("清空失败：" + e.message); }
+}
+
+// ---- 审计日志 ----
+async function loadAudit() {
+  const action = $("auditFilter").value.trim();
+  const q = action ? "&action=" + encodeURIComponent(action) : "";
+  const d = await api("/api/audit?limit=100" + q);
+  const tb = $("auditBody");
+  if (!d.entries || !d.entries.length) { tb.innerHTML = '<tr><td colspan="5" class="muted">没有审计记录。</td></tr>'; return; }
+  tb.innerHTML = d.entries.map(e => `<tr>
+    <td>${fmtTime(e.ts)}</td><td>${esc(e.action)}</td><td>${esc(e.name || e.file_id || "-")}</td>
+    <td>${e.result === "ok" ? '<span class="badge">成功</span>' : '<span class="badge off">失败</span>'}</td>
+    <td class="muted">${esc(e.error || e.detail || "")}</td>
+  </tr>`).join("");
 }
 
 async function downloadFile(id) {
@@ -253,11 +366,15 @@ function uploadFile(file) {
   prog.style.display = "block"; bar.style.width = "0"; info.textContent = "正在申请上传…";
   $("uploadBtn").disabled = true;
   const done = msg => { $("uploadBtn").disabled = false; info.textContent = msg || ""; };
+  // 文件夹前缀：输入框优先，否则用当前浏览的目录。
+  let folder = $("folderInput").value.trim().replace(/^\/+|\/+$/g, "");
+  if (!folder) folder = currentPrefix.replace(/\/$/, "");
+  const name = folder ? folder + "/" + file.name : file.name;
 
   api("/api/upload-intent", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: file.name, size: file.size, content_type: ctype })
+    body: JSON.stringify({ name: name, size: file.size, content_type: ctype })
   }).then(intent => {
     if (intent.dedup) { done("文件已存在，直接引用，不用重复上传。"); toast("去重：该文件已在库里"); return loadFiles(); }
     info.textContent = "正在直传到 " + intent.backend + "…";
@@ -297,19 +414,23 @@ let currentTab = "quota";
 function switchTab(name) {
   currentTab = name;
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
-  ["quota", "nodes", "files", "trash"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== name));
+  ["quota", "nodes", "files", "trash", "audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== name));
   refresh(false);
 }
 function refresh(showOk) {
   const p = currentTab === "quota" ? loadQuota()
     : currentTab === "nodes" ? loadNodes()
-    : currentTab === "files" ? loadFiles() : loadTrash();
+    : currentTab === "files" ? loadFiles()
+    : currentTab === "trash" ? loadTrash() : loadAudit();
   p.then(() => { $("statusLine").textContent = "已更新 " + new Date().toLocaleTimeString(); })
    .catch(e => { if (e.message !== "unauthorized") toast("加载失败：" + e.message); });
 }
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 $("refreshBtn").onclick = () => refresh(true);
 $("logoutBtn").onclick = () => showLogin();
+$("purgeAllBtn").onclick = () => purgeAllFiles();
+$("auditBtn").onclick = () => loadAudit();
+$("auditFilter").addEventListener("keydown", e => { if (e.key === "Enter") loadAudit(); });
 $("uploadBtn").onclick = () => $("fileInput").click();
 $("fileInput").addEventListener("change", e => {
   const f = e.target.files[0];

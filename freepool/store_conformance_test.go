@@ -51,8 +51,8 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		if err != nil || used != 0 || reserved != 100 {
 			t.Fatalf("after intent: used=%d reserved=%d err=%v (want 0, 100)", used, reserved, err)
 		}
-		if err := s.CompleteFile("c1-f1"); err != nil {
-			t.Fatalf("CompleteFile: %v", err)
+		if applied, err := s.CompleteFile("c1-f1"); err != nil || !applied {
+			t.Fatalf("CompleteFile: applied=%v err=%v", applied, err)
 		}
 		used, reserved, err = s.BackendUsage("c1")
 		if err != nil || used != 100 || reserved != 0 {
@@ -62,9 +62,10 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		if err != nil || f.Status != "completed" || f.ExpiresAt != nil {
 			t.Fatalf("GetFile after complete: %+v err %v", f, err)
 		}
-		// Completing twice is a no-op success (the handler relies on it).
-		if err := s.CompleteFile("c1-f1"); err != nil {
-			t.Fatalf("second CompleteFile: %v", err)
+		// Completing twice is a no-op success (the handler relies on it):
+		// applied=false, err=nil, and the handler re-reads "completed".
+		if applied, err := s.CompleteFile("c1-f1"); err != nil || applied {
+			t.Fatalf("second CompleteFile: applied=%v err=%v (want false, nil)", applied, err)
 		}
 		used, _, _ = s.BackendUsage("c1")
 		if used != 100 {
@@ -304,6 +305,96 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if used, reserved, _ := s.BackendUsage("c8"); used != 100 || reserved != 50 {
 			t.Fatalf("usage after recount: used=%d reserved=%d (want 100, 50)", used, reserved)
+		}
+	})
+
+	t.Run("PurgeAndAudit", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c9", Endpoint: "https://c9.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c9-f1", "c9", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		// Soft-deleting an initiated file is a wrong-state error.
+		if err := s.CreateFile(newFile("c9-f2", "c9", 50, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.SoftDelete("c9-f2", now); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("SoftDelete initiated: got %v, want ErrWrongState", err)
+		}
+		// Claim, then a second claim loses, then unclaim restores.
+		if _, err := s.ClaimForPurge("c9-f1"); err != nil {
+			// c9-f1 is completed, not deleted yet: claiming must fail.
+			if !errors.Is(err, ErrWrongState) {
+				t.Fatalf("ClaimForPurge completed: got %v, want ErrWrongState", err)
+			}
+		} else {
+			t.Fatalf("ClaimForPurge completed: should have failed")
+		}
+		if err := s.SoftDelete("c9-f1", now); err != nil {
+			t.Fatalf("SoftDelete: %v", err)
+		}
+		rec, err := s.ClaimForPurge("c9-f1")
+		if err != nil || rec == nil || rec.ID != "c9-f1" {
+			t.Fatalf("ClaimForPurge: rec=%+v err=%v", rec, err)
+		}
+		if _, err := s.ClaimForPurge("c9-f1"); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("second ClaimForPurge: got %v, want ErrWrongState", err)
+		}
+		// Restoring a purging row loses; unclaiming brings it back.
+		if err := s.Restore("c9-f1"); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("Restore purging: got %v, want ErrWrongState", err)
+		}
+		if err := s.UnclaimPurge("c9-f1"); err != nil {
+			t.Fatalf("UnclaimPurge: %v", err)
+		}
+		if f, err := s.GetFile("c9-f1"); err != nil || f.Status != "deleted" {
+			t.Fatalf("after unclaim: %+v err %v", f, err)
+		}
+		// Claim again and finish: row gone, audit entry recorded.
+		if _, err := s.ClaimForPurge("c9-f1"); err != nil {
+			t.Fatalf("re-claim: %v", err)
+		}
+		audit := AuditEntry{Ts: now, Action: "purge", FileID: "c9-f1", Name: "f-c9-f1",
+			Backend: "c9", ObjKey: "k/c9-f1", Result: "ok", Detail: `{"size":100}`}
+		if err := s.FinishPurge("c9-f1", audit); err != nil {
+			t.Fatalf("FinishPurge: %v", err)
+		}
+		if _, err := s.GetFile("c9-f1"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("purged row should be gone, got %v", err)
+		}
+		if _, err := s.ClaimForPurge("c9-f1"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("claim purged row: got %v, want ErrNotFound", err)
+		}
+		// Audit round-trip: append two more entries, filter by action.
+		if err := s.AppendAudit(AuditEntry{Ts: now, Action: "delete", FileID: "c9-f2", Result: "ok"}); err != nil {
+			t.Fatalf("AppendAudit: %v", err)
+		}
+		if err := s.AppendAudit(AuditEntry{Ts: now, Action: "purge", FileID: "c9-f2", Result: "failed", Error: "boom"}); err != nil {
+			t.Fatalf("AppendAudit: %v", err)
+		}
+		all, err := s.ListAudit(10, "")
+		if err != nil || len(all) < 3 {
+			t.Fatalf("ListAudit all: %d entries, err %v", len(all), err)
+		}
+		purges, err := s.ListAudit(10, "purge")
+		if err != nil || len(purges) != 2 {
+			t.Fatalf("ListAudit purge: %d entries, err %v (want 2)", len(purges), err)
+		}
+		if purges[0].Result != "failed" || purges[0].Error != "boom" {
+			t.Fatalf("newest purge entry wrong: %+v", purges[0])
+		}
+		// ListBackendFiles covers all object-bearing statuses.
+		rows, err := s.ListBackendFiles("c9")
+		if err != nil {
+			t.Fatalf("ListBackendFiles: %v", err)
+		}
+		ids := map[string]bool{}
+		for _, r := range rows {
+			ids[r.ID] = true
+		}
+		if !ids["c9-f2"] || ids["c9-f1"] {
+			t.Fatalf("ListBackendFiles: got %v, want [c9-f2] only", ids)
 		}
 	})
 

@@ -46,7 +46,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const version = "pool-agent 1.0.0"
+const version = "pool-agent 1.1.0"
 
 const (
 	xattrETag = "user.pool.etag"

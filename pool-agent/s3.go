@@ -2,9 +2,10 @@ package main
 
 // S3 object handlers for the pool agent: PUT/GET/HEAD/DELETE object
 // plus the multipart upload flow (CreateMultipartUpload, UploadPart,
-// CompleteMultipartUpload, AbortMultipartUpload). List operations are
-// intentionally not implemented — FreePool lists from its SQLite
-// metadata, never from a backend.
+// CompleteMultipartUpload, AbortMultipartUpload) and ListObjectsV2
+// (added 2026-12-17 so FreePool's /api/reconcile can enumerate a
+// backend and find orphan objects; FreePool's file list still comes
+// from its metadata store, never from a backend).
 //
 // Every object is one complete file on disk: the object key maps to
 // exactly one file under the pool directory (ETag and Content-Type in
@@ -23,8 +24,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func writeS3Error(w http.ResponseWriter, status int, code, message string) {
@@ -141,6 +144,8 @@ func (s *server) handleS3(w http.ResponseWriter, r *http.Request) {
 		s.handleAbortMultipart(w, r, bucket, key)
 	case r.Method == http.MethodPut:
 		s.handlePutObject(w, r, bucket, key)
+	case r.Method == http.MethodGet && key == "":
+		s.handleListObjects(w, r, bucket)
 	case r.Method == http.MethodGet && key != "":
 		s.handleGetObject(w, r, bucket, key, false)
 	case r.Method == http.MethodHead && key != "":
@@ -664,4 +669,130 @@ func (s *server) handleAbortMultipart(w http.ResponseWriter, r *http.Request, bu
 	}
 	os.RemoveAll(dir)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- ListObjectsV2 ---
+
+type listObject struct {
+	Key          string `xml:"Key"`
+	Size         int64  `xml:"Size"`
+	LastModified string `xml:"LastModified"`
+}
+
+type listBucketResult struct {
+	XMLName               xml.Name     `xml:"ListBucketResult"`
+	XMLNS                 string       `xml:"xmlns,attr"`
+	Name                  string       `xml:"Name"`
+	Prefix                string       `xml:"Prefix"`
+	KeyCount              int          `xml:"KeyCount"`
+	MaxKeys               int          `xml:"MaxKeys"`
+	IsTruncated           bool         `xml:"IsTruncated"`
+	NextContinuationToken string       `xml:"NextContinuationToken,omitempty"`
+	Contents              []listObject `xml:"Contents"`
+}
+
+// handleListObjects serves GET /<bucket>?list-type=2 (ListObjectsV2).
+// It walks the pool directory and returns the object keys as stored
+// (relative paths with "/" separators, exactly the form FreePool
+// records in its metadata). The multipart staging dir (.uploads),
+// temp files (.tmp-*) and hidden files are excluded, same rule as
+// initUsed. Continuation-token is the last key of the previous page;
+// pagination is lexicographic by key.
+func (s *server) handleListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
+	if err := s.verifyAuth(r); err != nil {
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", err.Error())
+		return
+	}
+	q := r.URL.Query()
+	if lt := q.Get("list-type"); lt != "" && lt != "2" {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "only list-type=2 is supported")
+		return
+	}
+	prefix := q.Get("prefix")
+	maxKeys := 1000
+	if v := q.Get("max-keys"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "bad max-keys")
+			return
+		}
+		if n > 1000 {
+			n = 1000
+		}
+		maxKeys = n
+	}
+	token := q.Get("continuation-token")
+
+	type entry struct {
+		key string
+		size int64
+		mod  time.Time
+	}
+	var entries []entry
+	err := filepath.WalkDir(s.cfg.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".uploads" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if strings.HasPrefix(name, ".tmp-") || strings.HasPrefix(name, ".") {
+			return nil
+		}
+		rel, err := filepath.Rel(s.cfg.dir, path)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry{key: key, size: info.Size(), mod: info.ModTime()})
+		return nil
+	})
+	if err != nil {
+		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	start := 0
+	if token != "" {
+		// First key strictly greater than the token.
+		start = sort.Search(len(entries), func(i int) bool { return entries[i].key > token })
+	}
+	end := start + maxKeys
+	truncated := false
+	var nextToken string
+	if end < len(entries) {
+		truncated = true
+		nextToken = entries[end-1].key
+	} else {
+		end = len(entries)
+	}
+	page := entries[start:end]
+	contents := make([]listObject, 0, len(page))
+	for _, e := range page {
+		contents = append(contents, listObject{
+			Key: e.key, Size: e.size,
+			LastModified: e.mod.UTC().Format(time.RFC3339),
+		})
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	out, _ := xml.Marshal(listBucketResult{
+		XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/",
+		Name: bucket, Prefix: prefix, KeyCount: len(contents),
+		MaxKeys: maxKeys, IsTruncated: truncated,
+		NextContinuationToken: nextToken, Contents: contents,
+	})
+	w.Write([]byte(xml.Header))
+	w.Write(out)
 }

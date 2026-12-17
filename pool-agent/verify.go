@@ -142,6 +142,40 @@ func hasRawQueryParam(raw, name string) bool {
 	return false
 }
 
+// canonicalQueryEncode renders a raw query string the way AWS
+// canonicalizes it for Authorization-header signatures: parameters
+// sorted by name, each as name=value with names and values
+// percent-encoded (RFC 3986 unreserved set). This matches FreePool's
+// signedRequest (and boto3), so a continuation-token like "fid/name"
+// signs identically on both sides. It must NOT be used for presigned
+// URLs: those are canonicalized from already-encoded values by the
+// signer, so verifyPresigned keeps the verbatim form.
+func canonicalQueryEncode(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	type kv struct {
+		k, v string
+	}
+	var kvs []kv
+	for _, p := range strings.Split(raw, "&") {
+		if p == "" {
+			continue
+		}
+		if i := strings.Index(p, "="); i >= 0 {
+			kvs = append(kvs, kv{p[:i], p[i+1:]})
+		} else {
+			kvs = append(kvs, kv{p, ""})
+		}
+	}
+	sort.SliceStable(kvs, func(i, j int) bool { return kvs[i].k < kvs[j].k })
+	var out []string
+	for _, p := range kvs {
+		out = append(out, encodeComponent(p.k)+"="+encodeComponent(p.v))
+	}
+	return strings.Join(out, "&")
+}
+
 func buildCanonicalRequest(method, uri, query string, headers map[string]string, payloadHash string) string {
 	names := make([]string, 0, len(headers))
 	for k := range headers {
@@ -302,7 +336,10 @@ func (s *server) verifyHeaderAuth(r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	query := canonicalQueryRaw(r.URL.RawQuery, "")
+	// Header-auth signatures canonicalize the query AWS-style
+	// (percent-encoded); presigned URLs do not (see
+	// canonicalQueryEncode).
+	query := canonicalQueryEncode(r.URL.RawQuery)
 	canonical := buildCanonicalRequest(r.Method, r.URL.EscapedPath(), query, headers, payloadHash)
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
 	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex([]byte(canonical))

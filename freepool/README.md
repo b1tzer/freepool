@@ -35,7 +35,7 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 
 方言差异只有三处：占位符（Postgres 用 `$1..$n`）、建表 DDL、upsert（SQLite `INSERT OR REPLACE`、MySQL `ON DUPLICATE KEY UPDATE`、Postgres `ON CONFLICT`）。MySQL/Postgres 的 backends 表多一列 `ord`，用来保住 backends.json 的顺序（SQLite 靠 rowid，其他库没有 rowid）。
 
-Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序列表、`fp:file:<id>` hash、`fp:files:all` / `fp:files:trash` / `fp:intents` 三个 sorted set、`fp:hash:<sha256>:<size>` 去重索引、`fp:used:<backend>` / `fp:reserved:<backend>` 计数器。状态迁移（完成、过期、软删除、恢复）都走 Lua 脚本，保证文件行和计数器原子更新；`/api/reconcile` 会全量扫描重算计数器，自愈漂移。注意一个和 SQL 的细微差别：SQL 的 reserved 是“当前仍未过期”的意图，Redis 计数器是从创建数到终态的，意图过期到下次 reconcile 之间 reserved 会偏高一点（只会保守地挡写入，不会多分配），reconcile 后即一致。
+Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序列表、`fp:file:<id>` hash、`fp:files:all` / `fp:files:trash` / `fp:intents` 三个 sorted set、`fp:hash:<sha256>:<size>` 去重索引、`fp:used:<backend>` / `fp:reserved:<backend>` 计数器、`fp:audit` 列表（审计日志，最新在前，保留最近 10000 条）+ `fp:audit:seq` 序号。状态迁移（完成、过期、软删除、恢复、purge 抢占/完成）都走 Lua 脚本，保证文件行和计数器原子更新；`/api/reconcile` 会全量扫描重算计数器，自愈漂移。注意一个和 SQL 的细微差别：SQL 的 reserved 是“当前仍未过期”的意图，Redis 计数器是从创建数到终态的，意图过期到下次 reconcile 之间 reserved 会偏高一点（只会保守地挡写入，不会多分配），reconcile 后即一致。SQL 侧的审计在 `audit_log` 表里（三个方言的 DDL 各自建表，现有库启动时自动建）。
 
 换存储的迁移：v0.1.0 没有内置 `migrate` 子命令。空库切换直接改环境变量重启就行；已有数据的实例要切换，需要把旧库的记录搬过去（两个实现是同一个 `Store` 接口，复制就是 ListBackends/ListFiles/GetFile 读出来、SaveBackends/CreateFile 写进去），否则新库是空的，旧文件会变成桶里的孤儿对象（文件本身还在，但 FreePool 看不到）。
 
@@ -63,7 +63,9 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## API
 
-和 Python 版一致：`GET /api/health`、`GET /api/quota`、`GET /api/files`、`GET /api/download?id=`（302 到预签名 GET）、`POST /api/upload-intent`（带 sha256 时去重）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除）、`POST /api/files/<id>/restore`、`POST /api/reconcile`（过期意图标记、回收站候选列出，不自动删桶）。
+和 Python 版一致：`GET /api/health`、`GET /api/quota`、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?prefix=目录/` 看一个逻辑目录并返回 `folders` 聚合）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，名字可带 `/` 目录路径）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、超 7 天回收站按安全顺序清理、孤儿对象只上报不自动删；旧字段 `trash_ready_for_physical_delete` 已取消）。
+
+审计：所有变更写 `audit_log`（库）+ `FREEPOOL_AUDIT_FILE`（默认 `/srv/freepool/audit.log`，0600，JSON-lines），只记 key 名/对象 key、不记密钥值。并发：状态迁移全是条件更新（见 `store.go`），`concurrency_test.go` 覆盖 10 并发 purge 恰好 1 个赢、purge 对恢复恰好一个赢、complete 对软删除终态唯一且用量账一致。
 
 ## 实测
 

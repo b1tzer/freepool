@@ -36,6 +36,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -325,11 +326,14 @@ end
 return 1
 `)
 
-// Returns 1 = created, 2 = already completed, 0 = not found.
+// Returns 1 = created, 2 = already completed, 3 = wrong state
+// (deleted/expired/purging — only initiated/multipart may complete),
+// 0 = not found.
 var completeFileScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
 if status == 'completed' then return 2 end
+if status ~= 'initiated' and status ~= 'multipart' then return 3 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local size = redis.call('HGET', KEYS[1], 'size')
 local sha = redis.call('HGET', KEYS[1], 'sha256')
@@ -358,24 +362,24 @@ redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
 return 1
 `)
 
-// Returns 1 = trashed, 2 = already deleted, 0 = not found.
+// Returns 1 = trashed, 2 = already deleted, 3 = wrong state (only
+// completed files may be soft-deleted; initiated/multipart intents
+// are expired by reconcile, not trashed), 0 = not found.
 var softDeleteScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
 if status == 'deleted' then return 2 end
+if status ~= 'completed' then return 3 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local size = redis.call('HGET', KEYS[1], 'size')
 local sha = redis.call('HGET', KEYS[1], 'sha256')
 redis.call('HSET', KEYS[1], 'status', 'deleted', 'deleted_at', ARGV[2])
 redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
-if status == 'completed' then
-  redis.call('INCRBY', 'fp:used:' .. backend, -tonumber(size))
-  if sha and sha ~= '' then
-    redis.call('DEL', 'fp:hash:' .. sha .. ':' .. size)
-  end
-elseif status == 'initiated' or status == 'multipart' then
-  redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
-  redis.call('ZREM', KEYS[3], ARGV[1])
+-- Only completed files reach here (other states return 3 above),
+-- so only the used counter and the dedup index move.
+redis.call('INCRBY', 'fp:used:' .. backend, -tonumber(size))
+if sha and sha ~= '' then
+  redis.call('DEL', 'fp:hash:' .. sha .. ':' .. size)
 end
 return 1
 `)
@@ -395,6 +399,33 @@ redis.call('INCRBY', 'fp:used:' .. backend, size)
 if sha and sha ~= '' then
   redis.call('SET', 'fp:hash:' .. sha .. ':' .. size, ARGV[1])
 end
+return 1
+`)
+
+// claimPurgeScript atomically moves deleted -> purging.
+// Returns 1 = claimed, 2 = already purging (another purge in
+// flight), 3 = wrong state, 0 = not found.
+var claimPurgeScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status == 'purging' then return 2 end
+if status ~= 'deleted' then return 3 end
+redis.call('HSET', KEYS[1], 'status', 'purging')
+return 1
+`)
+
+// finishPurgeScript deletes a purging row and appends the audit
+// entry (ARGV[1], a JSON string built by the caller) in one atomic
+// step. Returns 1 = purged, 0 = row not in purging state.
+var finishPurgeScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'purging' then return 0 end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
+redis.call('ZREM', KEYS[4], ARGV[2])
+redis.call('LPUSH', KEYS[5], ARGV[1])
+redis.call('LTRIM', KEYS[5], 0, 9999)
 return 1
 `)
 
@@ -419,17 +450,21 @@ func (s *redisStore) CreateFile(f *fileRecord) error {
 	return err
 }
 
-func (s *redisStore) CompleteFile(id string) error {
+func (s *redisStore) CompleteFile(id string) (bool, error) {
 	ctx := context.Background()
 	res, err := completeFileScript.Run(ctx, s.client,
 		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if res == 0 {
-		return ErrNotFound
+	switch res {
+	case 0:
+		return false, ErrNotFound
+	case 1:
+		return true, nil
+	default: // 2 = already completed, 3 = wrong state
+		return false, nil
 	}
-	return nil
 }
 
 func (s *redisStore) ExpireFile(id string) error {
@@ -474,10 +509,14 @@ func (s *redisStore) SoftDelete(id string, now int64) error {
 	if err != nil {
 		return err
 	}
-	if res == 0 {
+	switch res {
+	case 0:
 		return ErrNotFound
+	case 3:
+		return ErrWrongState
+	default: // 1 = trashed, 2 = already deleted (idempotent)
+		return nil
 	}
-	return nil
 }
 
 func (s *redisStore) Restore(id string) error {
@@ -487,10 +526,155 @@ func (s *redisStore) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	if res == 0 {
+	switch res {
+	case 0:
 		return ErrNotFound
+	case 2:
+		return ErrWrongState
+	default:
+		return nil
+	}
+}
+
+func (s *redisStore) ClaimForPurge(id string) (*fileRecord, error) {
+	ctx := context.Background()
+	res, err := claimPurgeScript.Run(ctx, s.client,
+		[]string{fileKey(id)}, id).Int()
+	if err != nil {
+		return nil, err
+	}
+	switch res {
+	case 0:
+		return nil, ErrNotFound
+	case 1:
+		return s.GetFile(id)
+	default: // 2 = already purging, 3 = wrong state
+		return nil, ErrWrongState
+	}
+}
+
+func (s *redisStore) FinishPurge(id string, e AuditEntry) error {
+	ctx := context.Background()
+	data, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	res, err := finishPurgeScript.Run(ctx, s.client,
+		[]string{
+			fileKey(id),
+			redisPrefix + "files:all",
+			redisPrefix + "files:trash",
+			redisPrefix + "intents",
+			redisPrefix + "audit",
+		}, string(data), id).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrWrongState
 	}
 	return nil
+}
+
+func (s *redisStore) UnclaimPurge(id string) error {
+	ctx := context.Background()
+	// Only a purging row rolls back to trash; anything else is
+	// already decided (purged or restored) and must not move.
+	_, err := s.client.Eval(ctx, `
+		if redis.call('HGET', KEYS[1], 'status') == 'purging' then
+			redis.call('HSET', KEYS[1], 'status', 'deleted')
+			return 1
+		end
+		return 0
+	`, []string{fileKey(id)}).Result()
+	return err
+}
+
+// AppendAudit assigns a sequence id, then pushes the JSON entry to
+// the head of fp:audit (kept to the newest 10000). The INCR and the
+// push are separate commands; a crash between them can only leave a
+// gap in the sequence, never a duplicate or lost entry.
+func (s *redisStore) AppendAudit(e AuditEntry) error {
+	ctx := context.Background()
+	id, err := s.client.Incr(ctx, redisPrefix+"audit:seq").Result()
+	if err != nil {
+		return err
+	}
+	e.ID = id
+	data, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.LPush(ctx, redisPrefix+"audit", data)
+		pipe.LTrim(ctx, redisPrefix+"audit", 0, 9999)
+		return nil
+	})
+	return err
+}
+
+func (s *redisStore) ListAudit(limit int, action string) ([]AuditEntry, error) {
+	ctx := context.Background()
+	// Fetch generously, then filter in Go: the newest entries for a
+	// rare action may sit far down the list.
+	raw, err := s.client.LRange(ctx, redisPrefix+"audit", 0, 999).Result()
+	if err != nil {
+		return nil, err
+	}
+	var out []AuditEntry
+	for _, r := range raw {
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(r), &e); err != nil {
+			continue
+		}
+		if action != "" && e.Action != action {
+			continue
+		}
+		out = append(out, e)
+		if len(out) >= limit {
+			break
+		}
+	}
+	if out == nil {
+		out = []AuditEntry{}
+	}
+	return out, nil
+}
+
+func (s *redisStore) ListBackendFiles(backend string) ([]FileRow, error) {
+	ctx := context.Background()
+	ids, err := s.client.ZRange(ctx, redisPrefix+"files:all", 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []FileRow{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	var out []FileRow
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		f := parseRedisFile(id, m)
+		if f == nil || f.Backend != backend {
+			continue
+		}
+		switch f.Status {
+		case "completed", "deleted", "initiated", "multipart":
+			f.SHA256 = ""
+			out = append(out, f.FileRow)
+		}
+	}
+	return out, nil
 }
 
 func (s *redisStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {

@@ -20,6 +20,28 @@ import (
 // row does not exist. SQL implementations map sql.ErrNoRows to it.
 var ErrNotFound = errors.New("freepool: not found")
 
+// ErrWrongState is returned by a conditional status transition when
+// the row exists but is not in the state the transition requires
+// (e.g. soft-deleting an initiated file, purging a live file,
+// restoring a file that is not in trash). Handlers map it to 409.
+var ErrWrongState = errors.New("freepool: wrong state for this operation")
+
+// AuditEntry is one row of the append-only audit log. Detail is a
+// free-form JSON string (counts, backend names); it never carries
+// secrets — only key names / object keys, never credential values.
+type AuditEntry struct {
+	ID      int64  `json:"id"`
+	Ts      int64  `json:"ts"`
+	Action  string `json:"action"`
+	FileID  string `json:"file_id,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Backend string `json:"backend,omitempty"`
+	ObjKey  string `json:"key,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	Result  string `json:"result"` // ok | failed
+	Error   string `json:"error,omitempty"`
+}
+
 type Backend struct {
 	Name          string `json:"name"`
 	Endpoint      string `json:"endpoint"`
@@ -78,14 +100,46 @@ type Store interface {
 	GetFile(id string) (*fileRecord, error)
 	FileByHash(sha256 string, size int64) (*fileRecord, error)
 	ListFiles(trash bool) ([]FileRow, error)
+	// ListBackendFiles returns every row for one backend that may
+	// have an object on it (completed, deleted, initiated,
+	// multipart), with no 200-row cap — reconcile uses it to check
+	// object existence and to build the known-key set for orphan
+	// detection. Expired rows are deliberately excluded: their
+	// objects, if any, are orphans by definition.
+	ListBackendFiles(backend string) ([]FileRow, error)
 	CreateFile(f *fileRecord) error
-	CompleteFile(id string) error
+	// CompleteFile moves initiated/multipart -> completed and
+	// reports whether it applied. applied=false with err=nil means
+	// the row exists but is already in a terminal state (the
+	// handler re-reads it: completed -> idempotent success, anything
+	// else -> 409). Missing rows still return ErrNotFound.
+	CompleteFile(id string) (applied bool, err error)
 	ExpireFile(id string) error
 	ExpireIntents(now int64) (int64, error)
+	// SoftDelete moves completed -> deleted only; any other state
+	// (including initiated/multipart) returns ErrWrongState.
 	SoftDelete(id string, now int64) error
+	// Restore moves deleted -> completed only; otherwise
+	// ErrWrongState.
 	Restore(id string) error
+	// ClaimForPurge atomically moves deleted -> purging and returns
+	// the row. A missing row returns ErrNotFound; any other state
+	// returns ErrWrongState. Exactly one concurrent claimer wins.
+	ClaimForPurge(id string) (*fileRecord, error)
+	// FinishPurge deletes the purging row and writes the audit
+	// entry in one atomic step. The row must be in 'purging'.
+	FinishPurge(id string, e AuditEntry) error
+	// UnclaimPurge moves purging -> deleted (rollback after a
+	// failed backend delete), so the file stays in trash and the
+	// purge can be retried.
+	UnclaimPurge(id string) error
 	TrashCandidates(olderThan int64) ([]TrashEntry, error)
 	RecountUsage() error
+	// AppendAudit writes one audit entry (ID assigned by the
+	// store). ListAudit returns newest first, optionally filtered
+	// by action; limit is clamped by the caller to 1..500.
+	AppendAudit(e AuditEntry) error
+	ListAudit(limit int, action string) ([]AuditEntry, error)
 }
 
 // readBackendsConfig parses backends.json. Saving is the store's job

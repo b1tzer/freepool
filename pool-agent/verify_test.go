@@ -98,7 +98,7 @@ func testSignedRequest(t *testing.T, method, endpoint, uriPath, query, region st
 	if contentType != "" {
 		headers["content-type"] = contentType
 	}
-	canonical := buildCanonicalRequest(method, uriPath, canonicalQueryRaw(query, ""), headers, payloadHash)
+	canonical := buildCanonicalRequest(method, uriPath, canonicalQueryEncode(query), headers, payloadHash)
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
 	stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + sha256Hex([]byte(canonical))
 	sig := hex.EncodeToString(hmacSHA256(signingKey(testSK, dateStamp, region), stringToSign))
@@ -503,5 +503,131 @@ func TestHealth(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(body), `"ok":true`) {
 		t.Fatalf("health body = %s", body)
+	}
+}
+
+type listResultTest struct {
+	XMLName               xml.Name `xml:"ListBucketResult"`
+	Name                  string   `xml:"Name"`
+	Prefix                string   `xml:"Prefix"`
+	KeyCount              int      `xml:"KeyCount"`
+	MaxKeys               int      `xml:"MaxKeys"`
+	IsTruncated           bool     `xml:"IsTruncated"`
+	NextContinuationToken string   `xml:"NextContinuationToken"`
+	Contents              []struct {
+		Key  string `xml:"Key"`
+		Size int64  `xml:"Size"`
+	} `xml:"Contents"`
+}
+
+func listObjectsTest(t *testing.T, ts *httptest.Server, query string) (int, listResultTest) {
+	t.Helper()
+	uri := "/pool/"
+	req := testSignedRequest(t, "GET", ts.URL, uri, query, "pool", nil, "")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var out listResultTest
+	if resp.StatusCode == 200 {
+		if err := xml.Unmarshal(body, &out); err != nil {
+			t.Fatalf("List XML parse: %v\n%s", err, body)
+		}
+	}
+	return resp.StatusCode, out
+}
+
+func putObjectTest(t *testing.T, ts *httptest.Server, key string, body []byte) {
+	t.Helper()
+	uri := "/pool/" + key
+	putURL := testPresignURL("PUT", ts.URL, uri, "pool", 900, "text/plain", nil)
+	req, _ := http.NewRequest("PUT", putURL, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("PUT %s status = %d", key, resp.StatusCode)
+	}
+}
+
+func TestListObjects(t *testing.T) {
+	_, _, ts := newTestServer(t, 1<<30)
+	defer ts.Close()
+	putObjectTest(t, ts, "a/x.txt", []byte("x"))
+	putObjectTest(t, ts, "a/y.txt", []byte("yy"))
+	putObjectTest(t, ts, "b/z.txt", []byte("zzz"))
+
+	// Full listing, sorted.
+	code, res := listObjectsTest(t, ts, "list-type=2")
+	if code != 200 {
+		t.Fatalf("List status = %d", code)
+	}
+	if res.KeyCount != 3 || res.IsTruncated {
+		t.Fatalf("full list: count=%d truncated=%v (%+v)", res.KeyCount, res.IsTruncated, res)
+	}
+	got := []string{res.Contents[0].Key, res.Contents[1].Key, res.Contents[2].Key}
+	want := []string{"a/x.txt", "a/y.txt", "b/z.txt"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("keys = %v, want %v", got, want)
+		}
+	}
+	if res.Contents[2].Size != 3 {
+		t.Fatalf("size of b/z.txt = %d, want 3", res.Contents[2].Size)
+	}
+
+	// Prefix filter.
+	_, res = listObjectsTest(t, ts, "list-type=2&prefix=a%2F")
+	if res.KeyCount != 2 {
+		t.Fatalf("prefix a/: count=%d, want 2", res.KeyCount)
+	}
+
+	// Pagination: 2 per page.
+	_, res = listObjectsTest(t, ts, "list-type=2&max-keys=2")
+	if res.KeyCount != 2 || !res.IsTruncated || res.NextContinuationToken != "a/y.txt" {
+		t.Fatalf("page 1: %+v", res)
+	}
+	_, res = listObjectsTest(t, ts, "list-type=2&max-keys=2&continuation-token=a%2Fy.txt")
+	if res.KeyCount != 1 || res.IsTruncated || res.Contents[0].Key != "b/z.txt" {
+		t.Fatalf("page 2: %+v", res)
+	}
+
+	// No auth -> 403.
+	req, _ := http.NewRequest("GET", ts.URL+"/pool/?list-type=2", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("unauthenticated List status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestListObjectsExcludesStaging(t *testing.T) {
+	_, dir, ts := newTestServer(t, 1<<30)
+	defer ts.Close()
+	putObjectTest(t, ts, "f1/real.bin", []byte("data"))
+	// A hidden file on disk and an in-progress multipart upload must
+	// not show up in the listing.
+	os.WriteFile(filepath.Join(dir, ".hidden"), []byte("h"), 0644)
+	createURL := testPresignURL("POST", ts.URL, "/pool/f1/other.bin", "pool", 900, "", map[string]string{"uploads": ""})
+	req, _ := http.NewRequest("POST", createURL, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("CreateMultipartUpload status = %d", resp.StatusCode)
+	}
+	_, res := listObjectsTest(t, ts, "list-type=2")
+	if res.KeyCount != 1 || res.Contents[0].Key != "f1/real.bin" {
+		t.Fatalf("listing leaked staging/hidden files: %+v", res)
 	}
 }

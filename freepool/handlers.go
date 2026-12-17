@@ -11,8 +11,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+// reconcileMu serializes /api/reconcile and purge-all: both walk the
+// trash and purge rows, so they must never run against each other.
+// Single-file purge does not take it — ClaimForPurge is atomic.
+var reconcileMu sync.Mutex
 
 // --- helpers ---
 
@@ -87,6 +93,90 @@ func randomID() string {
 
 func encodeName(name string) string { return encodeSegment(name) }
 
+// validateName rejects names that cannot be a logical path: empty,
+// leading/trailing slash, empty segments, ".." segments, NUL. Names
+// may contain "/" (a logical folder path, e.g. 照片/2026/a.jpg);
+// the object key scheme is untouched.
+func validateName(name string) error {
+	if name == "" {
+		return errors.New("name required")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("name contains NUL")
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return errors.New("name must not start or end with /")
+	}
+	if strings.Contains(name, "//") {
+		return errors.New("name contains //")
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == ".." {
+			return errors.New("name contains ..")
+		}
+	}
+	return nil
+}
+
+// normalizePrefix turns a ?prefix= query value into the canonical
+// folder prefix: no leading slash, trailing slash when non-empty.
+// "" means the root.
+func normalizePrefix(p string) string {
+	p = strings.TrimPrefix(p, "/")
+	if p != "" && !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+// folderEntry is one direct subfolder of a listed prefix, aggregated
+// from the file names under it.
+type folderEntry struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+	Size  int64  `json:"size"`
+}
+
+// splitPrefix separates a filtered file list into direct files and
+// direct subfolders of prefix. Only the rows ListFiles returned
+// (max 200) are aggregated — very large folders may aggregate
+// incompletely; pagination is not reworked here.
+func splitPrefix(files []FileRow, prefix string) ([]FileRow, []folderEntry) {
+	var direct []FileRow
+	folders := map[string]*folderEntry{}
+	var order []string
+	for _, f := range files {
+		if prefix != "" && !strings.HasPrefix(f.Name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(f.Name, prefix)
+		if i := strings.Index(rest, "/"); i >= 0 {
+			name := rest[:i]
+			agg, ok := folders[name]
+			if !ok {
+				agg = &folderEntry{Name: name}
+				folders[name] = agg
+				order = append(order, name)
+			}
+			agg.Count++
+			agg.Size += f.Size
+			continue
+		}
+		direct = append(direct, f)
+	}
+	var out []folderEntry
+	for _, name := range order {
+		out = append(out, *folders[name])
+	}
+	if direct == nil {
+		direct = []FileRow{}
+	}
+	if out == nil {
+		out = []folderEntry{}
+	}
+	return direct, out
+}
+
 // --- routes ---
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -141,8 +231,11 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	// ?trash=1 lists soft-deleted files (7-day trash) for restore;
 	// default lists live files only. Both read the metadata store,
-	// never S3.
+	// never S3. ?prefix=<folder>/ filters to one logical folder and
+	// adds a "folders" list of its direct subfolders (aggregated
+	// from the file names; S3 itself has no folders).
 	trash := r.URL.Query().Get("trash") == "1"
+	prefix := normalizePrefix(r.URL.Query().Get("prefix"))
 	out, err := store.ListFiles(trash)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -151,7 +244,9 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = []FileRow{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"files": out, "trash": trash})
+	files, folders := splitPrefix(out, prefix)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files": files, "folders": folders, "prefix": prefix, "trash": trash})
 }
 
 // handleDownloadURL is the UI-friendly variant of /api/download: it
@@ -226,8 +321,12 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		ctype = "application/octet-stream"
 	}
 	sha := strField(data, "sha256")
-	if name == "" || size <= 0 {
-		writeErr(w, http.StatusBadRequest, "name and size required")
+	if err := validateName(name); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if size <= 0 {
+		writeErr(w, http.StatusBadRequest, "size required")
 		return
 	}
 	if size > MaxSinglePut {
@@ -274,6 +373,9 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	recordAudit(AuditEntry{Action: "upload-intent", FileID: fid, Name: name,
+		Backend: b.Name, ObjKey: key, Result: "ok",
+		Detail: fmt.Sprintf(`{"size":%d}`, size)})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file_id": fid, "backend": b.Name, "bucket": b.Bucket, "key": key,
 		"upload_url": url, "expires_in": UploadExpires, "expires_at": now + UploadExpires,
@@ -328,10 +430,27 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := store.CompleteFile(fid); err != nil {
+	applied, err := store.CompleteFile(fid)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if !applied {
+		// Lost a race: re-read and report the real state.
+		f2, err := store.GetFile(fid)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if f2.Status == "completed" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "already_completed": true})
+			return
+		}
+		writeErr(w, http.StatusConflict, "file is "+f2.Status+", cannot complete")
+		return
+	}
+	recordAudit(AuditEntry{Action: "complete", FileID: fid, Name: f.Name,
+		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 }
 
@@ -352,8 +471,12 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		ctype = "application/octet-stream"
 	}
 	sha := strField(data, "sha256")
-	if name == "" || size <= 0 || parts < 2 {
-		writeErr(w, http.StatusBadRequest, "name, size, parts>=2 required")
+	if err := validateName(name); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if size <= 0 || parts < 2 {
+		writeErr(w, http.StatusBadRequest, "size, parts>=2 required")
 		return
 	}
 	b, err := pickBackend(store, size)
@@ -411,18 +534,151 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	recordAudit(AuditEntry{Action: "multipart-start", FileID: fid, Name: name,
+		Backend: b.Name, ObjKey: key, Result: "ok",
+		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file_id": fid, "upload_id": result.UploadID, "part_urls": urls,
 		"howto": "PUT each part to its URL, collect ETags, then complete via the S3 CompleteMultipartUpload call (client-side; see MVP-DESIGN.md)"})
 }
 
+// purgeOne permanently deletes one trashed file, in the order that
+// cannot lose track of it:
+//
+//  1. ClaimForPurge atomically moves deleted -> purging (exactly one
+//     concurrent claimer wins; the losers see ErrWrongState).
+//  2. DELETE the remote object (200/204/404 all count as gone).
+//  3. HEAD the object, up to 3 tries 1s apart (U3's eventual
+//     consistency), and require 404 before proceeding.
+//  4. FinishPurge deletes the DB row and writes the audit entry in
+//     one transaction, then the entry goes to the audit file too.
+//
+// Any failure rolls the row back to 'deleted' (UnclaimPurge) so the
+// file stays in trash and the purge can be retried — the row is
+// never deleted while the object might still exist, and the object
+// is never deleted without a row tracking it.
+func purgeOne(id string) (fileRecord, error) {
+	var zero fileRecord
+	f, err := store.ClaimForPurge(id)
+	if err != nil {
+		return zero, err
+	}
+	fail := func(err error) (fileRecord, error) {
+		store.UnclaimPurge(id)
+		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed", Error: err.Error()})
+		return zero, err
+	}
+	b, err := store.BackendByName(f.Backend)
+	backendMissing := false
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// The backend was retired from the config (e.g. Garage,
+			// retired 2026-12-17 with its bucket verified empty).
+			// There is no endpoint to delete from or verify against,
+			// so the object is unreachable through FreePool; the
+			// purge finishes the bookkeeping and records that the
+			// backend was missing, so it stays visible in the audit
+			// log. This only triggers when the backend is entirely
+			// absent from the config — a backend that merely
+			// answers slowly still goes through DELETE + HEAD.
+			backendMissing = true
+		} else {
+			return fail(err)
+		}
+	}
+	if !backendMissing {
+		ak, sk := backendCreds(f.Backend)
+		if ak == "" {
+			return fail(fmt.Errorf("no credentials for %s", f.Backend))
+		}
+		code, _, _, err := signedRequest(ak, sk, "DELETE", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
+		if err != nil {
+			return fail(err)
+		}
+		if code != 200 && code != 204 && code != 404 {
+			return fail(fmt.Errorf("DELETE on %s returned %d", f.Backend, code))
+		}
+		gone := false
+		for i := 0; i < 3; i++ {
+			code, _, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
+			if err == nil && code == 404 {
+				gone = true
+				break
+			}
+			time.Sleep(time.Second)
+		}
+		if !gone {
+			return fail(fmt.Errorf("object still present on %s after DELETE", f.Backend))
+		}
+	}
+	detail := fmt.Sprintf(`{"size":%d}`, f.Size)
+	if backendMissing {
+		detail = fmt.Sprintf(`{"size":%d,"backend_missing":true}`, f.Size)
+	}
+	entry := AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok", Detail: detail}
+	if err := store.FinishPurge(id, entry); err != nil {
+		// The object is already gone but the row is still tracked
+		// as 'purging': roll it back to trash rather than lose the
+		// record — reconcile will surface it as a missing object
+		// and the purge can be retried (DELETE is idempotent).
+		store.UnclaimPurge(id)
+		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed",
+			Error: "FinishPurge: " + err.Error()})
+		return zero, err
+	}
+	writeAuditFile(entry)
+	return *f, nil
+}
+
+type purgeResult struct {
+	ID    string `json:"id"`
+	Name  string `json:"name,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// purgeAll purges every trashed file, one by one, and returns the
+// per-file outcome. Failures stay in trash.
+func purgeAll() (purged []purgeResult, failed []purgeResult) {
+	trash, err := store.ListFiles(true)
+	if err != nil {
+		return nil, []purgeResult{{Error: err.Error()}}
+	}
+	for _, f := range trash {
+		rec, err := purgeOne(f.ID)
+		if err != nil {
+			failed = append(failed, purgeResult{ID: f.ID, Name: f.Name, Error: err.Error()})
+			continue
+		}
+		purged = append(purged, purgeResult{ID: rec.ID, Name: rec.Name})
+	}
+	if purged == nil {
+		purged = []purgeResult{}
+	}
+	if failed == nil {
+		failed = []purgeResult{}
+	}
+	return purged, failed
+}
+
+// handleReconcile now does real reconciliation work (serialized by
+// reconcileMu, shared with purge-all):
+//
+//  1. Expire stale intents, recount usage.
+//  2. HEAD-check every completed row's object; missing objects are
+//     reported, never deleted.
+//  3. Physically purge trash older than 7 days via purgeOne, with
+//     the full safety sequence and audit entries.
+//  4. List every backend's objects; keys no DB row references are
+//     orphans — reported only, never auto-deleted.
 func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
 	}
-	// Daily job: expire stale intents, list trash candidates past 7 days.
-	// It never deletes remote objects itself; physical deletion is a
-	// separate, confirmed step.
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
 	now := time.Now().Unix()
 	expired, err := store.ExpireIntents(now)
 	if err != nil {
@@ -432,28 +688,176 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	// Redis keeps usage in counters; re-derive them from the rows so
 	// any drift self-heals. SQL stores treat this as a no-op.
 	store.RecountUsage()
-	trashList, err := store.TrashCandidates(now - TrashRetentionSeconds)
+
+	type missingEntry struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Backend string `json:"backend"`
+		Key     string `json:"key"`
+	}
+	type orphanEntry struct {
+		Backend string `json:"backend"`
+		Key     string `json:"key"`
+	}
+	var missing []missingEntry
+	var orphans []orphanEntry
+	backends, err := store.ListBackends()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if trashList == nil {
-		trashList = []TrashEntry{}
+	for _, b := range backends {
+		rows, err := store.ListBackendFiles(b.Name)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		known := map[string]bool{}
+		for _, f := range rows {
+			known[f.ObjKey] = true
+			if f.Status != "completed" {
+				continue
+			}
+			ak, sk := backendCreds(b.Name)
+			if ak == "" {
+				missing = append(missing, missingEntry{ID: f.ID, Name: f.Name, Backend: b.Name, Key: f.ObjKey})
+				continue
+			}
+			code, _, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
+			if err != nil || code != 200 {
+				missing = append(missing, missingEntry{ID: f.ID, Name: f.Name, Backend: b.Name, Key: f.ObjKey})
+			}
+		}
+		keys, err := listBackendObjects(b)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, k := range keys {
+			if !known[k] {
+				orphans = append(orphans, orphanEntry{Backend: b.Name, Key: k})
+			}
+		}
 	}
+	cands, err := store.TrashCandidates(now - TrashRetentionSeconds)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var purged, purgeFailed []purgeResult
+	for _, c := range cands {
+		rec, err := purgeOne(c.ID)
+		if err != nil {
+			purgeFailed = append(purgeFailed, purgeResult{ID: c.ID, Name: c.Name, Error: err.Error()})
+			continue
+		}
+		purged = append(purged, purgeResult{ID: rec.ID, Name: rec.Name})
+	}
+	if missing == nil {
+		missing = []missingEntry{}
+	}
+	if orphans == nil {
+		orphans = []orphanEntry{}
+	}
+	if purged == nil {
+		purged = []purgeResult{}
+	}
+	if purgeFailed == nil {
+		purgeFailed = []purgeResult{}
+	}
+	recordAudit(AuditEntry{Action: "reconcile", Result: "ok",
+		Detail: fmt.Sprintf(`{"expired_intents":%d,"missing":%d,"orphans":%d,"purged":%d,"purge_failed":%d}`,
+			expired, len(missing), len(orphans), len(purged), len(purgeFailed))})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"expired_intents":                 expired,
-		"trash_ready_for_physical_delete": trashList,
-		"note":                            "orphan objects (in bucket, not in DB) are not auto-deleted; list the bucket and confirm first"})
+		"expired_intents": expired,
+		"missing":         missing,
+		"orphans":         orphans,
+		"purged":          purged,
+		"purge_failed":    purgeFailed,
+		"note":            "missing objects are reported, never deleted; orphan objects are reported, never auto-deleted; trash older than 7 days is physically purged"})
 }
 
-// handleFileByID serves /api/files/<id> (DELETE = soft-delete) and
-// /api/files/<id>/restore (POST).
+// handleAudit serves GET /api/audit?limit=100&action=purge — the
+// newest audit entries first. limit defaults to 100, clamped to
+// 1..500.
+func handleAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || !requireAuth(w, r) {
+		return
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	entries, err := store.ListAudit(limit, r.URL.Query().Get("action"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if entries == nil {
+		entries = []AuditEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "limit": limit})
+}
+
+// handleFileByID serves /api/files/<id> (DELETE = soft-delete),
+// /api/files/<id>/restore (POST), /api/files/<id>/purge (POST =
+// permanent delete, trash only) and /api/files/purge-all (POST =
+// empty the trash).
 func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/files/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	// Empty the trash: purge every trashed file, report per-file
+	// outcomes. Serialized with reconcile by the same mutex.
+	if len(parts) == 1 && parts[0] == "purge-all" && r.Method == http.MethodPost {
+		reconcileMu.Lock()
+		purged, failed := purgeAll()
+		reconcileMu.Unlock()
+		recordAudit(AuditEntry{Action: "purge-all", Result: "ok",
+			Detail: fmt.Sprintf(`{"purged":%d,"failed":%d}`, len(purged), len(failed))})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "purged": purged, "failed": failed})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "purge" && r.Method == http.MethodPost {
+		fid := parts[0]
+		// A live file is a 409 up front. A missing row is NOT a 404
+		// here: it means the file was already purged (the row is
+		// deleted by a successful purge), so purgeOne runs and its
+		// ErrNotFound maps to 409 already_purged below.
+		if f, err := store.GetFile(fid); err == nil && f.Status != "deleted" {
+			writeErr(w, http.StatusConflict, "file is not in trash")
+			return
+		}
+		rec, err := purgeOne(fid)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
+				// Lost the race: re-read to say what happened.
+				if _, gerr := store.GetFile(fid); gerr != nil {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error": "already purged", "already_purged": true})
+					return
+				}
+				writeErr(w, http.StatusConflict, "purge no longer applies (state changed)")
+				return
+			}
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "file_id": rec.ID, "purged": true})
+		return
+	}
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		fid := parts[0]
 		f, err := store.GetFile(fid)
@@ -466,9 +870,15 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := store.SoftDelete(fid, time.Now().Unix()); err != nil {
+			if errors.Is(err, ErrWrongState) {
+				writeErr(w, http.StatusConflict, "only completed files can be deleted")
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		recordAudit(AuditEntry{Action: "delete", FileID: fid, Name: f.Name,
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "file_id": fid, "trashed": true,
 			"note": "remote object kept for 7 days; restore via POST /api/files/<id>/restore"})
@@ -482,13 +892,19 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if f.Status != "deleted" {
-			writeErr(w, http.StatusBadRequest, "file is not in trash")
+			writeErr(w, http.StatusConflict, "file is not in trash")
 			return
 		}
 		if err := store.Restore(fid); err != nil {
+			if errors.Is(err, ErrWrongState) {
+				writeErr(w, http.StatusConflict, "file is not in trash")
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: f.Name,
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 		return
 	}

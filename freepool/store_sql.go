@@ -81,6 +81,13 @@ func (d sqlDialect) ddl() []string {
 				INDEX idx_files_backend_status (backend, status),
 				INDEX idx_files_sha (sha256, size),
 				INDEX idx_files_deleted (status, deleted_at))`,
+			`CREATE TABLE IF NOT EXISTS audit_log(
+				id BIGINT AUTO_INCREMENT PRIMARY KEY, ts BIGINT,
+				action VARCHAR(64), file_id VARCHAR(64), name TEXT,
+				backend VARCHAR(255), obj_key TEXT, detail TEXT,
+				result VARCHAR(16), err TEXT,
+				INDEX idx_audit_action (action),
+				INDEX idx_audit_ts (ts))`,
 		}
 	case dialectPostgres:
 		return []string{`
@@ -99,6 +106,14 @@ func (d sqlDialect) ddl() []string {
 				ON files (sha256, size)`,
 			`CREATE INDEX IF NOT EXISTS idx_files_deleted
 				ON files (status, deleted_at)`,
+			`CREATE TABLE IF NOT EXISTS audit_log(
+				id BIGSERIAL PRIMARY KEY, ts BIGINT, action TEXT,
+				file_id TEXT, name TEXT, backend TEXT, obj_key TEXT,
+				detail TEXT, result TEXT, err TEXT)`,
+			`CREATE INDEX IF NOT EXISTS idx_audit_action
+				ON audit_log (action)`,
+			`CREATE INDEX IF NOT EXISTS idx_audit_ts
+				ON audit_log (ts)`,
 		}
 	default: // SQLite: original schema, unchanged.
 		return []string{`
@@ -111,6 +126,12 @@ func (d sqlDialect) ddl() []string {
 				status TEXT, created_at INTEGER, version INTEGER DEFAULT 1,
 				expires_at INTEGER, deleted_at INTEGER,
 				FOREIGN KEY(backend) REFERENCES backends(name));
+			CREATE TABLE IF NOT EXISTS audit_log(
+				id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
+				action TEXT, file_id TEXT, name TEXT, backend TEXT,
+				obj_key TEXT, detail TEXT, result TEXT, err TEXT);
+			CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
+			CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 		`}
 	}
 }
@@ -443,15 +464,44 @@ func nullableInt(v *int64) any {
 	return *v
 }
 
-func (s *sqlStore) CompleteFile(id string) error {
-	_, err := s.db.Exec(s.dialect.q(
-		"UPDATE files SET status='completed', expires_at=NULL WHERE id=?"), id)
-	return err
+// conditionalUpdate runs an UPDATE with a status guard and reports
+// whether it applied. A 0-row update means the row is missing or in
+// another state; the follow-up GetFile tells which, so callers can
+// return ErrNotFound vs ErrWrongState. The UPDATE itself is atomic,
+// so concurrent claimers cannot both win — the GetFile afterwards
+// only decides which error to report.
+func (s *sqlStore) conditionalUpdate(query string, args ...any) (applied bool, err error) {
+	res, err := s.db.Exec(s.dialect.q(query), args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+func (s *sqlStore) CompleteFile(id string) (bool, error) {
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='completed', expires_at=NULL "+
+			"WHERE id=? AND status IN ('initiated','multipart')", id)
+	if err != nil {
+		return false, err
+	}
+	if applied {
+		return true, nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return false, err // ErrNotFound
+	}
+	return false, nil
 }
 
 func (s *sqlStore) ExpireFile(id string) error {
-	_, err := s.db.Exec(s.dialect.q(
-		"UPDATE files SET status='expired' WHERE id=?"), id)
+	_, err := s.conditionalUpdate(
+		"UPDATE files SET status='expired' "+
+			"WHERE id=? AND status IN ('initiated','multipart')", id)
 	return err
 }
 
@@ -466,15 +516,164 @@ func (s *sqlStore) ExpireIntents(now int64) (int64, error) {
 }
 
 func (s *sqlStore) SoftDelete(id string, now int64) error {
-	_, err := s.db.Exec(s.dialect.q(
-		"UPDATE files SET status='deleted', deleted_at=? WHERE id=?"), now, id)
-	return err
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='deleted', deleted_at=? "+
+			"WHERE id=? AND status='completed'", now, id)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	f, err := s.GetFile(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	if f.Status == "deleted" {
+		return nil // idempotent: already in trash
+	}
+	return ErrWrongState
 }
 
 func (s *sqlStore) Restore(id string) error {
-	_, err := s.db.Exec(s.dialect.q(
-		"UPDATE files SET status='completed', deleted_at=NULL WHERE id=?"), id)
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='completed', deleted_at=NULL "+
+			"WHERE id=? AND status='deleted'", id)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	return ErrWrongState
+}
+
+// ClaimForPurge atomically moves deleted -> purging. Exactly one
+// concurrent claimer wins the UPDATE; the others see 0 rows and get
+// ErrWrongState (or ErrNotFound once the row is purged).
+func (s *sqlStore) ClaimForPurge(id string) (*fileRecord, error) {
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='purging' WHERE id=? AND status='deleted'", id)
+	if err != nil {
+		return nil, err
+	}
+	if !applied {
+		if _, err := s.GetFile(id); err != nil {
+			return nil, err // ErrNotFound
+		}
+		return nil, ErrWrongState
+	}
+	return s.GetFile(id)
+}
+
+// FinishPurge deletes the purging row and writes the audit entry in
+// one transaction: a purge either leaves both traces or neither, so
+// a crash cannot produce "object gone, row still there" or vice
+// versa (the object delete itself is verified by the caller first).
+func (s *sqlStore) FinishPurge(id string, e AuditEntry) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(s.dialect.q(
+		"DELETE FROM files WHERE id=? AND status='purging'"), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrWrongState
+	}
+	if _, err := tx.Exec(s.dialect.q(
+		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err) "+
+			"VALUES (?,?,?,?,?,?,?,?,?)"),
+		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *sqlStore) UnclaimPurge(id string) error {
+	_, err := s.conditionalUpdate(
+		"UPDATE files SET status='deleted' WHERE id=? AND status='purging'", id)
 	return err
+}
+
+func (s *sqlStore) ListBackendFiles(backend string) ([]FileRow, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at "+
+			"FROM files WHERE backend=? AND status IN ('completed','deleted','initiated','multipart')"),
+		backend)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FileRow
+	for rows.Next() {
+		var f FileRow
+		var deletedAt sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Name, &f.Size, &f.ContentType, &f.Backend,
+			&f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			return nil, err
+		}
+		if deletedAt.Valid {
+			v := deletedAt.Int64
+			f.DeletedAt = &v
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) AppendAudit(e AuditEntry) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err) "+
+			"VALUES (?,?,?,?,?,?,?,?,?)"),
+		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error)
+	return err
+}
+
+func (s *sqlStore) ListAudit(limit int, action string) ([]AuditEntry, error) {
+	var rows *sql.Rows
+	var err error
+	if action == "" {
+		rows, err = s.db.Query(s.dialect.q(
+			"SELECT id,ts,action,file_id,name,backend,obj_key,detail,result,err "+
+				"FROM audit_log ORDER BY id DESC LIMIT ?"), limit)
+	} else {
+		rows, err = s.db.Query(s.dialect.q(
+			"SELECT id,ts,action,file_id,name,backend,obj_key,detail,result,err "+
+				"FROM audit_log WHERE action=? ORDER BY id DESC LIMIT ?"), action, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		var name, backend, objKey, detail, errStr sql.NullString
+		var fileID sql.NullString
+		if err := rows.Scan(&e.ID, &e.Ts, &e.Action, &fileID, &name, &backend,
+			&objKey, &detail, &e.Result, &errStr); err != nil {
+			return nil, err
+		}
+		e.FileID = fileID.String
+		e.Name = name.String
+		e.Backend = backend.String
+		e.ObjKey = objKey.String
+		e.Detail = detail.String
+		e.Error = errStr.String
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {

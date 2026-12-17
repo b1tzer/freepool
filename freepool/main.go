@@ -14,8 +14,11 @@
 // placement changed to best-fit on 2026-12-16, see store.go):
 // whole-file single-backend placement, best-fit placement with an 85%
 // hard write-stop, two-phase upload with a 15-minute lease, copy-on-write
-// versions, soft-delete to a 7-day trash, S3-native API with WebDAV as
-// a future translation layer.
+// versions, soft-delete to a 7-day trash (reconcile physically purges
+// trash past 7 days; trash can also be purged by hand), logical
+// folders as name prefixes (service layer only, S3 has no folders),
+// an append-only audit log (store + file), S3-native API with WebDAV
+// as a future translation layer.
 //
 // Configuration is by environment only; secrets never go in a config
 // file or the database:
@@ -163,6 +166,7 @@ func main() {
 	mux.HandleFunc("/api/complete", handleComplete)
 	mux.HandleFunc("/api/multipart/start", handleMultipartStart)
 	mux.HandleFunc("/api/reconcile", handleReconcile)
+	mux.HandleFunc("/api/audit", handleAudit)
 	// /api/files/<id> (DELETE) and /api/files/<id>/restore (POST)
 	mux.HandleFunc("/api/files/", handleFileByID)
 	fmt.Printf("FreePool listening on 127.0.0.1:%s (%d backends, verify_on_complete=%v)\n",

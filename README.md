@@ -129,19 +129,23 @@ All endpoints except `GET /api/health` require
 | `GET /api/health` | Liveness check |
 | `GET /api/quota` | Per-backend capacity / used / reserved / effective free |
 | `GET /api/nodes` | Local-disk node health (from pool-agents) |
-| `GET /api/files` | File list (metadata store, never S3 List); `?trash=1` lists the trash |
+| `GET /api/files` | File list (metadata store, never S3 List); `?trash=1` lists the trash; `?prefix=folder/` lists one logical folder and returns its direct subfolders as `folders` |
 | `GET /api/download?id=` | 302 to a presigned GET URL |
 | `GET /api/download-url?id=` | Same URL as JSON (for the UI) |
-| `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup |
-| `POST /api/complete` | HEAD-verify size, then publish |
+| `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup; names may carry `/` folder paths (validated) |
+| `POST /api/complete` | HEAD-verify size, then publish (conditional transition; concurrent completes are idempotent) |
 | `POST /api/multipart/start` | CreateMultipartUpload + per-part presigned URLs |
-| `DELETE /api/files/<id>` | Soft-delete to trash (7 days) |
+| `DELETE /api/files/<id>` | Soft-delete to trash (7 days); completed files only (409 otherwise) |
 | `POST /api/files/<id>/restore` | Restore from trash |
-| `POST /api/reconcile` | Expire stale intents; list trash past 7 days (never deletes by itself) |
+| `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone |
+| `POST /api/files/purge-all` | Empty the trash, per-file results |
+| `GET /api/audit?limit=100&action=` | Append-only audit log, newest first |
+| `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); physically purge trash past 7 days; list orphan objects (reported only) |
 
 The UI at `/` is a single-page Chinese management interface: login,
 quota overview with the 85% write-stop line, node status, file
-upload/download/delete/restore, and trash. Browser upload is single-PUT
+upload/download/delete/restore with folder navigation, trash with
+per-file purge and empty-trash, and an audit-log tab. Browser upload is single-PUT
 only (≤ 5 GiB); larger files need rclone or API multipart upload.
 
 ## Two signature pitfalls (already fixed — don't "fix" them back)
@@ -168,7 +172,11 @@ rejected.
   serialized per upload id.
 - Quota is enforced at admission (capacity + 2 GiB disk-free reserve);
   used bytes are counted by a startup walk of the pool dir.
-- No List operation by design — FreePool lists from its metadata.
+- ListObjectsV2 is implemented (1.1.0) so FreePool's reconcile can
+  enumerate a backend and find orphans; FreePool's file list still
+  comes from its metadata store. Header-auth signatures canonicalize
+  the query AWS-style (percent-encoded); presigned-URL verification
+  keeps the verbatim form — the two must not be mixed up.
 
 ## Metadata storage
 
@@ -188,10 +196,16 @@ layout and the honest migration path.
 
 - Verified end-to-end against a real U3 bucket and against three
   pool-agent disks (including 9 GiB multipart uploads, byte-identical).
-- No WebDAV / SMB / NFS / FTP native implementation; no directory tree
-  (flat file list, S3-style keys only).
-- Trash has no automatic physical purge yet — `/api/reconcile` only
-  lists candidates; physical deletion is a separate, confirmed step.
+- No WebDAV / SMB / NFS / FTP native implementation. Logical folders
+  exist only at the service layer (name prefixes); S3 itself has no
+  folders.
+- Trash is physically purged by `/api/reconcile` past 7 days and by
+  hand via purge / purge-all; orphan objects are reported, never
+  auto-deleted.
+- All status transitions are conditional updates (complete /
+  soft-delete / restore / purge claim); concurrent races are covered
+  by tests. Every mutation is written to an append-only audit log
+  (store + `/srv/freepool/audit.log`).
 - The metadata store is the lifeline: back it up. It is not
   replicated anywhere by this project.
 
