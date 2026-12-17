@@ -1,8 +1,9 @@
 // Command freepool is the Go port of freepool.py: an S3-only free-storage
 // aggregator middleware.
 //
-// It stores ONLY metadata and the file -> backend mapping in SQLite.
-// File bytes never pass through this server:
+// It stores ONLY metadata and the file -> backend mapping, in a
+// pluggable store (see store.go; default SQLite). File bytes never
+// pass through this server:
 //
 //	client -> POST /api/upload-intent  (middleware picks backend, signs URL)
 //	client -> PUT <presigned URL>      (direct to R2 / B2 / U3 / Oracle)
@@ -21,7 +22,12 @@
 //
 //	FREEPOOL_TOKEN       required, Bearer token for the API
 //	FREEPOOL_CONFIG      backends.json path (default backends.json)
+//	FREEPOOL_STORE       metadata store: sqlite (default), mysql,
+//	                     postgres, redis
 //	FREEPOOL_DB          SQLite path (default freepool.db)
+//	FREEPOOL_DSN         connection string for mysql / postgres
+//	                     (driver DSN) and redis (redis:// URL or
+//	                     host:port; default 127.0.0.1:6379)
 //	FREEPOOL_PORT        listen port (default 8080, 127.0.0.1 only)
 //	FREEPOOL_VERIFY      "1" to HEAD-verify on /complete (default "1")
 //	FREEPOOL_<NAME>_KEY / FREEPOOL_<NAME>_SECRET  one pair per backend
@@ -34,7 +40,6 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
 	"log"
 	"net/http"
@@ -52,10 +57,44 @@ const (
 )
 
 var (
-	db               *sql.DB
+	store            Store
 	token            string
 	verifyOnComplete bool
 )
+
+// openStore selects the metadata store from FREEPOOL_STORE. A bad
+// store name or a failed open is fatal at startup, never a silent
+// fallback to SQLite — running on the wrong store would corrupt the
+// usage accounting.
+func openStore() (Store, error) {
+	kind := os.Getenv("FREEPOOL_STORE")
+	if kind == "" {
+		kind = "sqlite"
+	}
+	dsn := os.Getenv("FREEPOOL_DSN")
+	switch kind {
+	case "sqlite":
+		path := os.Getenv("FREEPOOL_DB")
+		if path == "" {
+			path = "freepool.db"
+		}
+		return openSQLStore(dialectSQLite, path)
+	case "mysql":
+		if dsn == "" {
+			return nil, fmt.Errorf("FREEPOOL_STORE=mysql needs FREEPOOL_DSN, e.g. user:pass@tcp(127.0.0.1:3306)/freepool")
+		}
+		return openSQLStore(dialectMySQL, dsn)
+	case "postgres":
+		if dsn == "" {
+			return nil, fmt.Errorf("FREEPOOL_STORE=postgres needs FREEPOOL_DSN, e.g. postgres://user:pass@127.0.0.1:5432/freepool?sslmode=disable")
+		}
+		return openSQLStore(dialectPostgres, dsn)
+	case "redis":
+		return openRedisStore(dsn)
+	default:
+		return nil, fmt.Errorf("unknown FREEPOOL_STORE %q (want sqlite, mysql, postgres, redis)", kind)
+	}
+}
 
 func backendCreds(name string) (string, string) {
 	// Backend names are mapped to env vars by upper-casing and turning
@@ -87,25 +126,24 @@ func main() {
 	if configPath == "" {
 		configPath = "backends.json"
 	}
-	dbPath := os.Getenv("FREEPOOL_DB")
-	if dbPath == "" {
-		dbPath = "freepool.db"
-	}
 	var err error
-	db, err = openDB(dbPath)
+	store, err = openStore()
 	if err != nil {
-		log.Fatalf("open db: %v", err)
+		log.Fatalf("open store: %v", err)
 	}
-	defer db.Close()
-	backends, err := loadBackends(db, configPath)
+	defer store.Close()
+	cfgBackends, err := readBackendsConfig(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fmt.Printf("WARNING: no %s found — running with zero backends (quota/intent will report empty). Copy backends.json.example first.\n", configPath)
-			backends = nil
+			cfgBackends = nil
 		} else {
 			log.Fatalf("load backends: %v", err)
 		}
+	} else if err := store.SaveBackends(cfgBackends); err != nil {
+		log.Fatalf("save backends: %v", err)
 	}
+	backends := cfgBackends
 	port := os.Getenv("FREEPOOL_PORT")
 	if port == "" {
 		port = "8080"

@@ -1,21 +1,24 @@
 package main
 
-// SQLite metadata store. Only file metadata and the file -> backend
+// Pluggable metadata store. Only file metadata and the file -> backend
 // mapping live here; file bytes never touch this server.
 //
-// Schema mirrors freepool.py v2 (2026-12-14): files carry a version,
-// an intent-lease expiry (expires_at) and a soft-delete timestamp
-// (deleted_at). Older databases are migrated on open.
+// The Store interface is the seam every storage backend implements:
+// SQLite (default, embedded), MySQL / PostgreSQL (via database/sql),
+// and Redis (KV). Placement (best-fit), the 85% write-stop and the
+// lease rules are shared code over the interface, so all backends
+// behave the same. Backend credentials are never stored here — they
+// stay in environment variables (see backendCreds in main.go).
 
 import (
-	"database/sql"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
-	"time"
-
-	_ "modernc.org/sqlite"
 )
+
+// ErrNotFound is returned by GetFile/FileByHash/BackendByName when the
+// row does not exist. SQL implementations map sql.ErrNoRows to it.
+var ErrNotFound = errors.New("freepool: not found")
 
 type Backend struct {
 	Name          string `json:"name"`
@@ -40,62 +43,54 @@ type FileRow struct {
 	DeletedAt   *int64 `json:"deleted_at,omitempty"`
 }
 
-func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
-	}
-	// One connection: SQLite + a single writer avoids locking surprises,
-	// and this service is personal-use scale.
-	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS backends(
-			name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT, region TEXT,
-			capacity_bytes INTEGER);
-		CREATE TABLE IF NOT EXISTS files(
-			id TEXT PRIMARY KEY, name TEXT, size INTEGER, sha256 TEXT,
-			content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
-			status TEXT, created_at INTEGER, version INTEGER DEFAULT 1,
-			expires_at INTEGER, deleted_at INTEGER,
-			FOREIGN KEY(backend) REFERENCES backends(name));
-	`)
-	if err != nil {
-		return nil, err
-	}
-	// Migrate pre-2026-12-14 databases that lack the new columns.
-	rows, err := db.Query("PRAGMA table_info(files)")
-	if err != nil {
-		return nil, err
-	}
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		cols[name] = true
-	}
-	rows.Close()
-	for col, ddl := range map[string]string{
-		"version":    "INTEGER DEFAULT 1",
-		"expires_at": "INTEGER",
-		"deleted_at": "INTEGER",
-	} {
-		if !cols[col] {
-			if _, err := db.Exec(fmt.Sprintf("ALTER TABLE files ADD COLUMN %s %s", col, ddl)); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return db, nil
+// fileRecord is the full metadata row as stored, including the intent
+// lease (expires_at), which the list API deliberately does not expose.
+// Handlers that need the lease (e.g. /api/complete) use GetFile.
+type fileRecord struct {
+	FileRow
+	ExpiresAt *int64 `json:"expires_at,omitempty"`
 }
 
-func loadBackends(db *sql.DB, configPath string) ([]Backend, error) {
+// TrashEntry is one row of the 7-day trash, as /api/reconcile reports it.
+type TrashEntry struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	Backend   string `json:"backend"`
+	Bucket    string `json:"bucket"`
+	Key       string `json:"key"`
+	DeletedAt int64  `json:"deleted_at"`
+}
+
+// Store is the metadata backend. ListBackends returns backends in
+// backends.json order; BackendUsage reports used (completed, live)
+// and reserved (unexpired initiated/multipart intents) bytes.
+// RecountUsage re-derives usage counters from the stored rows; SQL
+// stores compute usage on the fly and treat it as a no-op, Redis
+// recounts its counters to self-heal drift.
+type Store interface {
+	Close() error
+	ListBackends() ([]Backend, error)
+	DiskBackends() ([]Backend, error)
+	BackendByName(name string) (*Backend, error)
+	SaveBackends(backends []Backend) error
+	BackendUsage(name string) (used, reserved int64, err error)
+	GetFile(id string) (*fileRecord, error)
+	FileByHash(sha256 string, size int64) (*fileRecord, error)
+	ListFiles(trash bool) ([]FileRow, error)
+	CreateFile(f *fileRecord) error
+	CompleteFile(id string) error
+	ExpireFile(id string) error
+	ExpireIntents(now int64) (int64, error)
+	SoftDelete(id string, now int64) error
+	Restore(id string) error
+	TrashCandidates(olderThan int64) ([]TrashEntry, error)
+	RecountUsage() error
+}
+
+// readBackendsConfig parses backends.json. Saving is the store's job
+// (SaveBackends), so the config order is preserved by the store.
+func readBackendsConfig(configPath string) ([]Backend, error) {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -106,50 +101,15 @@ func loadBackends(db *sql.DB, configPath string) ([]Backend, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
-	for _, b := range cfg.Backends {
-		if _, err := db.Exec(
-			"INSERT OR REPLACE INTO backends VALUES (?,?,?,?,?)",
-			b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes); err != nil {
-			return nil, err
-		}
-	}
 	return cfg.Backends, nil
-}
-
-func backendUsage(db *sql.DB, name string) (int64, error) {
-	var used sql.NullInt64
-	err := db.QueryRow(
-		"SELECT COALESCE(SUM(size),0) FROM files WHERE backend=? "+
-			"AND status='completed' AND deleted_at IS NULL", name).Scan(&used)
-	if err != nil {
-		return 0, err
-	}
-	return used.Int64, nil
-}
-
-func backendReserved(db *sql.DB, name string) (int64, error) {
-	var reserved sql.NullInt64
-	err := db.QueryRow(
-		"SELECT COALESCE(SUM(size),0) FROM files WHERE backend=? "+
-			"AND status IN ('initiated','multipart') "+
-			"AND expires_at IS NOT NULL AND expires_at > ?",
-		name, time.Now().Unix()).Scan(&reserved)
-	if err != nil {
-		return 0, err
-	}
-	return reserved.Int64, nil
 }
 
 func effectiveCapacity(capacity int64) int64 {
 	return int64(float64(capacity) * WriteStopFraction)
 }
 
-func effectiveFree(db *sql.DB, b Backend) (int64, error) {
-	used, err := backendUsage(db, b.Name)
-	if err != nil {
-		return 0, err
-	}
-	reserved, err := backendReserved(db, b.Name)
+func effectiveFree(store Store, b Backend) (int64, error) {
+	used, reserved, err := store.BackendUsage(b.Name)
 	if err != nil {
 		return 0, err
 	}
@@ -164,34 +124,18 @@ func effectiveFree(db *sql.DB, b Backend) (int64, error) {
 // pools stay available for files only they can hold. A backend only
 // qualifies if its effective free space fits the file; nothing fits
 // -> nil, nil.
-func pickBackend(db *sql.DB, size int64) (*Backend, error) {
-	rows, err := db.Query("SELECT name, endpoint, bucket, region, capacity_bytes FROM backends")
+func pickBackend(store Store, size int64) (*Backend, error) {
+	all, err := store.ListBackends()
 	if err != nil {
 		return nil, err
 	}
-	var all []Backend
-	for rows.Next() {
-		var b Backend
-		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		all = append(all, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	// Materialize the rows first: with MaxOpenConns(1), calling
-	// effectiveFree (another query) while the rows cursor is still
-	// open deadlocks waiting for the one connection.
 	type candidate struct {
 		b    Backend
 		free int64
 	}
 	var candidates []candidate
 	for _, b := range all {
-		free, err := effectiveFree(db, b)
+		free, err := effectiveFree(store, b)
 		if err != nil {
 			return nil, err
 		}
@@ -209,15 +153,4 @@ func pickBackend(db *sql.DB, size int64) (*Backend, error) {
 		}
 	}
 	return &best.b, nil
-}
-
-func backendByName(db *sql.DB, name string) (*Backend, error) {
-	var b Backend
-	err := db.QueryRow(
-		"SELECT name, endpoint, bucket, region, capacity_bytes FROM backends WHERE name=?",
-		name).Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes)
-	if err != nil {
-		return nil, err
-	}
-	return &b, nil
 }

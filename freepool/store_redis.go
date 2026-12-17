@@ -1,0 +1,587 @@
+package main
+
+// Redis metadata store: the same Store interface on Redis (or any
+// Redis-protocol server: self-hosted, Upstash, Redis Cloud).
+//
+// Key layout (prefix "fp:"):
+//
+//	fp:backend:<name>   hash: endpoint, bucket, region, capacity_bytes, ord
+//	fp:backends         list of backend names, in backends.json order
+//	fp:file:<id>        hash: name, size, sha256, content_type, backend,
+//	                     bucket, obj_key, status, created_at, version,
+//	                     expires_at, deleted_at (absent when unset)
+//	fp:files:all        sorted set, score=created_at, member=id
+//	fp:files:trash      sorted set, score=deleted_at, member=id
+//	fp:intents          sorted set, score=expires_at, member=id
+//	                     (only initiated/multipart rows)
+//	fp:hash:<sha256>:<size>  string -> id, only for completed live files
+//	fp:used:<backend>       counter: completed live bytes
+//	fp:reserved:<backend>   counter: unexpired initiated/multipart bytes
+//
+// SQL computes usage with SUM on every read; Redis cannot, so the
+// counters are maintained by the same atomic step that changes a
+// file's status (Lua scripts below). If they ever drift, RecountUsage
+// re-derives them from a full scan (called by /api/reconcile).
+//
+// One deliberate difference from SQL: the SQL reserved figure counts
+// only intents whose expires_at is still in the future, evaluated at
+// read time. The Redis counters count an intent from creation until
+// it is completed, expired or deleted, so between an intent's expiry
+// moment and the next /api/reconcile the Redis reserved figure is
+// higher (conservative: it can only block placement, never
+// over-allocate). Reconcile heals it exactly.
+//
+// Leases are plain fields, exactly like the SQL stores; no Redis TTL
+// is relied on for correctness.
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+const redisPrefix = "fp:"
+
+type redisStore struct {
+	client *redis.Client
+}
+
+func (s *redisStore) Close() error { return s.client.Close() }
+
+// openRedisStore connects to Redis. dsn is a redis:// or rediss:// URL
+// (redis.ParseURL handles auth, db, TLS) or a bare host:port; empty
+// means 127.0.0.1:6379.
+func openRedisStore(dsn string) (*redisStore, error) {
+	var opts *redis.Options
+	var err error
+	if dsn == "" {
+		dsn = "127.0.0.1:6379"
+	}
+	if strings.HasPrefix(dsn, "redis://") || strings.HasPrefix(dsn, "rediss://") {
+		opts, err = redis.ParseURL(dsn)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		opts = &redis.Options{Addr: dsn}
+	}
+	client := redis.NewClient(opts)
+	if err := client.Ping(context.Background()).Err(); err != nil {
+		client.Close()
+		return nil, err
+	}
+	return &redisStore{client: client}, nil
+}
+
+func backendKey(name string) string { return redisPrefix + "backend:" + name }
+func fileKey(id string) string      { return redisPrefix + "file:" + id }
+func usedKey(backend string) string { return redisPrefix + "used:" + backend }
+func reservedKey(backend string) string {
+	return redisPrefix + "reserved:" + backend
+}
+func hashKey(sha256 string, size int64) string {
+	return redisPrefix + "hash:" + sha256 + ":" + strconv.FormatInt(size, 10)
+}
+
+func parseRedisInt(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
+
+func parseRedisFile(id string, m map[string]string) *fileRecord {
+	if len(m) == 0 {
+		return nil
+	}
+	f := &fileRecord{}
+	f.ID = id
+	f.Name = m["name"]
+	f.Size = parseRedisInt(m["size"])
+	f.SHA256 = m["sha256"]
+	f.ContentType = m["content_type"]
+	f.Backend = m["backend"]
+	f.Bucket = m["bucket"]
+	f.ObjKey = m["obj_key"]
+	f.Status = m["status"]
+	f.CreatedAt = parseRedisInt(m["created_at"])
+	f.Version = int(parseRedisInt(m["version"]))
+	if v, ok := m["expires_at"]; ok && v != "" {
+		n := parseRedisInt(v)
+		f.ExpiresAt = &n
+	}
+	if v, ok := m["deleted_at"]; ok && v != "" {
+		n := parseRedisInt(v)
+		f.DeletedAt = &n
+	}
+	return f
+}
+
+func (s *redisStore) ListBackends() ([]Backend, error) {
+	ctx := context.Background()
+	names, err := s.client.LRange(ctx, redisPrefix+"backends", 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return []Backend{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(names))
+	for i, name := range names {
+		cmds[i] = pipe.HGetAll(ctx, backendKey(name))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]Backend, 0, len(names))
+	for i, name := range names {
+		m, err := cmds[i].Result()
+		if err != nil || len(m) == 0 {
+			continue
+		}
+		out = append(out, Backend{
+			Name:          name,
+			Endpoint:      m["endpoint"],
+			Bucket:        m["bucket"],
+			Region:        m["region"],
+			CapacityBytes: parseRedisInt(m["capacity_bytes"]),
+		})
+	}
+	return out, nil
+}
+
+func (s *redisStore) DiskBackends() ([]Backend, error) {
+	all, err := s.ListBackends()
+	if err != nil {
+		return nil, err
+	}
+	var out []Backend
+	for _, b := range all {
+		if strings.HasSuffix(b.Name, "-disk") {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+func (s *redisStore) BackendByName(name string) (*Backend, error) {
+	m, err := s.client.HGetAll(context.Background(), backendKey(name)).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(m) == 0 {
+		return nil, ErrNotFound
+	}
+	return &Backend{
+		Name:          name,
+		Endpoint:      m["endpoint"],
+		Bucket:        m["bucket"],
+		Region:        m["region"],
+		CapacityBytes: parseRedisInt(m["capacity_bytes"]),
+	}, nil
+}
+
+func (s *redisStore) SaveBackends(backends []Backend) error {
+	ctx := context.Background()
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Del(ctx, redisPrefix+"backends")
+		for i, b := range backends {
+			pipe.HSet(ctx, backendKey(b.Name), map[string]any{
+				"endpoint":       b.Endpoint,
+				"bucket":         b.Bucket,
+				"region":         b.Region,
+				"capacity_bytes": b.CapacityBytes,
+				"ord":            i,
+			})
+			pipe.RPush(ctx, redisPrefix+"backends", b.Name)
+		}
+		return nil
+	})
+	return err
+}
+
+func (s *redisStore) BackendUsage(name string) (used, reserved int64, err error) {
+	ctx := context.Background()
+	vals, err := s.client.MGet(ctx, usedKey(name), reservedKey(name)).Result()
+	if err != nil {
+		return 0, 0, err
+	}
+	if v, ok := vals[0].(string); ok {
+		used = parseRedisInt(v)
+	}
+	if v, ok := vals[1].(string); ok {
+		reserved = parseRedisInt(v)
+	}
+	return used, reserved, nil
+}
+
+func (s *redisStore) GetFile(id string) (*fileRecord, error) {
+	m, err := s.client.HGetAll(context.Background(), fileKey(id)).Result()
+	if err != nil {
+		return nil, err
+	}
+	f := parseRedisFile(id, m)
+	if f == nil {
+		return nil, ErrNotFound
+	}
+	return f, nil
+}
+
+func (s *redisStore) FileByHash(sha256 string, size int64) (*fileRecord, error) {
+	ctx := context.Background()
+	id, err := s.client.Get(ctx, hashKey(sha256, size)).Result()
+	if err == redis.Nil {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.GetFile(id)
+	if err != nil {
+		return nil, err
+	}
+	// Defensive: the index is maintained to point only at completed
+	// live files, but never trust it blindly.
+	if f.Status != "completed" || f.DeletedAt != nil {
+		return nil, ErrNotFound
+	}
+	return f, nil
+}
+
+func (s *redisStore) ListFiles(trash bool) ([]FileRow, error) {
+	ctx := context.Background()
+	key := redisPrefix + "files:all"
+	if trash {
+		key = redisPrefix + "files:trash"
+	}
+	ids, err := s.client.ZRevRange(ctx, key, 0, 199).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []FileRow{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]FileRow, 0, len(ids))
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		f := parseRedisFile(id, m)
+		if f == nil {
+			continue
+		}
+		// The list API never exposed sha256 (the SQL list query does
+		// not select it); keep the Redis response byte-identical.
+		f.SHA256 = ""
+		if trash {
+			if f.Status != "deleted" || f.DeletedAt == nil {
+				continue
+			}
+		} else if f.Status == "deleted" || f.DeletedAt != nil {
+			continue
+		}
+		out = append(out, f.FileRow)
+	}
+	return out, nil
+}
+
+// Lua scripts: each status transition moves the file row and its
+// counters in one atomic step, so a crash mid-transition cannot
+// leave the counters out of sync with the rows.
+
+var createFileScript = redis.NewScript(`
+local status = ARGV[8]
+redis.call('HSET', KEYS[1],
+  'name', ARGV[1], 'size', ARGV[2], 'sha256', ARGV[3],
+  'content_type', ARGV[4], 'backend', ARGV[5], 'bucket', ARGV[6],
+  'obj_key', ARGV[7], 'status', status, 'created_at', ARGV[9],
+  'version', ARGV[10])
+if ARGV[11] ~= '' then
+  redis.call('HSET', KEYS[1], 'expires_at', ARGV[11])
+end
+redis.call('ZADD', KEYS[2], ARGV[9], ARGV[12])
+if status == 'completed' then
+  redis.call('INCRBY', KEYS[4], ARGV[2])
+  if ARGV[3] ~= '' then
+    redis.call('SET', KEYS[5], ARGV[12])
+  end
+elseif status == 'initiated' or status == 'multipart' then
+  redis.call('INCRBY', KEYS[3], ARGV[2])
+  if ARGV[11] ~= '' then
+    redis.call('ZADD', KEYS[6], ARGV[11], ARGV[12])
+  end
+end
+return 1
+`)
+
+// Returns 1 = created, 2 = already completed, 0 = not found.
+var completeFileScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status == 'completed' then return 2 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local size = redis.call('HGET', KEYS[1], 'size')
+local sha = redis.call('HGET', KEYS[1], 'sha256')
+redis.call('HSET', KEYS[1], 'status', 'completed')
+redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
+redis.call('INCRBY', 'fp:used:' .. backend, size)
+if sha and sha ~= '' then
+  redis.call('SET', 'fp:hash:' .. sha .. ':' .. size, ARGV[1])
+end
+return 1
+`)
+
+// Returns 1 = expired, 2 = not an active intent, 0 = not found.
+var expireFileScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status ~= 'initiated' and status ~= 'multipart' then return 2 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local size = redis.call('HGET', KEYS[1], 'size')
+redis.call('HSET', KEYS[1], 'status', 'expired')
+redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
+return 1
+`)
+
+// Returns 1 = trashed, 2 = already deleted, 0 = not found.
+var softDeleteScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status == 'deleted' then return 2 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local size = redis.call('HGET', KEYS[1], 'size')
+local sha = redis.call('HGET', KEYS[1], 'sha256')
+redis.call('HSET', KEYS[1], 'status', 'deleted', 'deleted_at', ARGV[2])
+redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+if status == 'completed' then
+  redis.call('INCRBY', 'fp:used:' .. backend, -tonumber(size))
+  if sha and sha ~= '' then
+    redis.call('DEL', 'fp:hash:' .. sha .. ':' .. size)
+  end
+elseif status == 'initiated' or status == 'multipart' then
+  redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
+  redis.call('ZREM', KEYS[3], ARGV[1])
+end
+return 1
+`)
+
+// Returns 1 = restored, 2 = not in trash, 0 = not found.
+var restoreScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status ~= 'deleted' then return 2 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local size = redis.call('HGET', KEYS[1], 'size')
+local sha = redis.call('HGET', KEYS[1], 'sha256')
+redis.call('HSET', KEYS[1], 'status', 'completed')
+redis.call('HDEL', KEYS[1], 'deleted_at')
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('INCRBY', 'fp:used:' .. backend, size)
+if sha and sha ~= '' then
+  redis.call('SET', 'fp:hash:' .. sha .. ':' .. size, ARGV[1])
+end
+return 1
+`)
+
+func (s *redisStore) CreateFile(f *fileRecord) error {
+	ctx := context.Background()
+	expires := ""
+	if f.ExpiresAt != nil {
+		expires = strconv.FormatInt(*f.ExpiresAt, 10)
+	}
+	_, err := createFileScript.Run(ctx, s.client,
+		[]string{
+			fileKey(f.ID),
+			redisPrefix + "files:all",
+			reservedKey(f.Backend),
+			usedKey(f.Backend),
+			hashKey(f.SHA256, f.Size),
+			redisPrefix + "intents",
+		},
+		f.Name, f.Size, f.SHA256, f.ContentType, f.Backend, f.Bucket,
+		f.ObjKey, f.Status, f.CreatedAt, f.Version, expires, f.ID,
+	).Result()
+	return err
+}
+
+func (s *redisStore) CompleteFile(id string) error {
+	ctx := context.Background()
+	res, err := completeFileScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *redisStore) ExpireFile(id string) error {
+	ctx := context.Background()
+	res, err := expireFileScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *redisStore) ExpireIntents(now int64) (int64, error) {
+	ctx := context.Background()
+	ids, err := s.client.ZRangeByScore(ctx, redisPrefix+"intents",
+		&redis.ZRangeBy{Min: "0", Max: strconv.FormatInt(now, 10)}).Result()
+	if err != nil {
+		return 0, err
+	}
+	var expired int64
+	for _, id := range ids {
+		res, err := expireFileScript.Run(ctx, s.client,
+			[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
+		if err != nil {
+			return expired, err
+		}
+		if res == 1 {
+			expired++
+		}
+	}
+	return expired, nil
+}
+
+func (s *redisStore) SoftDelete(id string, now int64) error {
+	ctx := context.Background()
+	res, err := softDeleteScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "files:trash", redisPrefix + "intents"},
+		id, now).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *redisStore) Restore(id string) error {
+	ctx := context.Background()
+	res, err := restoreScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "files:trash"}, id).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *redisStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
+	ctx := context.Background()
+	ids, err := s.client.ZRangeByScore(ctx, redisPrefix+"files:trash",
+		&redis.ZRangeBy{Min: "0", Max: strconv.FormatInt(olderThan, 10)}).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []TrashEntry{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]TrashEntry, 0, len(ids))
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		f := parseRedisFile(id, m)
+		if f == nil || f.Status != "deleted" || f.DeletedAt == nil {
+			continue
+		}
+		out = append(out, TrashEntry{
+			ID: f.ID, Name: f.Name, Size: f.Size, Backend: f.Backend,
+			Bucket: f.Bucket, Key: f.ObjKey, DeletedAt: *f.DeletedAt,
+		})
+	}
+	return out, nil
+}
+
+// RecountUsage re-derives the used/reserved counters from a full scan
+// of fp:files:all, so counter drift (crashed scripts, manual edits)
+// self-heals on the next /api/reconcile.
+func (s *redisStore) RecountUsage() error {
+	ctx := context.Background()
+	ids, err := s.client.ZRange(ctx, redisPrefix+"files:all", 0, -1).Result()
+	if err != nil {
+		return err
+	}
+	used := map[string]int64{}
+	reserved := map[string]int64{}
+	now := time.Now().Unix()
+	if len(ids) > 0 {
+		pipe := s.client.Pipeline()
+		cmds := make([]*redis.MapStringStringCmd, len(ids))
+		for i, id := range ids {
+			cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
+		for i, id := range ids {
+			m, err := cmds[i].Result()
+			if err != nil {
+				return err
+			}
+			f := parseRedisFile(id, m)
+			if f == nil || f.DeletedAt != nil {
+				continue
+			}
+			switch f.Status {
+			case "completed":
+				used[f.Backend] += f.Size
+			case "initiated", "multipart":
+				if f.ExpiresAt != nil && *f.ExpiresAt > now {
+					reserved[f.Backend] += f.Size
+				}
+			}
+		}
+	}
+	// Rewrite counters for every backend known to the store, so a
+	// backend whose files all vanished resets to zero instead of
+	// keeping a stale value.
+	backends, err := s.ListBackends()
+	if err != nil {
+		return err
+	}
+	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, b := range backends {
+			pipe.Set(ctx, usedKey(b.Name), used[b.Name], 0)
+			pipe.Set(ctx, reservedKey(b.Name), reserved[b.Name], 0)
+		}
+		return nil
+	})
+	return err
+}

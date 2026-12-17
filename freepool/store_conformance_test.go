@@ -1,0 +1,499 @@
+package main
+
+// Store conformance: the same scenarios run against every Store
+// implementation (SQLite, Redis, and — when a server is available —
+// MySQL and PostgreSQL), so a backend swap cannot silently change
+// placement, leases, dedup, trash or quota math.
+//
+// SQLite and Redis (miniredis) always run. A real Redis runs too when
+// FREEPOOL_TEST_REDIS_ADDR is set (it uses DB 15 and flushes it).
+// MySQL/PostgreSQL run when FREEPOOL_TEST_MYSQL_DSN /
+// FREEPOOL_TEST_PG_DSN is set; they are skipped by default because
+// they need a server.
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+func ptrInt64(v int64) *int64 { return &v }
+
+func newFile(id, backend string, size int64, status string, createdAt int64, expiresAt *int64) *fileRecord {
+	return &fileRecord{FileRow: FileRow{
+		ID: id, Name: "f-" + id, Size: size, ContentType: "text/plain",
+		Backend: backend, Bucket: "b", ObjKey: "k/" + id, Status: status,
+		CreatedAt: createdAt, Version: 1,
+	}, ExpiresAt: expiresAt}
+}
+
+// runConformance executes every scenario against a fresh store from
+// newStore (one store per scenario: pickBackend is global over all
+// backends, so scenarios must not share a store). Each scenario uses
+// its own backend names as well, so a failure names its scenario.
+func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
+	t.Helper()
+
+	t.Run("CreateCompleteAndUsage", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c1", Endpoint: "https://c1.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c1-f1", "c1", 100, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		used, reserved, err := s.BackendUsage("c1")
+		if err != nil || used != 0 || reserved != 100 {
+			t.Fatalf("after intent: used=%d reserved=%d err=%v (want 0, 100)", used, reserved, err)
+		}
+		if err := s.CompleteFile("c1-f1"); err != nil {
+			t.Fatalf("CompleteFile: %v", err)
+		}
+		used, reserved, err = s.BackendUsage("c1")
+		if err != nil || used != 100 || reserved != 0 {
+			t.Fatalf("after complete: used=%d reserved=%d err=%v (want 100, 0)", used, reserved, err)
+		}
+		f, err := s.GetFile("c1-f1")
+		if err != nil || f.Status != "completed" || f.ExpiresAt != nil {
+			t.Fatalf("GetFile after complete: %+v err %v", f, err)
+		}
+		// Completing twice is a no-op success (the handler relies on it).
+		if err := s.CompleteFile("c1-f1"); err != nil {
+			t.Fatalf("second CompleteFile: %v", err)
+		}
+		used, _, _ = s.BackendUsage("c1")
+		if used != 100 {
+			t.Fatalf("double complete changed usage to %d", used)
+		}
+	})
+
+	t.Run("Dedup", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c2", Endpoint: "https://c2.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		f := newFile("c2-f1", "c2", 100, "completed", now, nil)
+		f.SHA256 = "abc123"
+		if err := s.CreateFile(f); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		dup, err := s.FileByHash("abc123", 100)
+		if err != nil || dup.ID != "c2-f1" {
+			t.Fatalf("FileByHash: got %+v err %v", dup, err)
+		}
+		if _, err := s.FileByHash("abc123", 101); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("wrong size should be ErrNotFound, got %v", err)
+		}
+		if _, err := s.FileByHash("nope", 100); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown hash should be ErrNotFound, got %v", err)
+		}
+		// Soft-deleted files are not dedup targets; restoring brings
+		// the target back.
+		if err := s.SoftDelete("c2-f1", now); err != nil {
+			t.Fatalf("SoftDelete: %v", err)
+		}
+		if _, err := s.FileByHash("abc123", 100); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("deleted file should not dedup, got %v", err)
+		}
+		if err := s.Restore("c2-f1"); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if _, err := s.FileByHash("abc123", 100); err != nil {
+			t.Fatalf("restored file should dedup again: %v", err)
+		}
+	})
+
+	t.Run("BestFitPick", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s,
+			Backend{Name: "c3-small", Endpoint: "https://s.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
+			Backend{Name: "c3-big", Endpoint: "https://l.example", Bucket: "b", Region: "auto", CapacityBytes: 2000},
+		)
+		// Effective free: small 85, big 1700. 50 fits both -> small wins.
+		b, err := pickBackend(s, 50)
+		if err != nil || b == nil || b.Name != "c3-small" {
+			t.Fatalf("expected c3-small, got %+v err %v", b, err)
+		}
+		// 100 fits only big.
+		b, err = pickBackend(s, 100)
+		if err != nil || b == nil || b.Name != "c3-big" {
+			t.Fatalf("expected c3-big, got %+v err %v", b, err)
+		}
+		// Nothing fits 2000.
+		b, err = pickBackend(s, 2000)
+		if err != nil || b != nil {
+			t.Fatalf("expected nil, got %+v err %v", b, err)
+		}
+	})
+
+	t.Run("ExpireIntents", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c4", Endpoint: "https://c4.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		// Both intents start live (handlers only ever create intents
+		// with a future expiry); ExpireIntents is driven with a
+		// later "now" so the stale one expires and the live one does
+		// not.
+		if err := s.CreateFile(newFile("c4-f1", "c4", 100, "initiated", now, ptrInt64(now+10))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.CreateFile(newFile("c4-f2", "c4", 50, "multipart", now, ptrInt64(now+3600))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if _, reserved, _ := s.BackendUsage("c4"); reserved != 150 {
+			t.Fatalf("reserved before expire: got %d, want 150", reserved)
+		}
+		if n, err := s.ExpireIntents(now); err != nil || n != 0 {
+			t.Fatalf("ExpireIntents(now): n=%d err=%v (want 0)", n, err)
+		}
+		n, err := s.ExpireIntents(now + 20)
+		if err != nil || n != 1 {
+			t.Fatalf("ExpireIntents(now+20): n=%d err=%v (want 1)", n, err)
+		}
+		f, err := s.GetFile("c4-f1")
+		if err != nil || f.Status != "expired" {
+			t.Fatalf("expired file status: %+v err %v", f, err)
+		}
+		if _, reserved, _ := s.BackendUsage("c4"); reserved != 50 {
+			t.Fatalf("reserved after expire: got %d, want 50", reserved)
+		}
+		// Second pass expires nothing.
+		if n, _ := s.ExpireIntents(now + 20); n != 0 {
+			t.Fatalf("second ExpireIntents: n=%d, want 0", n)
+		}
+	})
+
+	t.Run("SoftDeleteRestoreTrash", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c5", Endpoint: "https://c5.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c5-f1", "c5", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.CreateFile(newFile("c5-f2", "c5", 200, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		// Trash an 8-day-old deletion; keep the other file live.
+		if err := s.SoftDelete("c5-f1", now-8*24*3600); err != nil {
+			t.Fatalf("SoftDelete: %v", err)
+		}
+		live, err := s.ListFiles(false)
+		if err != nil {
+			t.Fatalf("ListFiles: %v", err)
+		}
+		for _, f := range live {
+			if f.ID == "c5-f1" {
+				t.Fatalf("deleted file still in live list")
+			}
+		}
+		trash, err := s.ListFiles(true)
+		if err != nil {
+			t.Fatalf("ListFiles trash: %v", err)
+		}
+		found := false
+		for _, f := range trash {
+			if f.ID == "c5-f1" {
+				found = true
+				if f.DeletedAt == nil {
+					t.Fatalf("trash entry missing deleted_at")
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("deleted file missing from trash list: %+v", trash)
+		}
+		cands, err := s.TrashCandidates(now - TrashRetentionSeconds)
+		if err != nil {
+			t.Fatalf("TrashCandidates: %v", err)
+		}
+		if len(cands) != 1 || cands[0].ID != "c5-f1" {
+			t.Fatalf("TrashCandidates: got %+v, want [c5-f1]", cands)
+		}
+		// Usage drops on delete and comes back on restore.
+		if used, _, _ := s.BackendUsage("c5"); used != 200 {
+			t.Fatalf("used after delete: got %d, want 200", used)
+		}
+		if err := s.Restore("c5-f1"); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		if used, _, _ := s.BackendUsage("c5"); used != 300 {
+			t.Fatalf("used after restore: got %d, want 300", used)
+		}
+	})
+
+	t.Run("QuotaWriteStop", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c6", Endpoint: "https://c6.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c6-f1", "c6", 800, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		// Effective free is 850-800=50: 100 does not fit, 50 does.
+		if b, _ := pickBackend(s, 100); b != nil {
+			t.Fatalf("85%% write-stop should block 100 bytes, got %s", b.Name)
+		}
+		// Reserved counts too: an 800-byte live intent on top of the
+		// 800 completed bytes leaves nothing.
+		if err := s.CreateFile(newFile("c6-f2", "c6", 800, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if b, _ := pickBackend(s, 1); b != nil {
+			t.Fatalf("reserved bytes should block placement, got %s", b.Name)
+		}
+	})
+
+	t.Run("BackendOrder", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s,
+			Backend{Name: "c7-b", Endpoint: "https://b.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
+			Backend{Name: "c7-a-disk", Endpoint: "https://a.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
+			Backend{Name: "c7-c-disk", Endpoint: "https://c.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
+		)
+		all, err := s.ListBackends()
+		if err != nil {
+			t.Fatalf("ListBackends: %v", err)
+		}
+		var names []string
+		for _, b := range all {
+			if strings.HasPrefix(b.Name, "c7-") {
+				names = append(names, b.Name)
+			}
+		}
+		if len(names) != 3 || names[0] != "c7-b" || names[1] != "c7-a-disk" || names[2] != "c7-c-disk" {
+			t.Fatalf("backend order wrong: %v", names)
+		}
+		disks, err := s.DiskBackends()
+		if err != nil {
+			t.Fatalf("DiskBackends: %v", err)
+		}
+		var diskNames []string
+		for _, b := range disks {
+			if strings.HasPrefix(b.Name, "c7-") {
+				diskNames = append(diskNames, b.Name)
+			}
+		}
+		if len(diskNames) != 2 || diskNames[0] != "c7-a-disk" || diskNames[1] != "c7-c-disk" {
+			t.Fatalf("disk backends wrong: %v", diskNames)
+		}
+		if _, err := s.BackendByName("c7-b"); err != nil {
+			t.Fatalf("BackendByName: %v", err)
+		}
+		if _, err := s.BackendByName("c7-missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("missing backend should be ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("RecountUsage", func(t *testing.T) {
+		s := newStore(t)
+		// Recounting must not change correct usage (SQL: no-op,
+		// Redis: re-derives the counters from the rows).
+		saveBackends(t, s, Backend{Name: "c8", Endpoint: "https://c8.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c8-f1", "c8", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.CreateFile(newFile("c8-f2", "c8", 50, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.RecountUsage(); err != nil {
+			t.Fatalf("RecountUsage: %v", err)
+		}
+		if used, reserved, _ := s.BackendUsage("c8"); used != 100 || reserved != 50 {
+			t.Fatalf("usage after recount: used=%d reserved=%d (want 100, 50)", used, reserved)
+		}
+	})
+
+	t.Run("GetFileNotFound", func(t *testing.T) {
+		s := newStore(t)
+		if _, err := s.GetFile("does-not-exist"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetFile missing should be ErrNotFound, got %v", err)
+		}
+	})
+}
+
+func TestConformanceSQLite(t *testing.T) {
+	runConformance(t, func(t *testing.T) Store { return testStore(t) })
+}
+
+func TestConformanceRedisMiniredis(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis: %v", err)
+	}
+	defer mr.Close()
+	runConformance(t, func(t *testing.T) Store {
+		mr.FlushAll()
+		s, err := openRedisStore(mr.Addr())
+		if err != nil {
+			t.Fatalf("openRedisStore: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	})
+}
+
+// TestRedisRecountSelfHeals corrupts a Redis counter directly, then
+// checks RecountUsage restores the true value from the rows.
+func TestRedisRecountSelfHeals(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatalf("miniredis: %v", err)
+	}
+	defer mr.Close()
+	s, err := openRedisStore(mr.Addr())
+	if err != nil {
+		t.Fatalf("openRedisStore: %v", err)
+	}
+	defer s.Close()
+	saveBackends(t, s, Backend{Name: "r1", Endpoint: "https://r1.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+	now := time.Now().Unix()
+	if err := s.CreateFile(newFile("r1-f1", "r1", 100, "completed", now, nil)); err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+	if err := client.Set(t.Context(), "fp:used:r1", 999999, 0).Err(); err != nil {
+		t.Fatalf("corrupt counter: %v", err)
+	}
+	if used, _, _ := s.BackendUsage("r1"); used != 999999 {
+		t.Fatalf("corruption did not take: used=%d", used)
+	}
+	if err := s.RecountUsage(); err != nil {
+		t.Fatalf("RecountUsage: %v", err)
+	}
+	if used, _, _ := s.BackendUsage("r1"); used != 100 {
+		t.Fatalf("recount did not heal: used=%d, want 100", used)
+	}
+}
+
+func TestConformanceRedisLive(t *testing.T) {
+	addr := os.Getenv("FREEPOOL_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set FREEPOOL_TEST_REDIS_ADDR to run against a real Redis (uses DB 15, flushed first)")
+	}
+	runConformance(t, func(t *testing.T) Store {
+		s, err := openRedisStore("redis://" + addr + "/15")
+		if err != nil {
+			t.Fatalf("openRedisStore: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if err := s.client.FlushDB(t.Context()).Err(); err != nil {
+			t.Fatalf("FlushDB: %v", err)
+		}
+		return s
+	})
+}
+
+func TestConformanceMySQL(t *testing.T) {
+	dsn := os.Getenv("FREEPOOL_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("set FREEPOOL_TEST_MYSQL_DSN to run against a real MySQL (tables are dropped first)")
+	}
+	runConformance(t, func(t *testing.T) Store {
+		dropSQLTables(t, "mysql", dsn)
+		s, err := openSQLStore(dialectMySQL, dsn)
+		if err != nil {
+			t.Fatalf("openSQLStore mysql: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	})
+}
+
+func TestConformancePostgres(t *testing.T) {
+	dsn := os.Getenv("FREEPOOL_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("set FREEPOOL_TEST_PG_DSN to run against a real PostgreSQL (tables are dropped first)")
+	}
+	runConformance(t, func(t *testing.T) Store {
+		dropSQLTables(t, "postgres", dsn)
+		s, err := openSQLStore(dialectPostgres, dsn)
+		if err != nil {
+			t.Fatalf("openSQLStore postgres: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	})
+}
+
+func dropSQLTables(t *testing.T, driver, dsn string) {
+	t.Helper()
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{"DROP TABLE IF EXISTS files", "DROP TABLE IF EXISTS backends"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+}
+
+// --- dialect unit tests (no server needed) ---
+
+func TestDialectPlaceholders(t *testing.T) {
+	q := "SELECT a FROM t WHERE x=? AND y=? AND z=?"
+	if got := dialectSQLite.q(q); got != q {
+		t.Fatalf("sqlite should pass through: %q", got)
+	}
+	if got := dialectMySQL.q(q); got != q {
+		t.Fatalf("mysql should pass through: %q", got)
+	}
+	want := "SELECT a FROM t WHERE x=$1 AND y=$2 AND z=$3"
+	if got := dialectPostgres.q(q); got != want {
+		t.Fatalf("postgres: got %q, want %q", got, want)
+	}
+	if got := dialectPostgres.q("SELECT 1"); got != "SELECT 1" {
+		t.Fatalf("postgres no-placeholder query changed: %q", got)
+	}
+}
+
+func TestDialectDDLAndUpsert(t *testing.T) {
+	for _, d := range []sqlDialect{dialectSQLite, dialectMySQL, dialectPostgres} {
+		ddl := strings.Join(d.ddl(), "\n")
+		if !strings.Contains(ddl, "backends") || !strings.Contains(ddl, "files") {
+			t.Fatalf("%s DDL missing tables: %s", d, ddl)
+		}
+		if !strings.Contains(ddl, "expires_at") || !strings.Contains(ddl, "deleted_at") {
+			t.Fatalf("%s DDL missing lease/trash columns", d)
+		}
+	}
+	if !strings.Contains(dialectMySQL.ddl()[0], "ord") {
+		t.Fatalf("mysql backends DDL should carry the ord column")
+	}
+	if !strings.Contains(dialectPostgres.ddl()[0], "ord") {
+		t.Fatalf("postgres backends DDL should carry the ord column")
+	}
+	if !strings.Contains(dialectSQLite.upsertBackend(), "INSERT OR REPLACE") {
+		t.Fatalf("sqlite upsert wrong: %q", dialectSQLite.upsertBackend())
+	}
+	if !strings.Contains(dialectMySQL.upsertBackend(), "ON DUPLICATE KEY UPDATE") {
+		t.Fatalf("mysql upsert wrong: %q", dialectMySQL.upsertBackend())
+	}
+	if !strings.Contains(dialectPostgres.upsertBackend(), "ON CONFLICT") {
+		t.Fatalf("postgres upsert wrong: %q", dialectPostgres.upsertBackend())
+	}
+	// Regression: the upsert statement itself must survive placeholder
+	// translation — SaveBackends used to Exec the raw template, so
+	// Postgres got literal `?` and failed (live run 2026-12-17).
+	translated := dialectPostgres.q(dialectPostgres.upsertBackend())
+	if strings.Contains(translated, "?") {
+		t.Fatalf("postgres upsert still has raw placeholders: %q", translated)
+	}
+	for _, want := range []string{"$1", "$2", "$3", "$4", "$5", "$6"} {
+		if !strings.Contains(translated, want) {
+			t.Fatalf("postgres upsert missing %s: %q", want, translated)
+		}
+	}
+	if dialectSQLite.orderBy() != "ORDER BY rowid" {
+		t.Fatalf("sqlite should order by rowid, got %q", dialectSQLite.orderBy())
+	}
+	if dialectMySQL.orderBy() != "ORDER BY ord" || dialectPostgres.orderBy() != "ORDER BY ord" {
+		t.Fatalf("mysql/postgres should order by ord")
+	}
+}
