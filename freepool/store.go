@@ -224,10 +224,29 @@ type Store interface {
 	// re-reads); a missing row returns ErrNotFound. The file name
 	// is untouched — only folder_id changes.
 	MoveFile(id, folderID string) (applied bool, err error)
-	// SetFileFolderAndName is the migration-only write: it sets a
-	// file's folder and basename unconditionally. Only migrateFolders
-	// calls it, single-threaded at startup.
+	// SetFileFolderAndName sets a file's folder and basename
+	// unconditionally, in one UPDATE. migrateFolders calls it
+	// single-threaded at startup; WebDAV file MOVE calls it too
+	// when the destination name differs (a move that only changes
+	// the folder uses the guarded MoveFile instead). The single
+	// UPDATE keeps folder_id + name consistent; two concurrent
+	// moves of the same file end in one of two valid states, and
+	// files cannot create tree cycles, so the weaker guard is fine.
 	SetFileFolderAndName(id, folderID, name string) error
+	// --- dead properties for WebDAV (v0.6.0) ---
+	// A dead property is one client-stored (namespace, name) -> value
+	// pair attached to a file or a folder, set via PROPPATCH and
+	// returned in PROPFIND allprop. The name is Clark notation
+	// "{namespace}local". ownerType is "file" or "folder" (the root
+	// collection is a folder with ownerID ""). Values are the raw
+	// inner XML of the property element. Props are metadata only:
+	// purging a file or deleting a folder should also drop its props
+	// (callers use DeletePropsFor; orphaned props are unreachable
+	// and never surface).
+	SetProp(ownerType, ownerID, name, value string) error
+	GetProps(ownerType, ownerID string) (map[string]string, error)
+	DeleteProp(ownerType, ownerID, name string) error
+	DeletePropsFor(ownerType, ownerID string) error
 }
 
 // readBackendsConfig parses backends.json. Saving is the store's job

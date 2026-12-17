@@ -117,11 +117,27 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## 文件夹（v0.5.0，元数据层）
 
-文件夹只是元数据表里的一行（`folders` 表 / Redis `fp:folder:*`），后端上没有任何目录或占位对象。文件带 `folder_id`（空 = 根目录），名字只存 basename；虚拟路径（`照片/2026/a.jpg`）由 `folders.go` 的 `virtualPath` 沿父链拼出来，S3/WebDAV 翻译层以后复用同一批 helper。对象 key 从 v0.5.0 起是扁平的文件 id，改名/移动文件夹不改 key；老文件保留原来的 key，永不重写。
+文件夹只是元数据表里的一行（`folders` 表 / Redis `fp:folder:*`），后端上没有任何目录或占位对象。文件带 `folder_id`（空 = 根目录），名字只存 basename；虚拟路径（`照片/2026/a.jpg`）由 `folders.go` 的 `virtualPath` 沿父链拼出来，WebDAV 挂载（v0.6.0）复用同一批 helper。对象 key 从 v0.5.0 起是扁平的文件 id，改名/移动文件夹不改 key；老文件保留原来的 key，永不重写。
 
 - 同一父文件夹下名字唯一；移进自己或子孙文件夹返回 409；改名/移动/删除都走条件更新（和 purge 抢占同一套 applied 模式），并发移动只有一个赢。
 - 删文件夹：子树里的活文件先进回收站，再删文件夹行；空文件夹直接消失。文件夹本身没有回收站状态，恢复时文件夹没了就回到根目录。
 - 迁移：每次打开 store 时跑一次，幂等——名字里带 `/` 的老文件拆成文件夹行 + basename，key 不动。发版前已在真实旧库的拷贝上验证过。
+
+## WebDAV（v0.6.0，原生挂载）
+
+挂在 freepool 二进制内部（`dav.go`），与 REST API 共用 store、审计和设置，默认路径 `/dav`，挂在现有域名上：`https://files.xpro.wang/dav/`（没有单独子域名）。设置页 WebDAV 区开关，默认关；改挂载路径需重启，开关即时生效。
+
+- **认证：** HTTP Basic（设置里的用户名/密码，密码 AES-GCM 加密存储，界面掩码、留空不改），Bearer token 和 OAuth session cookie 也可。未授权返回 401 + Basic challenge。
+- **方法：** OPTIONS（`DAV: 1, 2`）、PROPFIND（Depth 0/1，infinity 按 `dav_max_depth` 截到 1）、GET、HEAD、PUT、DELETE、MKCOL、MOVE、COPY、LOCK、UNLOCK、PROPPATCH。所有变更写审计（`dav-put`、`dav-delete` 等）。
+- **上传——中转（默认，`dav_relay_uploads=true`）：** 请求体经 FreePool 流向后端，复用 intent → PUT → complete（HEAD 核对）流程。有 Content-Length 直接流式上传；chunked/无长度先落盘到 `<db 目录>/.dav-staging`（启动时清孤儿文件），再上传。单 PUT ≤ 5 GiB（`dav_max_upload_bytes`，超了 413），85% 停写线适用（507）。新建 201、覆盖 204（旧版进回收站）。PUT 不自动建中间文件夹，父目录不存在返回 409。
+- **上传——重定向（`dav_relay_uploads=false`）：** 建 intent（必须有 Content-Length，否则 411），返回 307 到预签名 PUT 地址。尽力而为：很多客户端（尤其 Finder）不会在 307 后重发正文。客户端若已直接 PUT 成功，下次访问时懒完成（HEAD 核对后发布）。
+- **GET：** 普通 GET 302 到预签名下载地址（同 `/api/download`）；Range GET 走服务器中转（重定向会丢 Range 头）。
+- **存储来源（`dav_backend`）：** 为空 = 与网页上传一样的最佳适配；填后端名（`u3` / `gaia-disk` / `titan-disk` / `sphinx-disk`）则 WebDAV 上传只进该后端，保存时校验名字存在。
+- **MOVE** 只改元数据，跨后端也行。**COPY** 只限同一后端（否则 502）：U3 用 S3 CopyObject，pool-agent 用服务器中转流式复制——pool-agent 没有 CopyObject（它对 CopyObject 返回 200 但存一个空对象），所以复制完一定 HEAD 核对大小，不对就回退到中转复制。文件夹 COPY 递归。
+- **LOCK：** 独占写锁，只在内存里（重启丢失），超时取 `dav_lock_timeout_seconds`（默认 3600），带 `If` 头的 LOCK 是刷新，PROPFIND 带 `lockdiscovery`。没带 token 对锁定资源 PUT/DELETE/MOVE 返回 423。
+- **PROPPATCH / 死属性：** 按文件/文件夹存（`dav_props` 表 / Redis hash），逐属性回状态；live 属性（resourcetype、getcontentlength 等）受保护（403）。`allprop` 会带上死属性。
+- **v1 限制：** 超过 5 GiB 没有分片中转上传，不支持 lock-null 资源，没有单独的 `dav.xpro.wang` 子域名。面向用户的 S3 兼容网关是另外的事。
+- **客户端：** rclone（`rclone config create fp webdav url https://files.xpro.wang/dav/ user dav pass …`；2026-12-17 已在本地测试实例上用 rclone 1.76.1 验证：MKCOL、PUT、GET 逐字节一致（含 20 MB 文件）、MOVE、COPY、中文名、LOCK 423/204）、macOS Finder（连接服务器）、任何支持 Basic 认证的 DAV 客户端。
 
 ## 实测
 

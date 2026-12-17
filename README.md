@@ -41,8 +41,8 @@ Drive-style storage. FreePool does the boring thing instead:
   `/complete` HEAD-verifies the size before publishing. Expired intents
   are swept by the reconciler.
 - **Copy-on-write versions, soft-delete trash (7 days), sha256 dedup.**
-- **S3-native API only.** WebDAV is a possible translation layer on top;
-  SMB/NFS/FTP are left to rclone mounts.
+- **WebDAV is native since v0.6.0** (same binary, same store, see
+  below). SMB/NFS/FTP are left to rclone mounts.
 
 ## Layout
 
@@ -60,6 +60,8 @@ Drive-style storage. FreePool does the boring thing instead:
 │   ├── store_redis.go     # Redis (KV counters, Lua transitions, recount)
 │   ├── store_conformance_test.go  # same scenarios vs SQLite + Redis
 │   ├── sigv4.go           # SigV4 signing / presigned URLs (hand-rolled)
+│   ├── dav.go             # native WebDAV mount (v0.6.0): PROPFIND/PUT/GET/MOVE/COPY/LOCK/PROPPATCH
+│   ├── dav_test.go        # WebDAV tests (httptest + fake S3 backend)
 │   ├── nodes.go           # GET /api/nodes: polls pool-agents' /health
 │   ├── Dockerfile         # multi-stage build → ghcr.io/b1tzer/freepool
 │   └── ui/index.html      # management UI (single file, go:embed)
@@ -312,8 +314,8 @@ Folders are rows in the metadata store (`folders` table / Redis
 `fp:folder:*`), never real directories or objects on a backend. A
 file carries `folder_id` ("" = root) and its stored name is the
 basename only; the virtual path ("照片/2026/a.jpg") is computed by
-walking parents (`virtualPath` in `folders.go` — the future S3/WebDAV
-adapters will reuse it to present the tree as keys/collections).
+walking parents (`virtualPath` in `folders.go`, reused by the
+WebDAV mount since v0.6.0 to present the tree as collections).
 Object keys are flat file ids since v0.5.0, so renaming or moving a
 folder never changes a key — and the old single-PUT vs multipart
 key-encoding split is gone. Existing files keep the key they were
@@ -335,6 +337,67 @@ created with (never re-keyed).
 - Reconcile reports live files whose `folder_id` points at a missing
   folder row (`dangling_folders`, report-only); the listing shows
   such files at the root so they stay visible.
+
+## WebDAV (v0.6.0, native)
+
+Mounted inside the freepool binary at a configurable prefix
+(default `/dav`) on the existing host — `https://files.xpro.wang/dav/`,
+no separate subdomain. Enable it in the Settings tab (WebDAV section)
+or via `POST /api/settings` (`webdav.enabled`); it ships disabled.
+Changing the mount prefix needs a restart (routes are registered at
+startup); toggling it on/off takes effect immediately.
+
+- **Auth:** HTTP Basic with the username/password from Settings
+  (password AES-GCM-encrypted at rest, masked in the UI, blank means
+  keep). The Bearer API token and the OAuth session cookie are also
+  accepted. Missing/invalid credentials get 401 with a Basic challenge.
+- **Methods:** OPTIONS (`DAV: 1, 2`), PROPFIND (Depth 0/1; infinity is
+  capped by `dav_max_depth`, default 1), GET, HEAD, PUT, DELETE, MKCOL,
+  MOVE, COPY, LOCK, UNLOCK, PROPPATCH. All mutations are audited
+  (`dav-put`, `dav-delete`, …).
+- **Uploads — relay (default, `dav_relay_uploads=true`):** the body
+  streams through FreePool to the backend with the shared intent →
+  PUT → complete (HEAD-verify) flow. Content-Length present: streamed
+  straight through; chunked/no-length: staged under
+  `<db-dir>/.dav-staging` first (swept on startup), then uploaded.
+  Single-PUT only, ≤ 5 GiB by default (`dav_max_upload_bytes`, 413
+  beyond), 85% write-stop applies (507). New file → 201, overwrite →
+  204 (old version goes to trash). PUT never auto-creates intermediate
+  folders: missing parent is 409.
+- **Uploads — redirect (`dav_relay_uploads=false`):** intent is created
+  (Content-Length required, else 411) and the client gets 307 to the
+  presigned PUT URL. Best-effort: many clients (notably Finder) do not
+  resend the body on a redirect. A client that did PUT directly is
+  completed lazily on next access (HEAD-verified, then published).
+- **GET:** plain GET is a 302 to the presigned download URL (same as
+  `/api/download`); Range GET is relayed through the server, because a
+  redirect would drop the Range header.
+- **Storage source (`dav_backend`):** empty = best-fit placement like
+  the REST API; a backend name (`u3`, `gaia-disk`, `titan-disk`,
+  `sphinx-disk`) pins WebDAV uploads to that backend (validated
+  against the backend list when saved).
+- **MOVE** is metadata-only and works across backends. **COPY** is
+  same-backend only (502 otherwise): S3 CopyObject where the backend
+  supports it (U3), relayed stream copy otherwise — pool-agent has no
+  CopyObject (it answers 200 with an empty body), so the copied object
+  is always HEAD size-checked and a mismatch falls back to the relayed
+  copy. Folder COPY is recursive.
+- **LOCK:** exclusive write locks, in-memory only (lost on restart),
+  timeout from `dav_lock_timeout_seconds` (default 3600), refresh via
+  LOCK with an `If` header, `lockdiscovery` in PROPFIND. PUT/DELETE/
+  MOVE to a locked resource without its token get 423.
+- **PROPPATCH / dead properties:** stored per file/folder
+  (`dav_props` table / Redis hash), set/remove with per-property
+  status in the multistatus; live properties (resourcetype,
+  getcontentlength, …) are protected (403). Included in `allprop`.
+- **Limits (v1):** no multipart relay upload over 5 GiB, no
+  lock-null resources, no separate `dav.xpro.wang` subdomain. A
+  user-facing S3-compatible gateway is a separate follow-up.
+- **Clients:** rclone (`rclone config create fp webdav url
+  https://files.xpro.wang/dav/ user dav pass …`, verified 2026-12-17
+  against a local test instance: MKCOL, PUT, GET byte-identical
+  including a 20 MB file, MOVE, COPY, unicode names, LOCK 423/204),
+  macOS Finder (Connect to Server), any DAV client speaking Basic auth.
 
 ## Two signature pitfalls (already fixed — don't "fix" them back)
 
@@ -384,9 +447,10 @@ layout and the honest migration path.
 
 - Verified end-to-end against a real U3 bucket and against three
   pool-agent disks (including 9 GiB multipart uploads, byte-identical).
-- No WebDAV / SMB / NFS / FTP native implementation. Logical folders
-  exist only at the service layer (name prefixes); S3 itself has no
-  folders.
+  WebDAV (v0.6.0) is verified against a local pool-agent instance with
+  rclone (see the WebDAV section).
+- No SMB / NFS / FTP native implementation. Logical folders exist only
+  at the service layer (name prefixes); S3 itself has no folders.
 - Trash is physically purged by `/api/reconcile` past the configured
   retention (default 7 days) and by hand via purge / purge-all; orphan
   objects are reported, never auto-deleted.

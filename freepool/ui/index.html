@@ -143,6 +143,20 @@
       <p>停写线 <input type="text" id="setFrac" style="width:70px;display:inline-block" autocomplete="off"> %（50–95，默认 85；用到这里就只读不写）</p>
       <p>回收站保留 <input type="text" id="setTrashDays" style="width:70px;display:inline-block" autocomplete="off"> 天（1–90，默认 7）</p>
       <p><label><input type="checkbox" id="setVerify"> 上传完成时 HEAD 核对远端文件大小</label></p>
+      <h3 style="margin:12px 0 6px;font-size:15px">WebDAV</h3>
+      <p><label><input type="checkbox" id="setDavEnabled"> 启用 WebDAV</label>
+      <span class="muted" id="setDavHas"></span></p>
+      <p>挂载路径 <input type="text" id="setDavPrefix" placeholder="/dav" autocomplete="off"> <span class="muted">（改路径需重启服务）</span></p>
+      <p><input type="text" id="setDavUsername" placeholder="用户名" autocomplete="off"></p>
+      <p><input type="password" id="setDavPassword" placeholder="密码（已设置时留空不改）" autocomplete="off"></p>
+      <p>存储来源 <select id="setDavBackend"></select> <span class="muted">（自动 = 与网页上传一样的最佳适配；指定后端则 WebDAV 上传只进该后端）</span></p>
+      <p><label><input type="checkbox" id="setDavRelay"> 服务器中转上传（默认开；关掉后 PUT 返回 307 跳到预签名地址，Finder 等客户端不跟随 307 重发正文，基本不可用）</label></p>
+      <p>单次上传上限 <input type="text" id="setDavMaxMB" style="width:80px;display:inline-block" autocomplete="off"> MB（默认 5120，即 5 GiB；超过走分片上传的网页端）</p>
+      <p>锁超时 <input type="text" id="setDavLockTimeout" style="width:80px;display:inline-block" autocomplete="off"> 秒（60–86400，默认 3600）</p>
+      <p>PROPFIND 最大深度 <select id="setDavMaxDepth"><option value="0">0（仅自身）</option><option value="1">1（自身 + 直接子项）</option></select></p>
+      <p class="muted">用法（启用后）：</p>
+      <pre id="davUsage" style="white-space:pre-wrap;word-break:break-all;background:#f6f6f6;padding:8px;border-radius:6px"></pre>
+      <p><button class="act" id="copyDavRcloneBtn">复制 rclone 配置</button> <span id="davCopyMsg" class="muted"></span></p>
       <p><button class="act primary" id="saveSettingsBtn">保存设置</button> <span id="settingsMsg" class="muted"></span></p>
       <p class="muted">元数据存储后端（SQLite / MySQL / Postgres / Redis）的切换需要重启服务，不在这里改：改环境变量 FREEPOOL_STORE 后重启。</p>
     </section>
@@ -496,9 +510,53 @@ async function loadSettings() {
   $("setVerify").checked = !!d.verify_on_complete;
   $("setFrac").value = Math.round(d.write_stop_fraction * 100);
   $("setTrashDays").value = d.trash_retention_days;
+  // WebDAV (v0.6.0).
+  const dv = d.webdav || {};
+  $("setDavEnabled").checked = !!dv.enabled;
+  $("setDavPrefix").value = dv.prefix || "/dav";
+  $("setDavUsername").value = dv.username || "";
+  $("setDavPassword").value = "";
+  $("setDavHas").textContent = dv.has_password ? "密码已设置（… " + dv.password_last4 + "）" : "未设置密码";
+  $("setDavRelay").checked = dv.relay_uploads !== false;
+  $("setDavMaxMB").value = Math.round((dv.max_upload_bytes || 5 * 1024 * 1024 * 1024) / 1024 / 1024);
+  $("setDavLockTimeout").value = dv.lock_timeout_seconds || 3600;
+  $("setDavMaxDepth").value = String(dv.max_depth == null ? 1 : dv.max_depth);
+  try {
+    const q = await api("/api/quota");
+    const sel = $("setDavBackend");
+    sel.innerHTML = "";
+    const auto = document.createElement("option");
+    auto.value = ""; auto.textContent = "自动（最佳适配）";
+    sel.appendChild(auto);
+    (q.backends || []).forEach(b => {
+      const o = document.createElement("option");
+      o.value = b.name; o.textContent = b.name;
+      sel.appendChild(o);
+    });
+    sel.value = dv.backend || "";
+  } catch (e) { /* 后端列表拉不到时保留空选择器 */ }
+  renderDavUsage();
   $("trashTitle").textContent = "回收站（保留 " + d.trash_retention_days + " 天）";
   $("trashNote").textContent = "删除只是软删除，远端文件保留 " + d.trash_retention_days + " 天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。";
   $("settingsMsg").textContent = "";
+}
+function davMountURL() {
+  return location.origin + ($("setDavPrefix").value.trim() || "/dav") + "/";
+}
+function renderDavUsage() {
+  const url = davMountURL();
+  const user = $("setDavUsername").value.trim() || "dav";
+  $("davUsage").textContent =
+    "挂载地址：" + url + "\n用户名：" + user + "（密码在上方设置）\n\n" +
+    "rclone（推荐）：\n  rclone config create freepool webdav url " + url + " user " + user + " pass $(rclone obscure '密码')\n" +
+    "  rclone ls freepool:\n\n" +
+    "macOS Finder：访达 → 前往 → 连接服务器，输入 " + url + "，用上面的用户名和密码登录。\n\n" +
+    "curl：curl -u " + user + ":密码 -X PROPFIND " + url;
+}
+function davRcloneConfig() {
+  const url = davMountURL();
+  const user = $("setDavUsername").value.trim() || "dav";
+  return "[freepool]\ntype = webdav\nurl = " + url + "\nuser = " + user + "\npass = \n# 把 pass 留空，运行 rclone config 时填密码，或用 rclone obscure 生成。\n";
 }
 async function saveSettings() {
   const msg = $("settingsMsg");
@@ -509,7 +567,18 @@ async function saveSettings() {
     allowlist: { github: $("setAllowGh").value, google: $("setAllowGg").value },
     verify_on_complete: $("setVerify").checked,
     write_stop_fraction: parseFloat($("setFrac").value) / 100,
-    trash_retention_days: parseInt($("setTrashDays").value, 10)
+    trash_retention_days: parseInt($("setTrashDays").value, 10),
+    webdav: {
+      enabled: $("setDavEnabled").checked,
+      prefix: $("setDavPrefix").value.trim(),
+      username: $("setDavUsername").value.trim(),
+      password: $("setDavPassword").value,
+      backend: $("setDavBackend").value,
+      relay_uploads: $("setDavRelay").checked,
+      max_upload_bytes: Math.round(parseFloat($("setDavMaxMB").value) * 1024 * 1024) || 5 * 1024 * 1024 * 1024,
+      lock_timeout_seconds: parseInt($("setDavLockTimeout").value, 10),
+      max_depth: parseInt($("setDavMaxDepth").value, 10)
+    }
   };
   try {
     // Cookie 会话要带 CSRF token；Bearer token 调用不需要。
@@ -555,6 +624,13 @@ $("purgeAllBtn").onclick = () => purgeAllFiles();
 $("auditBtn").onclick = () => loadAudit();
 $("auditFilter").addEventListener("keydown", e => { if (e.key === "Enter") loadAudit(); });
 $("saveSettingsBtn").onclick = () => saveSettings();
+$("copyDavRcloneBtn").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(davRcloneConfig());
+    $("davCopyMsg").textContent = "已复制（pass 需自行填入，见注释）";
+  } catch (e) { $("davCopyMsg").textContent = "复制失败：" + e.message; }
+};
+["setDavPrefix", "setDavUsername"].forEach(id => $(id).addEventListener("input", renderDavUsage));
 $("ghLoginBtn").onclick = () => { window.location.href = "/auth/github"; };
 $("ggLoginBtn").onclick = () => { window.location.href = "/auth/google"; };
 $("uploadBtn").onclick = () => $("fileInput").click();

@@ -36,6 +36,13 @@ package main
 // update hash + sets + index in one step, so two concurrent creators
 // of the same name cannot both win.
 //
+// Dead properties for WebDAV (v0.6.0):
+//
+//	fp:props:<type>:<id>  hash: field = Clark name "{ns}local",
+//	                     value = the raw inner XML of the property
+//	                     element. type is "file" or "folder"
+//	                     (the root collection is a folder with id "").
+//
 // SQL computes usage with SUM on every read; Redis cannot, so the
 // counters are maintained by the same atomic step that changes a
 // file's status (Lua scripts below). If they ever drift, RecountUsage
@@ -1076,6 +1083,36 @@ func (s *redisStore) GetSetting(key string) (string, error) {
 
 func (s *redisStore) SetSetting(key, value string) error {
 	return s.client.HSet(context.Background(), redisPrefix+"settings", key, value).Err()
+}
+
+// Dead properties for WebDAV (v0.6.0): one hash per owner,
+// fp:props:<type>:<id>, field = Clark name "{ns}local", value = the
+// raw inner XML of the property element.
+func propsKey(ownerType, ownerID string) string {
+	return redisPrefix + "props:" + ownerType + ":" + ownerID
+}
+
+func (s *redisStore) SetProp(ownerType, ownerID, name, value string) error {
+	return s.client.HSet(context.Background(), propsKey(ownerType, ownerID), name, value).Err()
+}
+
+func (s *redisStore) GetProps(ownerType, ownerID string) (map[string]string, error) {
+	m, err := s.client.HGetAll(context.Background(), propsKey(ownerType, ownerID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]string{}
+	}
+	return m, nil
+}
+
+func (s *redisStore) DeleteProp(ownerType, ownerID, name string) error {
+	return s.client.HDel(context.Background(), propsKey(ownerType, ownerID), name).Err()
+}
+
+func (s *redisStore) DeletePropsFor(ownerType, ownerID string) error {
+	return s.client.Del(context.Background(), propsKey(ownerType, ownerID)).Err()
 }
 
 // RecountUsage re-derives the used/reserved counters from a full scan

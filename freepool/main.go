@@ -225,7 +225,15 @@ func main() {
 	mux.HandleFunc("/api/audit", handleAudit)
 	// /api/files/<id> (DELETE) and /api/files/<id>/restore (POST)
 	mux.HandleFunc("/api/files/", handleFileByID)
-	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v, github_oauth=%v, google_oauth=%v)\n",
-		host, port, len(backends), getSettings().VerifyOnComplete, getSettings().GitHubEnabled, getSettings().GoogleEnabled)
+	// WebDAV (v0.6.0): mounted at the configured prefix; a prefix
+	// change in Settings needs a restart to re-register the routes.
+	// The handler itself returns 404 while dav_enabled is false.
+	st := getSettings()
+	mux.HandleFunc(st.DavPrefix, handleDav)
+	mux.HandleFunc(st.DavPrefix+"/", handleDav)
+	// Sweep orphaned WebDAV staging files from interrupted uploads.
+	sweepDavStaging()
+	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v, github_oauth=%v, google_oauth=%v, webdav=%v prefix=%s)\n",
+		host, port, len(backends), getSettings().VerifyOnComplete, getSettings().GitHubEnabled, getSettings().GoogleEnabled, st.DavEnabled, st.DavPrefix)
 	log.Fatal(http.ListenAndServe(host+":"+port, mux))
 }
