@@ -293,7 +293,10 @@ func (s *redisStore) ListFiles(trash bool) ([]FileRow, error) {
 			if f.Status != "deleted" || f.DeletedAt == nil {
 				continue
 			}
-		} else if f.Status == "deleted" || f.DeletedAt != nil {
+		} else if f.Status != "completed" || f.DeletedAt != nil {
+			// Live list shows finished files only: in-progress intents
+			// (initiated/multipart) are not downloadable yet, and
+			// expired intents must not linger as phantom folders.
 			continue
 		}
 		out = append(out, f.FileRow)

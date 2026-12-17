@@ -443,8 +443,13 @@ func (s *sqlStore) FileByHash(sha256 string, size int64) (*fileRecord, error) {
 }
 
 func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
+	// Live list shows finished files only. The old predicate
+	// (status != 'deleted') also returned initiated/multipart rows
+	// and expired intents, which the UI then aggregated into phantom
+	// folders (e.g. a "verify" folder with 2 files / 128 KiB that no
+	// longer existed after reconcile expired them).
 	query := "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
-		"FROM files WHERE status != 'deleted' AND deleted_at IS NULL " +
+		"FROM files WHERE status='completed' AND deleted_at IS NULL " +
 		"ORDER BY created_at DESC LIMIT 200"
 	if trash {
 		query = "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +

@@ -226,6 +226,38 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("ListFilesHidesUnfinishedIntents", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c5b", Endpoint: "https://c5b.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		// One finished file plus one in-progress intent and one
+		// expired intent under the same folder prefix — the
+		// regression is the expired rows aggregating into a phantom
+		// "verify" folder after reconcile expires them.
+		rows := []struct {
+			id, name, status string
+			size             int64
+		}{
+			{"c5b-f1", "verify/done.bin", "completed", 100},
+			{"c5b-f2", "verify/pending.bin", "initiated", 100},
+			{"c5b-f3", "verify/stale.bin", "expired", 100},
+		}
+		for _, r := range rows {
+			f := newFile(r.id, "c5b", r.size, r.status, now, ptrInt64(now+900))
+			f.Name = r.name
+			if err := s.CreateFile(f); err != nil {
+				t.Fatalf("CreateFile %s: %v", r.id, err)
+			}
+		}
+		live, err := s.ListFiles(false)
+		if err != nil {
+			t.Fatalf("ListFiles: %v", err)
+		}
+		if len(live) != 1 || live[0].ID != "c5b-f1" {
+			t.Fatalf("live list: got %+v, want only [c5b-f1]", live)
+		}
+	})
+
 	t.Run("QuotaWriteStop", func(t *testing.T) {
 		s := newStore(t)
 		saveBackends(t, s, Backend{Name: "c6", Endpoint: "https://c6.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
