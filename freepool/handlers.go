@@ -275,7 +275,7 @@ func handleDownloadURL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
 		return
 	}
-	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
+	url := presignURL(ak, sk, "GET", b.clientEndpoint(), s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"url": url, "expires_in": DownloadExpires})
 }
 
@@ -299,7 +299,7 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
 		return
 	}
-	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
+	url := presignURL(ak, sk, "GET", b.clientEndpoint(), s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
 	w.Header().Set("Location", url)
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusFound)
@@ -362,7 +362,7 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	fid := randomID()
 	key := fid + "/" + encodeName(name)
-	url := presignURL(ak, sk, "PUT", b.Endpoint, s3URI(b.Bucket, key), b.Region, UploadExpires, ctype, nil)
+	url := presignURL(ak, sk, "PUT", b.clientEndpoint(), s3URI(b.Bucket, key), b.Region, UploadExpires, ctype, nil)
 	now := time.Now().Unix()
 	expires := now + UploadExpires
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
@@ -515,7 +515,7 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	}
 	urls := make([]string, 0, parts)
 	for i := int64(1); i <= parts; i++ {
-		urls = append(urls, presignURL(ak, sk, "PUT", b.Endpoint, uri, b.Region, UploadExpires, ctype,
+		urls = append(urls, presignURL(ak, sk, "PUT", b.clientEndpoint(), uri, b.Region, UploadExpires, ctype,
 			map[string]string{"partNumber": strconv.FormatInt(i, 10), "uploadId": result.UploadID}))
 	}
 	// Multipart rows get a much longer lease than single-PUT intents:

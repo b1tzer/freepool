@@ -59,7 +59,13 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
   ./freepool-arm64
 ```
 
-只听 127.0.0.1，前面用 titan 现成的 nginx 反代 + HTTPS。
+只听 127.0.0.1（`FREEPOOL_HOST` 可改，默认 127.0.0.1；Docker 里设为 0.0.0.0），前面用 titan 现成的 nginx 反代 + HTTPS。
+
+## Docker
+
+镜像 `ghcr.io/b1tzer/freepool`，多阶段构建（`golang:1.26-alpine` 编译静态二进制 → `alpine:3.22` 运行时），非 root（uid 10001），数据目录 `/data`（SQLite + audit.log），配置挂载 `/config/backends.json`，HEALTHCHECK 调 `/api/health`。构建：`docker build -t freepool .`。完整一键部署见根 README 的 Docker 一节和 `docker-compose.yml`。
+
+后端地址：`backends.json` 里每个后端可以有 `public_endpoint`——预签名 URL（浏览器直传用）走它，服务端核对（HEAD/DELETE/List）走 `endpoint`。单机 compose 里 endpoint 是 `http://pool-agent:3900`，public_endpoint 是 `http://localhost:3900`。
 
 ## API
 

@@ -49,7 +49,7 @@ Drive-style storage. FreePool does the boring thing instead:
 ```
 .
 ├── freepool/              # FreePool control plane (Go, main implementation)
-│   ├── main.go            # env config, constants, routes (127.0.0.1 only)
+│   ├── main.go            # env config, constants, routes (FREEPOOL_HOST, default 127.0.0.1)
 │   ├── handlers.go        # all API endpoints
 │   ├── store.go           # Store interface, usage accounting, best-fit
 │   ├── store_sql.go       # SQLite / MySQL / PostgreSQL (one impl, dialect adapter)
@@ -57,11 +57,18 @@ Drive-style storage. FreePool does the boring thing instead:
 │   ├── store_conformance_test.go  # same scenarios vs SQLite + Redis
 │   ├── sigv4.go           # SigV4 signing / presigned URLs (hand-rolled)
 │   ├── nodes.go           # GET /api/nodes: polls pool-agents' /health
+│   ├── Dockerfile         # multi-stage build → ghcr.io/b1tzer/freepool
 │   └── ui/index.html      # management UI (single file, go:embed)
 ├── pool-agent/            # minimal S3 store for one local disk (Go)
 │   ├── main.go            # config, quota, /health, startup disk scan
-│   ├── s3.go              # PUT/GET/HEAD/DELETE + multipart (List → 501)
+│   ├── s3.go              # PUT/GET/HEAD/DELETE + multipart + ListObjectsV2
+│   ├── Dockerfile         # multi-stage build → ghcr.io/b1tzer/pool-agent
 │   └── verify.go          # SigV4 verification (mirrors freepool/sigv4.go)
+├── docker-compose.yml     # one-command stack: freepool + pool-agent (+ optional db profiles)
+├── docker-compose.test.yml # test override (test ports/volumes, no live data)
+├── .env.example           # all settings, commented (Chinese)
+├── install.sh             # one-click install: checks Docker, generates keys, starts stack
+├── .github/workflows/docker.yml  # tag/release → multi-arch images to GHCR
 ├── freepool.py            # original Python prototype (reference only)
 ├── backends.json.example  # backend list template — secrets never go here
 └── test_sigv4.py          # SigV4 test against the AWS docs example
@@ -118,6 +125,99 @@ Then add it to `backends.json` as e.g. `{"name": "titan-disk",
 "endpoint": "http://<node>:3900", "bucket": "pool", "region": "pool",
 "capacity_bytes": 64424509440}` and set
 `FREEPOOL_TITAN_DISK_KEY` / `FREEPOOL_TITAN_DISK_SECRET` for FreePool.
+
+## Docker
+
+The fastest way to run FreePool on any machine with Docker:
+
+```sh
+cp .env.example .env && ./install.sh
+```
+
+`install.sh` checks for Docker, generates a random API token and
+pool-agent keys into `.env` (only if empty), copies
+`backends.json.example` to `backends.json` (single local-disk backend),
+pulls the published images from GHCR (or builds locally if the pull
+fails), starts the stack and prints the URL and the token — **once**.
+Save the token in your password manager; it also lives in `.env`.
+
+Manual route: same two copies, then `docker compose up -d`.
+
+### What runs
+
+| Service | Image | What it is |
+|---|---|---|
+| `freepool` | `ghcr.io/b1tzer/freepool:latest` | Control plane + UI, port 8080 |
+| `pool-agent` | `ghcr.io/b1tzer/pool-agent:latest` | One local disk as an S3 backend, port 3900 |
+
+Both images are multi-arch (linux/amd64, linux/arm64), built by GitHub
+Actions on every `v*` tag or published release, and run as non-root
+(uid 10001). Data lives in named volumes (`freepool-data` for the SQLite
+db + audit log, `pool-data` for the files) — upgrading only swaps the
+images, never the volumes.
+
+### Configuration
+
+All settings are environment variables (see `.env.example`, commented in
+Chinese) plus `backends.json`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FREEPOOL_TOKEN` | (required) | Bearer token for the API/UI |
+| `FREEPOOL_HOST_PORT` | 8080 | Host port for the UI/API |
+| `POOL_HOST_PORT` | 3900 | Host port for pool-agent |
+| `POOL_ACCESS_KEY` / `POOL_SECRET_KEY` | (required) | pool-agent's S3 key pair; compose reuses it as `FREEPOOL_LOCAL_DISK_KEY/SECRET` |
+| `POOL_CAPACITY_BYTES` | 20 GiB | Local-disk quota (keep in sync with `capacity_bytes` in `backends.json`) |
+| `POOL_MIN_FREE_BYTES` | 2 GiB | Disk-free reserve |
+| `FREEPOOL_STORE` / `FREEPOOL_DSN` | sqlite | Metadata store (see below) |
+
+Two addresses per backend in `backends.json`: `endpoint` is what the
+freepool container uses (e.g. `http://pool-agent:3900`), `public_endpoint`
+is what your browser/phone uses for presigned upload/download URLs
+(e.g. `http://localhost:3900`). If you change `POOL_HOST_PORT`, change
+`public_endpoint`'s port too. From another device on your LAN, set
+`public_endpoint` to `http://<this machine's LAN IP>:3900`.
+
+### Multi-node
+
+Compose manages one machine. For a second disk on another server, run
+`pool-agent` there (binary or its Docker image), add it to `backends.json`:
+
+```json
+{"name": "node2-disk", "endpoint": "http://<node2>:3900",
+ "public_endpoint": "http://<node2>:3900",
+ "bucket": "pool", "region": "pool", "capacity_bytes": 21474836480}
+```
+
+and set `FREEPOOL_NODE2_DISK_KEY` / `FREEPOOL_NODE2_DISK_SECRET` for
+FreePool. U3/R2/B2 backends are added the same way (see
+`backends.json.example`).
+
+### Other metadata stores
+
+Default is SQLite (no extra service). For Redis/PostgreSQL/MySQL, set
+`FREEPOOL_STORE` + `FREEPOOL_DSN` in `.env` and start the matching
+profile, e.g. `docker compose --profile redis up -d`. DSN examples are in
+`.env.example`. Switching stores does not migrate existing data.
+
+### Upgrade, backup, FAQ
+
+- Upgrade: `docker compose pull && docker compose up -d`. Data stays in
+  the volumes.
+- Backup: `freepool-data` (SQLite + audit log), `pool-data` (the files),
+  `.env`, `backends.json`. E.g. `docker run --rm -v freepool-data:/data
+  -v "$PWD/backup:/backup" alpine tar czf /backup/freepool-data.tgz -C /data .`
+- Stop without deleting data: `docker compose down`. `down -v` deletes
+  everything — only for a fresh start.
+- Port conflict: change `FREEPOOL_HOST_PORT` / `POOL_HOST_PORT` in `.env`
+  (and `public_endpoint`'s port in `backends.json` if you changed the pool
+  port), then `up -d` again.
+- Forgot the token: `grep FREEPOOL_TOKEN .env`. To rotate it, edit `.env`
+  and `docker compose up -d` (the token is read at startup).
+- `permission denied` on `backends.json`: the container runs as non-root,
+  the file must be readable — `chmod 644 backends.json` (`install.sh`
+  does this for you).
+- Status/logs: `docker compose ps`, `docker compose logs -f freepool`.
 
 ## API
 

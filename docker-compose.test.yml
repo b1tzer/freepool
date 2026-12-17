@@ -1,0 +1,25 @@
+# 测试专用覆盖文件（不提交到日常使用，只用于验证）：
+# 用本地构建的镜像、测试端口（18080/13900）、独立的测试卷，
+# 绝不碰默认的 8080/3900 端口和正式数据卷。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.test.yml -p fptest up -d
+services:
+  pool-agent:
+    image: ghcr.io/b1tzer/pool-agent:test
+    container_name: fptest-pool-agent
+    ports:
+      - "13900:3900"
+    volumes:
+      - fptest-pool-data:/data
+
+  freepool:
+    image: ghcr.io/b1tzer/freepool:test
+    container_name: fptest-freepool
+    ports:
+      - "18080:8080"
+    volumes:
+      - fptest-freepool-data:/data
+      - ./backends.test.json:/config/backends.json:ro
+
+volumes:
+  fptest-pool-data:
+  fptest-freepool-data:

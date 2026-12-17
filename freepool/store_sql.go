@@ -71,7 +71,7 @@ func (d sqlDialect) ddl() []string {
 		return []string{`
 			CREATE TABLE IF NOT EXISTS backends(
 				name VARCHAR(255) PRIMARY KEY, endpoint TEXT, bucket TEXT,
-				region TEXT, capacity_bytes BIGINT, ord INT)`,
+				region TEXT, capacity_bytes BIGINT, public_endpoint TEXT, ord INT)`,
 			`CREATE TABLE IF NOT EXISTS files(
 				id VARCHAR(64) PRIMARY KEY, name TEXT, size BIGINT,
 				sha256 VARCHAR(64), content_type TEXT, backend VARCHAR(255),
@@ -93,7 +93,7 @@ func (d sqlDialect) ddl() []string {
 		return []string{`
 			CREATE TABLE IF NOT EXISTS backends(
 				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT,
-				region TEXT, capacity_bytes BIGINT, ord INTEGER)`,
+				region TEXT, capacity_bytes BIGINT, public_endpoint TEXT, ord INTEGER)`,
 			`CREATE TABLE IF NOT EXISTS files(
 				id TEXT PRIMARY KEY, name TEXT, size BIGINT,
 				sha256 TEXT, content_type TEXT, backend TEXT,
@@ -119,7 +119,7 @@ func (d sqlDialect) ddl() []string {
 		return []string{`
 			CREATE TABLE IF NOT EXISTS backends(
 				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT, region TEXT,
-				capacity_bytes INTEGER);
+				capacity_bytes INTEGER, public_endpoint TEXT);
 			CREATE TABLE IF NOT EXISTS files(
 				id TEXT PRIMARY KEY, name TEXT, size INTEGER, sha256 TEXT,
 				content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
@@ -142,17 +142,19 @@ func (d sqlDialect) ddl() []string {
 func (d sqlDialect) upsertBackend() string {
 	switch d {
 	case dialectMySQL:
-		return `INSERT INTO backends VALUES (?,?,?,?,?,?)
+		return `INSERT INTO backends VALUES (?,?,?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE endpoint=VALUES(endpoint),
 			bucket=VALUES(bucket), region=VALUES(region),
-			capacity_bytes=VALUES(capacity_bytes), ord=VALUES(ord)`
+			capacity_bytes=VALUES(capacity_bytes),
+			public_endpoint=VALUES(public_endpoint), ord=VALUES(ord)`
 	case dialectPostgres:
-		return `INSERT INTO backends VALUES (?,?,?,?,?,?)
+		return `INSERT INTO backends VALUES (?,?,?,?,?,?,?)
 			ON CONFLICT (name) DO UPDATE SET endpoint=EXCLUDED.endpoint,
 			bucket=EXCLUDED.bucket, region=EXCLUDED.region,
-			capacity_bytes=EXCLUDED.capacity_bytes, ord=EXCLUDED.ord`
+			capacity_bytes=EXCLUDED.capacity_bytes,
+			public_endpoint=EXCLUDED.public_endpoint, ord=EXCLUDED.ord`
 	default:
-		return "INSERT OR REPLACE INTO backends VALUES (?,?,?,?,?)"
+		return "INSERT OR REPLACE INTO backends VALUES (?,?,?,?,?,?)"
 	}
 }
 
@@ -202,6 +204,9 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 			return nil, err
 		}
 	}
+	// Databases created before public_endpoint existed (2026-12-17)
+	// get the column added; fresh databases already have it.
+	ensurePublicEndpointColumn(db)
 	if dialect == dialectSQLite {
 		if err := migrateSQLite(db); err != nil {
 			db.Close()
@@ -209,6 +214,21 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 		}
 	}
 	return &sqlStore{db: db, dialect: dialect}, nil
+}
+
+// ensurePublicEndpointColumn adds the public_endpoint column to
+// backends on databases created before it existed. A probe SELECT
+// tells us whether the column is there; the ALTER runs only when the
+// probe fails, so it is safe to run on every startup on every
+// dialect. A genuinely broken database still fails loudly at the
+// next SaveBackends.
+func ensurePublicEndpointColumn(db *sql.DB) {
+	rows, err := db.Query("SELECT public_endpoint FROM backends LIMIT 0")
+	if err == nil {
+		rows.Close()
+		return
+	}
+	_, _ = db.Exec("ALTER TABLE backends ADD COLUMN public_endpoint TEXT")
 }
 
 // migrateSQLite adds columns missing from pre-2026-12-14 databases.
@@ -245,17 +265,19 @@ func migrateSQLite(db *sql.DB) error {
 	return nil
 }
 
-const backendColumns = "name, endpoint, bucket, region, capacity_bytes"
+const backendColumns = "name, endpoint, bucket, region, capacity_bytes, public_endpoint"
 const fileColumns = "id, name, size, sha256, content_type, backend, bucket, obj_key, status, created_at, version, expires_at, deleted_at"
 
 func scanBackend(row *sql.Row) (*Backend, error) {
 	var b Backend
-	if err := row.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+	var pub sql.NullString
+	if err := row.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes, &pub); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
 	}
+	b.PublicEndpoint = pub.String
 	return &b, nil
 }
 
@@ -268,9 +290,11 @@ func (s *sqlStore) ListBackends() ([]Backend, error) {
 	var out []Backend
 	for rows.Next() {
 		var b Backend
-		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+		var pub sql.NullString
+		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes, &pub); err != nil {
 			return nil, err
 		}
+		b.PublicEndpoint = pub.String
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -286,9 +310,11 @@ func (s *sqlStore) DiskBackends() ([]Backend, error) {
 	var out []Backend
 	for rows.Next() {
 		var b Backend
-		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+		var pub sql.NullString
+		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes, &pub); err != nil {
 			return nil, err
 		}
+		b.PublicEndpoint = pub.String
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -308,9 +334,9 @@ func (s *sqlStore) SaveBackends(backends []Backend) error {
 	for i, b := range backends {
 		var err error
 		if s.dialect == dialectSQLite {
-			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes)
+			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes, b.PublicEndpoint)
 		} else {
-			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes, i)
+			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes, b.PublicEndpoint, i)
 		}
 		if err != nil {
 			return err

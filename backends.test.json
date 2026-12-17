@@ -1,0 +1,1 @@
+{"backends":[{"bucket":"pool","capacity_bytes":21474836480,"endpoint":"http://pool-agent:3900","name":"local-disk","public_endpoint":"http://localhost:13900","region":"pool"}]}

@@ -122,3 +122,18 @@ func TestMultipartLeaseLongerThanSinglePut(t *testing.T) {
 			MultipartLeaseSeconds, UploadExpires)
 	}
 }
+
+// TestClientEndpoint: presigned (client-facing) URLs use
+// PublicEndpoint when set, else Endpoint. Server-side calls always
+// use Endpoint; this helper is only for the presign sites.
+func TestClientEndpoint(t *testing.T) {
+	internal := Backend{Name: "d", Endpoint: "http://pool-agent:3900", Bucket: "pool", Region: "pool"}
+	if got := internal.clientEndpoint(); got != "http://pool-agent:3900" {
+		t.Fatalf("no public endpoint: got %q", got)
+	}
+	pub := internal
+	pub.PublicEndpoint = "http://localhost:3900"
+	if got := pub.clientEndpoint(); got != "http://localhost:3900" {
+		t.Fatalf("public endpoint: got %q", got)
+	}
+}

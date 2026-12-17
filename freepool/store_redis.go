@@ -5,7 +5,8 @@ package main
 //
 // Key layout (prefix "fp:"):
 //
-//	fp:backend:<name>   hash: endpoint, bucket, region, capacity_bytes, ord
+//	fp:backend:<name>   hash: endpoint, bucket, region, capacity_bytes,
+//	                     public_endpoint, ord
 //	fp:backends         list of backend names, in backends.json order
 //	fp:file:<id>        hash: name, size, sha256, content_type, backend,
 //	                     bucket, obj_key, status, created_at, version,
@@ -143,11 +144,12 @@ func (s *redisStore) ListBackends() ([]Backend, error) {
 			continue
 		}
 		out = append(out, Backend{
-			Name:          name,
-			Endpoint:      m["endpoint"],
-			Bucket:        m["bucket"],
-			Region:        m["region"],
-			CapacityBytes: parseRedisInt(m["capacity_bytes"]),
+			Name:           name,
+			Endpoint:       m["endpoint"],
+			Bucket:         m["bucket"],
+			Region:         m["region"],
+			CapacityBytes:  parseRedisInt(m["capacity_bytes"]),
+			PublicEndpoint: m["public_endpoint"],
 		})
 	}
 	return out, nil
@@ -176,11 +178,12 @@ func (s *redisStore) BackendByName(name string) (*Backend, error) {
 		return nil, ErrNotFound
 	}
 	return &Backend{
-		Name:          name,
-		Endpoint:      m["endpoint"],
-		Bucket:        m["bucket"],
-		Region:        m["region"],
-		CapacityBytes: parseRedisInt(m["capacity_bytes"]),
+		Name:           name,
+		Endpoint:       m["endpoint"],
+		Bucket:         m["bucket"],
+		Region:         m["region"],
+		CapacityBytes:  parseRedisInt(m["capacity_bytes"]),
+		PublicEndpoint: m["public_endpoint"],
 	}, nil
 }
 
@@ -190,11 +193,12 @@ func (s *redisStore) SaveBackends(backends []Backend) error {
 		pipe.Del(ctx, redisPrefix+"backends")
 		for i, b := range backends {
 			pipe.HSet(ctx, backendKey(b.Name), map[string]any{
-				"endpoint":       b.Endpoint,
-				"bucket":         b.Bucket,
-				"region":         b.Region,
-				"capacity_bytes": b.CapacityBytes,
-				"ord":            i,
+				"endpoint":        b.Endpoint,
+				"bucket":          b.Bucket,
+				"region":          b.Region,
+				"capacity_bytes":  b.CapacityBytes,
+				"public_endpoint": b.PublicEndpoint,
+				"ord":             i,
 			})
 			pipe.RPush(ctx, redisPrefix+"backends", b.Name)
 		}

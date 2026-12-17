@@ -1,0 +1,120 @@
+# FreePool 一键部署：freepool + 本地盘 pool-agent（单机快速上手）。
+#
+# 用法（推荐）：
+#   cp .env.example .env && ./install.sh
+# 手动：
+#   cp .env.example .env
+#   cp backends.json.example backends.json
+#   docker compose up -d
+#
+# 镜像默认从 GHCR 拉取（ghcr.io/b1tzer/freepool / pool-agent，随版本发布自动更新）；
+# 本地有 build 段，拉取不到时 install.sh 会自动改为本地构建。
+#
+# 多节点：在每台服务器上跑一个 pool-agent，把它加进 backends.json，
+# 并给 freepool 配对应密钥（见 README Docker 一节）。compose 管不了一台以上的机器。
+
+services:
+  pool-agent:
+    image: ghcr.io/b1tzer/pool-agent:latest
+    build:
+      context: ./pool-agent
+      dockerfile: Dockerfile
+    container_name: freepool-pool-agent
+    restart: unless-stopped
+    ports:
+      - "${POOL_HOST_PORT:-3900}:3900"
+    environment:
+      POOL_ADDR: ":3900"
+      POOL_DIR: /data
+      POOL_BUCKET: pool
+      POOL_ACCESS_KEY: ${POOL_ACCESS_KEY:?请在 .env 里设置 POOL_ACCESS_KEY（install.sh 会自动生成）}
+      POOL_SECRET_KEY: ${POOL_SECRET_KEY:?请在 .env 里设置 POOL_SECRET_KEY（install.sh 会自动生成）}
+      POOL_CAPACITY_BYTES: ${POOL_CAPACITY_BYTES:-21474836480}
+      POOL_MIN_FREE_BYTES: ${POOL_MIN_FREE_BYTES:-2147483648}
+    volumes:
+      - pool-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3900/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  freepool:
+    image: ghcr.io/b1tzer/freepool:latest
+    build:
+      context: ./freepool
+      dockerfile: Dockerfile
+    container_name: freepool
+    restart: unless-stopped
+    depends_on:
+      pool-agent:
+        condition: service_healthy
+    ports:
+      - "${FREEPOOL_HOST_PORT:-8080}:8080"
+    environment:
+      FREEPOOL_TOKEN: ${FREEPOOL_TOKEN:?请在 .env 里设置 FREEPOOL_TOKEN（install.sh 会自动生成）}
+      FREEPOOL_HOST: "0.0.0.0"
+      FREEPOOL_PORT: "8080"
+      FREEPOOL_CONFIG: /config/backends.json
+      FREEPOOL_DB: /data/freepool.db
+      FREEPOOL_AUDIT_FILE: /data/audit.log
+      FREEPOOL_STORE: ${FREEPOOL_STORE:-sqlite}
+      FREEPOOL_DSN: ${FREEPOOL_DSN:-}
+      # 本地盘后端的密钥就是 pool-agent 的那对密钥，compose 直接引用，不用再填一遍。
+      FREEPOOL_LOCAL_DISK_KEY: ${POOL_ACCESS_KEY}
+      FREEPOOL_LOCAL_DISK_SECRET: ${POOL_SECRET_KEY}
+    volumes:
+      - freepool-data:/data
+      - ./backends.json:/config/backends.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # ---- 可选的元数据存储（默认 SQLite，不用启动这些）----
+  # 启用方法：.env 里设置 FREEPOOL_STORE 和 FREEPOOL_DSN，再用
+  #   docker compose --profile redis up -d
+  # （redis / postgres / mysql 三选一，见 README Docker 一节）。
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    container_name: freepool-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    container_name: freepool-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-freepool}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: ${POSTGRES_DB:-freepool}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  mysql:
+    image: mysql:8
+    profiles: ["mysql"]
+    container_name: freepool-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-freepool}
+      MYSQL_USER: ${MYSQL_USER:-freepool}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-}
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  freepool-data:
+  pool-data:
+  redis-data:
+  pg-data:
+  mysql-data:

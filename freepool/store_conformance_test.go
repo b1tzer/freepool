@@ -404,6 +404,28 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("GetFile missing should be ErrNotFound, got %v", err)
 		}
 	})
+
+	t.Run("BackendPublicEndpoint", func(t *testing.T) {
+		s := newStore(t)
+		// public_endpoint must round-trip through SaveBackends and
+		// come back from both BackendByName and ListBackends; a
+		// backend without one reads back empty (old rows have NULL).
+		saveBackends(t, s,
+			Backend{Name: "c10-pub", Endpoint: "http://internal:3900", Bucket: "b", Region: "pool", CapacityBytes: 1000, PublicEndpoint: "http://localhost:3900"},
+			Backend{Name: "c10-plain", Endpoint: "https://p.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
+		b, err := s.BackendByName("c10-pub")
+		if err != nil || b.PublicEndpoint != "http://localhost:3900" || b.Endpoint != "http://internal:3900" {
+			t.Fatalf("BackendByName public endpoint: %+v err %v", b, err)
+		}
+		b, err = s.BackendByName("c10-plain")
+		if err != nil || b.PublicEndpoint != "" {
+			t.Fatalf("BackendByName without public endpoint: %+v err %v", b, err)
+		}
+		all, err := s.ListBackends()
+		if err != nil || len(all) != 2 || all[0].PublicEndpoint != "http://localhost:3900" || all[1].PublicEndpoint != "" {
+			t.Fatalf("ListBackends public endpoints: %+v err %v", all, err)
+		}
+	})
 }
 
 func TestConformanceSQLite(t *testing.T) {

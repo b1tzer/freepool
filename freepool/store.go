@@ -48,6 +48,24 @@ type Backend struct {
 	Bucket        string `json:"bucket"`
 	Region        string `json:"region"`
 	CapacityBytes int64  `json:"capacity_bytes"`
+	// PublicEndpoint is the address clients (browsers, phones) use
+	// for presigned upload/download URLs. When empty, Endpoint is
+	// used. It exists because the address FreePool itself reaches a
+	// backend at is often not the address a client can reach — e.g.
+	// in docker-compose the freepool container talks to
+	// http://pool-agent:3900 while the browser must use
+	// http://localhost:3900. Server-side calls (HEAD verify, DELETE,
+	// ListObjects, /health) always use Endpoint.
+	PublicEndpoint string `json:"public_endpoint,omitempty"`
+}
+
+// clientEndpoint returns the endpoint presigned (client-facing) URLs
+// are built with: PublicEndpoint when set, else Endpoint.
+func (b Backend) clientEndpoint() string {
+	if b.PublicEndpoint != "" {
+		return b.PublicEndpoint
+	}
+	return b.Endpoint
 }
 
 type FileRow struct {

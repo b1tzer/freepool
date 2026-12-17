@@ -32,6 +32,9 @@
 //	                     (driver DSN) and redis (redis:// URL or
 //	                     host:port; default 127.0.0.1:6379)
 //	FREEPOOL_PORT        listen port (default 8080, 127.0.0.1 only)
+//	FREEPOOL_HOST        listen address (default 127.0.0.1; set to
+//	                     0.0.0.0 in Docker, where the container must
+//	                     accept connections from the Docker network)
 //	FREEPOOL_VERIFY      "1" to HEAD-verify on /complete (default "1")
 //	FREEPOOL_<NAME>_KEY / FREEPOOL_<NAME>_SECRET  one pair per backend
 //	                     (name upper-cased, non-alphanumerics become "_")
@@ -154,6 +157,10 @@ func main() {
 	if _, err := strconv.Atoi(port); err != nil {
 		log.Fatalf("bad FREEPOOL_PORT %q", port)
 	}
+	host := os.Getenv("FREEPOOL_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleUI)
 	mux.HandleFunc("/api/health", handleHealth)
@@ -169,7 +176,7 @@ func main() {
 	mux.HandleFunc("/api/audit", handleAudit)
 	// /api/files/<id> (DELETE) and /api/files/<id>/restore (POST)
 	mux.HandleFunc("/api/files/", handleFileByID)
-	fmt.Printf("FreePool listening on 127.0.0.1:%s (%d backends, verify_on_complete=%v)\n",
-		port, len(backends), verifyOnComplete)
-	log.Fatal(http.ListenAndServe("127.0.0.1:"+port, mux))
+	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v)\n",
+		host, port, len(backends), verifyOnComplete)
+	log.Fatal(http.ListenAndServe(host+":"+port, mux))
 }

@@ -1,0 +1,86 @@
+# 打 tag 发版时自动构建并推送 Docker 镜像到 GHCR。
+#
+# 触发：
+#   - 推送 v* 标签，或发布 release：构建多架构镜像并推送
+#     （ghcr.io/b1tzer/freepool 与 ghcr.io/b1tzer/pool-agent）
+#   - 手动 workflow_dispatch：同上（标签为短 SHA）
+#   - PR：只构建不推送（验证 Dockerfile 能编过）
+#
+# 标签规则（docker/metadata-action）：
+#   - v1.2.3 这样的正式 tag：1.2.3、1.2；release 发布时再加 latest
+#   - 预发布 tag（v1.2.3-rc.1）不打 latest
+#   - 手动触发：短 SHA 标签
+#
+# 发版流程从此变成：打 tag → 自动出镜像，release 页仍保留二进制资产。
+# 权限只用内置 GITHUB_TOKEN，不引入额外 secret。
+name: Docker
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "freepool/**"
+      - "pool-agent/**"
+      - ".github/workflows/docker.yml"
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - image: freepool
+            context: ./freepool
+          - image: pool-agent
+            context: ./pool-agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=sha,format=short
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max

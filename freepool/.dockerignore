@@ -1,0 +1,6 @@
+freepool
+freepool-arm64
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
