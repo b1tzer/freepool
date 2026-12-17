@@ -478,6 +478,18 @@ func TestDialectDDLAndUpsert(t *testing.T) {
 	if !strings.Contains(dialectPostgres.upsertBackend(), "ON CONFLICT") {
 		t.Fatalf("postgres upsert wrong: %q", dialectPostgres.upsertBackend())
 	}
+	// Regression: the upsert statement itself must survive placeholder
+	// translation — SaveBackends used to Exec the raw template, so
+	// Postgres got literal `?` and failed (live run 2026-12-17).
+	translated := dialectPostgres.q(dialectPostgres.upsertBackend())
+	if strings.Contains(translated, "?") {
+		t.Fatalf("postgres upsert still has raw placeholders: %q", translated)
+	}
+	for _, want := range []string{"$1", "$2", "$3", "$4", "$5", "$6"} {
+		if !strings.Contains(translated, want) {
+			t.Fatalf("postgres upsert missing %s: %q", want, translated)
+		}
+	}
 	if dialectSQLite.orderBy() != "ORDER BY rowid" {
 		t.Fatalf("sqlite should order by rowid, got %q", dialectSQLite.orderBy())
 	}

@@ -279,7 +279,11 @@ func (s *sqlStore) BackendByName(name string) (*Backend, error) {
 }
 
 func (s *sqlStore) SaveBackends(backends []Backend) error {
-	stmt := s.dialect.upsertBackend()
+	// The upsert template carries `?` placeholders like every other
+	// statement; it must go through the dialect translation too, or
+	// Postgres receives literal `?` and fails with a syntax error
+	// (caught by the live Postgres conformance run, 2026-12-17).
+	stmt := s.dialect.q(s.dialect.upsertBackend())
 	for i, b := range backends {
 		var err error
 		if s.dialect == dialectSQLite {
