@@ -398,6 +398,32 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("Settings", func(t *testing.T) {
+		s := newStore(t)
+		if _, err := s.GetSetting("oauth.github.enabled"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("missing setting should be ErrNotFound, got %v", err)
+		}
+		if err := s.SetSetting("oauth.github.enabled", "1"); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+		if err := s.SetSetting("oauth.github.client_id", "Ov23test"); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+		if got, err := s.GetSetting("oauth.github.enabled"); err != nil || got != "1" {
+			t.Fatalf("GetSetting: got %q err %v", got, err)
+		}
+		// Overwrite works; other keys are independent.
+		if err := s.SetSetting("oauth.github.enabled", "0"); err != nil {
+			t.Fatalf("SetSetting overwrite: %v", err)
+		}
+		if got, _ := s.GetSetting("oauth.github.enabled"); got != "0" {
+			t.Fatalf("overwrite: got %q", got)
+		}
+		if got, _ := s.GetSetting("oauth.github.client_id"); got != "Ov23test" {
+			t.Fatalf("other key changed: got %q", got)
+		}
+	})
+
 	t.Run("GetFileNotFound", func(t *testing.T) {
 		s := newStore(t)
 		if _, err := s.GetFile("does-not-exist"); !errors.Is(err, ErrNotFound) {

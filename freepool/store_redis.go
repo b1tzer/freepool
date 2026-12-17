@@ -717,6 +717,20 @@ func (s *redisStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 	return out, nil
 }
 
+// Settings live in the fp:settings hash (one field per key). A
+// missing field reads as ErrNotFound, like the SQL stores.
+func (s *redisStore) GetSetting(key string) (string, error) {
+	v, err := s.client.HGet(context.Background(), redisPrefix+"settings", key).Result()
+	if err == redis.Nil {
+		return "", ErrNotFound
+	}
+	return v, err
+}
+
+func (s *redisStore) SetSetting(key, value string) error {
+	return s.client.HSet(context.Background(), redisPrefix+"settings", key, value).Err()
+}
+
 // RecountUsage re-derives the used/reserved counters from a full scan
 // of fp:files:all, so counter drift (crashed scripts, manual edits)
 // self-heals on the next /api/reconcile.

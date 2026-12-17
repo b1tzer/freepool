@@ -158,6 +158,11 @@ type Store interface {
 	// by action; limit is clamped by the caller to 1..500.
 	AppendAudit(e AuditEntry) error
 	ListAudit(limit int, action string) ([]AuditEntry, error)
+	// GetSetting reads one settings key. A missing key returns
+	// ErrNotFound; settings are small strings (OAuth client IDs,
+	// encrypted secrets, allowlists, numeric parameters).
+	GetSetting(key string) (string, error)
+	SetSetting(key, value string) error
 }
 
 // readBackendsConfig parses backends.json. Saving is the store's job
@@ -177,7 +182,7 @@ func readBackendsConfig(configPath string) ([]Backend, error) {
 }
 
 func effectiveCapacity(capacity int64) int64 {
-	return int64(float64(capacity) * WriteStopFraction)
+	return int64(float64(capacity) * writeStopFraction())
 }
 
 func effectiveFree(store Store, b Backend) (int64, error) {

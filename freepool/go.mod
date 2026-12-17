@@ -7,6 +7,7 @@ require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/lib/pq v1.12.3
 	github.com/redis/go-redis/v9 v9.24.1
+	golang.org/x/oauth2 v0.38.0
 	modernc.org/sqlite v1.38.0
 )
 

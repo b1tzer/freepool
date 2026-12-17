@@ -88,6 +88,8 @@ func (d sqlDialect) ddl() []string {
 				result VARCHAR(16), err TEXT,
 				INDEX idx_audit_action (action),
 				INDEX idx_audit_ts (ts))`,
+			`CREATE TABLE IF NOT EXISTS settings(
+				key_name VARCHAR(255) PRIMARY KEY, value TEXT)`,
 		}
 	case dialectPostgres:
 		return []string{`
@@ -114,6 +116,8 @@ func (d sqlDialect) ddl() []string {
 				ON audit_log (action)`,
 			`CREATE INDEX IF NOT EXISTS idx_audit_ts
 				ON audit_log (ts)`,
+			`CREATE TABLE IF NOT EXISTS settings(
+				key_name TEXT PRIMARY KEY, value TEXT)`,
 		}
 	default: // SQLite: original schema, unchanged.
 		return []string{`
@@ -132,6 +136,8 @@ func (d sqlDialect) ddl() []string {
 				obj_key TEXT, detail TEXT, result TEXT, err TEXT);
 			CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
 			CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+			CREATE TABLE IF NOT EXISTS settings(
+				key_name TEXT PRIMARY KEY, value TEXT);
 		`}
 	}
 }
@@ -720,4 +726,36 @@ func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// Settings live in a small key/value table (one row per key). The
+// table is created by ddl() on every open, so existing databases
+// gain it automatically on upgrade.
+func (s *sqlStore) GetSetting(key string) (string, error) {
+	var value sql.NullString
+	err := s.db.QueryRow(s.dialect.q(
+		"SELECT value FROM settings WHERE key_name=?"), key).Scan(&value)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	return value.String, nil
+}
+
+func (s *sqlStore) SetSetting(key, value string) error {
+	var stmt string
+	switch s.dialect {
+	case dialectMySQL:
+		stmt = "INSERT INTO settings VALUES (?,?) " +
+			"ON DUPLICATE KEY UPDATE value=VALUES(value)"
+	case dialectPostgres:
+		stmt = "INSERT INTO settings VALUES (?,?) " +
+			"ON CONFLICT (key_name) DO UPDATE SET value=EXCLUDED.value"
+	default:
+		stmt = "INSERT OR REPLACE INTO settings VALUES (?,?)"
+	}
+	_, err := s.db.Exec(s.dialect.q(stmt), key, value)
+	return err
 }

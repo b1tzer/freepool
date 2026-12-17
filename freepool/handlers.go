@@ -41,12 +41,17 @@ func authed(r *http.Request) bool {
 	return token != "" && r.Header.Get("Authorization") == "Bearer "+token
 }
 
+// requireAuth accepts a Bearer token OR a valid OAuth session
+// cookie (see auth.go). /api/health is public and does not call it.
 func requireAuth(w http.ResponseWriter, r *http.Request) bool {
-	if !authed(r) {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
-		return false
+	if authed(r) {
+		return true
 	}
-	return true
+	if _, _, ok := authedSession(r); ok {
+		return true
+	}
+	writeErr(w, http.StatusUnauthorized, "unauthorized")
+	return false
 }
 
 func readBody(r *http.Request) (map[string]any, error) {
@@ -222,7 +227,7 @@ func handleQuota(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = []quota{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"backends": out, "write_stop_fraction": WriteStopFraction})
+	writeJSON(w, http.StatusOK, map[string]any{"backends": out, "write_stop_fraction": writeStopFraction()})
 }
 
 func handleFiles(w http.ResponseWriter, r *http.Request) {
@@ -352,7 +357,7 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if b == nil {
-		writeErr(w, 507, "no backend has room (85% write-stop)")
+		writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
 		return
 	}
 	ak, sk := backendCreds(b.Name)
@@ -406,7 +411,7 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusGone, "intent expired; request a new upload-intent")
 		return
 	}
-	if verifyOnComplete {
+	if verifyOnCompleteEnabled() {
 		b, err := store.BackendByName(f.Backend)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -485,7 +490,7 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if b == nil {
-		writeErr(w, 507, "no backend has room (85% write-stop)")
+		writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
 		return
 	}
 	ak, sk := backendCreds(b.Name)
@@ -739,7 +744,7 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	cands, err := store.TrashCandidates(now - TrashRetentionSeconds)
+	cands, err := store.TrashCandidates(now - trashRetentionSeconds())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -774,7 +779,7 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 		"orphans":         orphans,
 		"purged":          purged,
 		"purge_failed":    purgeFailed,
-		"note":            "missing objects are reported, never deleted; orphan objects are reported, never auto-deleted; trash older than 7 days is physically purged"})
+		"note":            fmt.Sprintf("missing objects are reported, never deleted; orphan objects are reported, never auto-deleted; trash older than %d days is physically purged", getSettings().TrashRetentionDays)})
 }
 
 // handleAudit serves GET /api/audit?limit=100&action=purge — the
@@ -881,7 +886,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "file_id": fid, "trashed": true,
-			"note": "remote object kept for 7 days; restore via POST /api/files/<id>/restore"})
+			"note": fmt.Sprintf("remote object kept for %d days; restore via POST /api/files/<id>/restore", getSettings().TrashRetentionDays)})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "restore" && r.Method == http.MethodPost {

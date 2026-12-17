@@ -42,6 +42,7 @@ ensure_value() { # ensure_value <KEY> <VALUE>
     fi
 }
 ensure_value FREEPOOL_TOKEN "$(rand_hex 16)"
+ensure_value FREEPOOL_SECRET_KEY "$(rand_hex 32)"
 ensure_value POOL_ACCESS_KEY "$(rand_hex 10)"
 ensure_value POOL_SECRET_KEY "$(rand_hex 16)"
 

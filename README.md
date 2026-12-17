@@ -51,6 +51,9 @@ Drive-style storage. FreePool does the boring thing instead:
 ├── freepool/              # FreePool control plane (Go, main implementation)
 │   ├── main.go            # env config, constants, routes (FREEPOOL_HOST, default 127.0.0.1)
 │   ├── handlers.go        # all API endpoints
+│   ├── auth.go            # OAuth login (GitHub/Google), sessions, allowlist, CSRF, settings API
+│   ├── settings.go        # settings cache, validation, env seeding
+│   ├── crypto.go          # master key, AES-256-GCM secret encryption, HMAC session signing
 │   ├── store.go           # Store interface, usage accounting, best-fit
 │   ├── store_sql.go       # SQLite / MySQL / PostgreSQL (one impl, dialect adapter)
 │   ├── store_redis.go     # Redis (KV counters, Lua transitions, recount)
@@ -164,6 +167,10 @@ Chinese) plus `backends.json`:
 | Variable | Default | Meaning |
 |---|---|---|
 | `FREEPOOL_TOKEN` | (required) | Bearer token for the API/UI |
+| `FREEPOOL_SECRET_KEY` | (auto-generated) | Master key (32 bytes) for OAuth secret encryption + session signing; auto-generated to `/data/secret.key` on first start if unset — back it up with the database |
+| `FREEPOOL_GITHUB_CLIENT_ID` / `FREEPOOL_GITHUB_CLIENT_SECRET` | (empty) | GitHub OAuth App credentials; seed the settings on a fresh store, or paste them in the Settings tab |
+| `FREEPOOL_GOOGLE_CLIENT_ID` / `FREEPOOL_GOOGLE_CLIENT_SECRET` | (empty) | Google OAuth client credentials; same seeding rule |
+| `FREEPOOL_ALLOWED_GITHUB_USERS` / `FREEPOOL_ALLOWED_GOOGLE_EMAILS` | `b1tzer` / `wk983843@gmail.com` | Login allowlist (comma-separated); seeds the settings on a fresh store |
 | `FREEPOOL_HOST_PORT` | 8080 | Host port for the UI/API |
 | `POOL_HOST_PORT` | 3900 | Host port for pool-agent |
 | `POOL_ACCESS_KEY` / `POOL_SECRET_KEY` | (required) | pool-agent's S3 key pair; compose reuses it as `FREEPOOL_LOCAL_DISK_KEY/SECRET` |
@@ -219,10 +226,39 @@ profile, e.g. `docker compose --profile redis up -d`. DSN examples are in
   does this for you).
 - Status/logs: `docker compose ps`, `docker compose logs -f freepool`.
 
+## Login and settings
+
+Two ways in, both accepted by every `/api/*` endpoint (except
+`/api/health` and `/api/auth-config`, which are public):
+
+- **Bearer token** (`FREEPOOL_TOKEN`) — for API clients and the
+  token field on the login screen.
+- **OAuth login** (GitHub / Google) — authorization-code flow; on
+  success the server sets an HMAC-signed session cookie (HttpOnly,
+  SameSite=Lax, Secure on HTTPS, 7 days). OAuth only proves who you
+  are; a project-side allowlist decides who may enter (defaults:
+  GitHub `b1tzer`, Google `wk983843@gmail.com`).
+
+The **Settings tab** in the UI edits the OAuth switches, client IDs
+and secrets, the allowlist, the verify toggle, the write-stop
+fraction (0.5–0.95, default 0.85) and the trash retention (1–90 days,
+default 7). Changes apply immediately, no restart. Client secrets
+are stored AES-256-GCM-encrypted and the API only ever returns
+`has_secret` + the last 4 characters; a blank secret field keeps the
+stored one. Settings are stored in the metadata store (SQL
+`settings` table / Redis `fp:settings` hash) and cached in memory.
+Saving a setting writes an audit entry naming only the changed keys.
+Cookie sessions must send the `X-CSRF-Token` from `GET /api/csrf`
+when saving; Bearer callers are exempt. Switching the metadata store
+itself still needs a restart and is not in the UI. Full detail
+(including the already-created OAuth apps and the master-key rules)
+is in `freepool/README.md`.
+
 ## API
 
-All endpoints except `GET /api/health` require
-`Authorization: Bearer <FREEPOOL_TOKEN>`.
+All endpoints except `GET /api/health` and `GET /api/auth-config`
+require `Authorization: Bearer <FREEPOOL_TOKEN>` or a valid session
+cookie.
 
 | Endpoint | What it does |
 |---|---|
@@ -240,13 +276,22 @@ All endpoints except `GET /api/health` require
 | `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone |
 | `POST /api/files/purge-all` | Empty the trash, per-file results |
 | `GET /api/audit?limit=100&action=` | Append-only audit log, newest first |
-| `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); physically purge trash past 7 days; list orphan objects (reported only) |
+| `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); physically purge trash past the retention days; list orphan objects (reported only) |
+| `GET /auth/github` · `GET /auth/google` | Start OAuth login (redirect to the provider) |
+| `GET /auth/github/callback` · `GET /auth/google/callback` | OAuth callback: verify state, exchange code, check allowlist, set session cookie |
+| `POST /api/logout` | Clear the session cookie |
+| `GET /api/auth-config` | Public: which OAuth providers are enabled |
+| `GET /api/csrf` | CSRF token for cookie-session settings saves |
+| `GET /api/settings` | All settings, secrets masked (`has_secret` + last 4 chars) |
+| `POST /api/settings` | Save settings (validated; cookie sessions need `X-CSRF-Token`; blank secret keeps the stored one) |
 
-The UI at `/` is a single-page Chinese management interface: login,
-quota overview with the 85% write-stop line, node status, file
-upload/download/delete/restore with folder navigation, trash with
-per-file purge and empty-trash, and an audit-log tab. Browser upload is single-PUT
-only (≤ 5 GiB); larger files need rclone or API multipart upload.
+The UI at `/` is a single-page Chinese management interface: login
+(GitHub / Google buttons or API token), quota overview with the
+write-stop line, node status, file upload/download/delete/restore
+with folder navigation, trash with per-file purge and empty-trash,
+an audit-log tab, and a settings tab (OAuth, allowlist, parameters).
+Browser upload is single-PUT only (≤ 5 GiB); larger files need
+rclone or API multipart upload.
 
 ## Two signature pitfalls (already fixed — don't "fix" them back)
 
@@ -299,9 +344,9 @@ layout and the honest migration path.
 - No WebDAV / SMB / NFS / FTP native implementation. Logical folders
   exist only at the service layer (name prefixes); S3 itself has no
   folders.
-- Trash is physically purged by `/api/reconcile` past 7 days and by
-  hand via purge / purge-all; orphan objects are reported, never
-  auto-deleted.
+- Trash is physically purged by `/api/reconcile` past the configured
+  retention (default 7 days) and by hand via purge / purge-all; orphan
+  objects are reported, never auto-deleted.
 - All status transitions are conditional updates (complete /
   soft-delete / restore / purge claim); concurrent races are covered
   by tests. Every mutation is written to an append-only audit log
