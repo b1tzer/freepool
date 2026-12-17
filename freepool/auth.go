@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -477,43 +478,46 @@ func boolField(m map[string]any, key string, def bool) bool {
 	return def
 }
 
-func floatField(m map[string]any, key string, def float64) float64 {
+func floatField(m map[string]any, key string, def float64) (float64, error) {
 	v, ok := m[key]
 	if !ok {
-		return def
+		return def, nil
 	}
 	switch t := v.(type) {
 	case float64:
-		return t
+		return t, nil
 	case string:
-		if f, err := parseFloat(t); err == nil {
-			return f
+		// Strict parse: a malformed string is a 400, not a silent
+		// keep-the-current-value (the old code swallowed "abc").
+		f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		if err != nil {
+			return 0, fmt.Errorf("%s must be a number: %q", key, t)
 		}
+		return f, nil
 	}
-	return def
+	return 0, fmt.Errorf("%s must be a number", key)
 }
 
 func parseFloat(s string) (float64, error) {
-	var f float64
-	_, err := fmt.Sscanf(s, "%g", &f)
-	return f, err
+	return strconv.ParseFloat(strings.TrimSpace(s), 64)
 }
 
-func intFieldOr(m map[string]any, key string, def int) int {
+func intFieldOr(m map[string]any, key string, def int) (int, error) {
 	v, ok := m[key]
 	if !ok {
-		return def
+		return def, nil
 	}
 	switch t := v.(type) {
 	case float64:
-		return int(t)
+		return int(t), nil
 	case string:
-		var n int
-		if _, err := fmt.Sscanf(t, "%d", &n); err == nil {
-			return n
+		n, err := strconv.Atoi(strings.TrimSpace(t))
+		if err != nil {
+			return 0, fmt.Errorf("%s must be an integer: %q", key, t)
 		}
+		return n, nil
 	}
-	return def
+	return 0, fmt.Errorf("%s must be an integer", key)
 }
 
 func strListField(m map[string]any, key string, def []string) []string {
@@ -585,8 +589,18 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		st.AllowGoogle = strListField(al, "google", cur.AllowGoogle)
 	}
 	st.VerifyOnComplete = boolField(data, "verify_on_complete", cur.VerifyOnComplete)
-	st.WriteStopFraction = floatField(data, "write_stop_fraction", cur.WriteStopFraction)
-	st.TrashRetentionDays = intFieldOr(data, "trash_retention_days", cur.TrashRetentionDays)
+	frac, err := floatField(data, "write_stop_fraction", cur.WriteStopFraction)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st.WriteStopFraction = frac
+	days, err := intFieldOr(data, "trash_retention_days", cur.TrashRetentionDays)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st.TrashRetentionDays = days
 
 	changed, err := saveSettings(store, st)
 	if err != nil {

@@ -391,6 +391,20 @@ func TestSettingsAPIValidation(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("0 days: %d, want 400", rec.Code)
 	}
+	// Malformed numbers must fail, not silently keep the old value.
+	rec = doRequest(t, handleSettings, "POST", "/api/settings",
+		`{"write_stop_fraction":"abc"}`, bearerHeaders())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("fraction \"abc\": %d, want 400", rec.Code)
+	}
+	rec = doRequest(t, handleSettings, "POST", "/api/settings",
+		`{"trash_retention_days":"soon"}`, bearerHeaders())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("days \"soon\": %d, want 400", rec.Code)
+	}
+	if got := writeStopFraction(); got != 0.85 {
+		t.Fatalf("fraction changed by bad input: %v, want 0.85", got)
+	}
 	// Bad allowlist entry.
 	rec = doRequest(t, handleSettings, "POST", "/api/settings",
 		`{"allowlist":{"google":["not-an-email"]}}`, bearerHeaders())
