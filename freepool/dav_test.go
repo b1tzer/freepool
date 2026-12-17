@@ -358,6 +358,16 @@ func TestDavRoundTrip(t *testing.T) {
 	if rec.Code != http.StatusFound {
 		t.Fatalf("GET: got %d, want 302", rec.Code)
 	}
+	// The redirect must advertise range support and never be cached:
+	// a CDN in front (Cloudflare) otherwise fetches the full object
+	// for a Range request, dropping Range and landing here as a plain
+	// GET -> 302 instead of the 206 the client asked for.
+	if ar := rec.Header().Get("Accept-Ranges"); ar != "bytes" {
+		t.Fatalf("GET 302 Accept-Ranges %q, want \"bytes\"", ar)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("GET 302 Cache-Control %q, want \"no-store\"", cc)
+	}
 	loc := rec.Header().Get("Location")
 	if !strings.HasPrefix(loc, "http://127.0.0.1:") && !strings.HasPrefix(loc, "http://[::1]:") {
 		t.Fatalf("GET Location %q should point at the fake backend", loc)
@@ -385,6 +395,9 @@ func TestDavRoundTrip(t *testing.T) {
 	}
 	if cr := rec2.Header().Get("Content-Range"); cr != "bytes 6-8/9" {
 		t.Fatalf("Content-Range %q, want \"bytes 6-8/9\"", cr)
+	}
+	if cc := rec2.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Range GET Cache-Control %q, want \"no-store\"", cc)
 	}
 	// Overwrite PUT: 204, new bytes win.
 	rec = davReq(t, "PUT", "/dav/docs/hello.txt", "hello dav v2!", map[string]string{"Content-Type": "text/plain"})

@@ -371,7 +371,10 @@ startup); toggling it on/off takes effect immediately.
   completed lazily on next access (HEAD-verified, then published).
 - **GET:** plain GET is a 302 to the presigned download URL (same as
   `/api/download`); Range GET is relayed through the server, because a
-  redirect would drop the Range header.
+  redirect would drop the Range header. All DAV responses carry
+  `Cache-Control: no-store`, and the 302 advertises `Accept-Ranges:
+  bytes`, so a CDN in front (Cloudflare) forwards Range requests
+  instead of fetching the full object without Range (v0.6.1 fix).
 - **Storage source (`dav_backend`):** empty = best-fit placement like
   the REST API; a backend name (`u3`, `gaia-disk`, `titan-disk`,
   `sphinx-disk`) pins WebDAV uploads to that backend (validated
