@@ -4,3 +4,5 @@ freepool-arm64
 *.db-journal
 *.db-wal
 *.db-shm
+ui/node_modules
+ui/dist

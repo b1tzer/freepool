@@ -19,6 +19,9 @@ backends.json
 __pycache__/
 *.pyc
 
+# Node (FreePool UI, freepool/ui)
+node_modules/
+
 # Personal deployment history (server names, local paths) — kept local only
 MVP-DESIGN.md
 

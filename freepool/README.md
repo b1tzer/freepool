@@ -19,7 +19,7 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 - `auth.go` — OAuth 登录（GitHub / Google）、session cookie、白名单、CSRF、设置 API
 - `settings.go` — 设置的缓存、校验、落盘（secret 加密存）；`crypto.go` — 主密钥、AES-256-GCM 加密、HMAC 签名
 - `nodes.go` — GET /api/nodes：服务端逐个调 pool-agent 的 `GET /health`（无认证、无密钥），汇总三块本地盘的在线状态
-- `ui.go` + `ui/index.html` — 管理界面（中文），`go:embed` 编进二进制，`/` 直接输出；登录支持 GitHub / Google OAuth 或 API token，设置在“设置”标签页
+- `ui.go` + `ui/` — 管理界面（中文，v0.7.0：Vite + React + TypeScript + Tailwind CSS + shadcn/ui；`npm run build` 出 `ui/dist`，`go:embed` 编进二进制，`/` 直接输出；本地 `go build` 前要先在 `ui/` 里跑一次构建，Dockerfile 里有 node 构建阶段）；登录支持 GitHub / Google OAuth 或 API token，左侧导航分 存储（概览/文件/回收站）和 系统（审计日志/设置）
 - `sigv4_test.go`、`store_test.go`、`nodes_test.go`、`store_conformance_test.go` — AWS 官方示例签名、预签名结构、分层放置和 85% 停写、节点状态解析、文件列表/回收站、以及同一套场景在 SQLite 和 Redis（miniredis）上的 conformance 测试
 
 ## 存储后端（元数据可替换）
@@ -84,6 +84,8 @@ Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序
 ```sh
 export PATH=$HOME/local/go/bin:$PATH   # Go 1.24 在 ~/local/go
 go test -timeout 120s ./...
+# 前端先构建（v0.7.0 起必需：ui.go 用 go:embed 嵌 ui/dist，dist 不存在时 go build 直接报错）：
+(cd ui && npm ci && npm run build)
 go build -o freepool .
 GOARCH=arm64 CGO_ENABLED=0 go build -o freepool-arm64 .  # titan 用
 ```
