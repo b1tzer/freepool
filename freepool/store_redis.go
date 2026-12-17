@@ -8,7 +8,7 @@ package main
 //	fp:backend:<name>   hash: endpoint, bucket, region, capacity_bytes,
 //	                     public_endpoint, ord
 //	fp:backends         list of backend names, in backends.json order
-//	fp:file:<id>        hash: name, size, sha256, content_type, backend,
+//	fp:file:<id>        hash: name, folder_id, size, sha256, content_type, backend,
 //	                     bucket, obj_key, status, created_at, version,
 //	                     expires_at, deleted_at (absent when unset)
 //	fp:files:all        sorted set, score=created_at, member=id
@@ -18,6 +18,23 @@ package main
 //	fp:hash:<sha256>:<size>  string -> id, only for completed live files
 //	fp:used:<backend>       counter: completed live bytes
 //	fp:reserved:<backend>   counter: unexpired initiated/multipart bytes
+//
+// Folders (v0.5.0, metadata-only — no backend objects):
+//
+//	fp:folder:<id>      hash: parent_id, name, created_at, updated_at
+//	fp:folders:all      set of all folder ids
+//	fp:folders:children:<parent>  set of direct child folder ids
+//	                     (parent is the parent id, or "-" for root)
+//	fp:folder:name:<parent>:<name>  string -> folder id, the
+//	                     (parent_id, name) uniqueness index. Parent ids
+//	                     are 16-hex random ids, so the ":" separator
+//	                     cannot collide across parents even when a
+//	                     folder name itself contains ":".
+//
+// Folder writes go through Lua scripts (same atomicity rule as file
+// status transitions): create/rename/move check the name index and
+// update hash + sets + index in one step, so two concurrent creators
+// of the same name cannot both win.
 //
 // SQL computes usage with SUM on every read; Redis cannot, so the
 // counters are maintained by the same atomic step that changes a
@@ -88,6 +105,20 @@ func hashKey(sha256 string, size int64) string {
 	return redisPrefix + "hash:" + sha256 + ":" + strconv.FormatInt(size, 10)
 }
 
+func folderKey(id string) string { return redisPrefix + "folder:" + id }
+func folderParentKey(parentID string) string {
+	if parentID == "" {
+		parentID = "-"
+	}
+	return parentID
+}
+func folderChildrenKey(parentID string) string {
+	return redisPrefix + "folders:children:" + folderParentKey(parentID)
+}
+func folderNameKey(parentID, name string) string {
+	return redisPrefix + "folder:name:" + folderParentKey(parentID) + ":" + name
+}
+
 func parseRedisInt(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
@@ -100,6 +131,7 @@ func parseRedisFile(id string, m map[string]string) *fileRecord {
 	f := &fileRecord{}
 	f.ID = id
 	f.Name = m["name"]
+	f.FolderID = m["folder_id"]
 	f.Size = parseRedisInt(m["size"])
 	f.SHA256 = m["sha256"]
 	f.ContentType = m["content_type"]
@@ -314,7 +346,7 @@ redis.call('HSET', KEYS[1],
   'name', ARGV[1], 'size', ARGV[2], 'sha256', ARGV[3],
   'content_type', ARGV[4], 'backend', ARGV[5], 'bucket', ARGV[6],
   'obj_key', ARGV[7], 'status', status, 'created_at', ARGV[9],
-  'version', ARGV[10])
+  'version', ARGV[10], 'folder_id', ARGV[13])
 if ARGV[11] ~= '' then
   redis.call('HSET', KEYS[1], 'expires_at', ARGV[11])
 end
@@ -453,6 +485,7 @@ func (s *redisStore) CreateFile(f *fileRecord) error {
 		},
 		f.Name, f.Size, f.SHA256, f.ContentType, f.Backend, f.Bucket,
 		f.ObjKey, f.Status, f.CreatedAt, f.Version, expires, f.ID,
+		f.FolderID,
 	).Result()
 	return err
 }
@@ -595,6 +628,317 @@ func (s *redisStore) UnclaimPurge(id string) error {
 		return 0
 	`, []string{fileKey(id)}).Result()
 	return err
+}
+
+// --- metadata-only folders (v0.5.0) ---
+
+// createFolderScript: 1 = created, 0 = name already taken in parent.
+var createFolderScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
+redis.call('HSET', KEYS[1],
+  'parent_id', ARGV[2], 'name', ARGV[3],
+  'created_at', ARGV[4], 'updated_at', ARGV[5])
+redis.call('SADD', KEYS[2], ARGV[1])
+redis.call('SADD', KEYS[3], ARGV[1])
+redis.call('SET', KEYS[4], ARGV[1])
+return 1
+`)
+
+// renameFolderScript: 1 = renamed, 0 = not found, 2 = name taken.
+var renameFolderScript = redis.NewScript(`
+local old = redis.call('HGET', KEYS[1], 'name')
+if not old then return 0 end
+if old == ARGV[2] then
+  redis.call('HSET', KEYS[1], 'updated_at', ARGV[3])
+  return 1
+end
+if redis.call('EXISTS', KEYS[3]) == 1 then return 2 end
+redis.call('HSET', KEYS[1], 'name', ARGV[2], 'updated_at', ARGV[3])
+redis.call('DEL', KEYS[2])
+redis.call('SET', KEYS[3], ARGV[1])
+return 1
+`)
+
+// moveFolderScript: 1 = moved, 0 = not found, 2 = name taken in the
+// new parent, 3 = parent changed concurrently (expected old parent
+// no longer matches), 4 = new parent does not exist.
+var moveFolderScript = redis.NewScript(`
+local parent = redis.call('HGET', KEYS[1], 'parent_id')
+if not parent then return 0 end
+if parent ~= ARGV[3] then return 3 end
+if ARGV[2] ~= '' then
+  if redis.call('EXISTS', KEYS[6]) == 0 then return 4 end
+end
+if redis.call('EXISTS', KEYS[5]) == 1 then return 2 end
+redis.call('HSET', KEYS[1], 'parent_id', ARGV[2], 'updated_at', ARGV[4])
+redis.call('SREM', KEYS[2], ARGV[1])
+redis.call('SADD', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[4])
+redis.call('SET', KEYS[5], ARGV[1])
+return 1
+`)
+
+// moveFileScript: 1 = moved, 0 = not found, 2 = folder changed
+// concurrently (current folder_id != expected).
+var moveFileScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+local cur = redis.call('HGET', KEYS[1], 'folder_id')
+if not cur then cur = '' end
+if cur ~= ARGV[1] then return 2 end
+redis.call('HSET', KEYS[1], 'folder_id', ARGV[2])
+return 1
+`)
+
+func parseRedisFolder(id string, m map[string]string) *Folder {
+	if len(m) == 0 {
+		return nil
+	}
+	return &Folder{
+		ID:        id,
+		ParentID:  m["parent_id"],
+		Name:      m["name"],
+		CreatedAt: parseRedisInt(m["created_at"]),
+		UpdatedAt: parseRedisInt(m["updated_at"]),
+	}
+}
+
+func (s *redisStore) CreateFolder(f *Folder) error {
+	ctx := context.Background()
+	res, err := createFolderScript.Run(ctx, s.client,
+		[]string{
+			folderKey(f.ID),
+			folderChildrenKey(f.ParentID),
+			redisPrefix + "folders:all",
+			folderNameKey(f.ParentID, f.Name),
+		},
+		f.ID, f.ParentID, f.Name, f.CreatedAt, f.UpdatedAt,
+	).Int()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *redisStore) GetFolder(id string) (*Folder, error) {
+	m, err := s.client.HGetAll(context.Background(), folderKey(id)).Result()
+	if err != nil {
+		return nil, err
+	}
+	f := parseRedisFolder(id, m)
+	if f == nil {
+		return nil, ErrNotFound
+	}
+	return f, nil
+}
+
+func (s *redisStore) GetFolderByParentAndName(parentID, name string) (*Folder, error) {
+	ctx := context.Background()
+	id, err := s.client.Get(ctx, folderNameKey(parentID, name)).Result()
+	if err == redis.Nil {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.GetFolder(id)
+}
+
+func (s *redisStore) listFoldersByIDs(ids []string) ([]Folder, error) {
+	ctx := context.Background()
+	if len(ids) == 0 {
+		return []Folder{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, folderKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]Folder, 0, len(ids))
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		if f := parseRedisFolder(id, m); f != nil {
+			out = append(out, *f)
+		}
+	}
+	return out, nil
+}
+
+func (s *redisStore) ListFolders(parentID string) ([]Folder, error) {
+	ctx := context.Background()
+	ids, err := s.client.SMembers(ctx, folderChildrenKey(parentID)).Result()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.listFoldersByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	sortFoldersByName(out)
+	return out, nil
+}
+
+func (s *redisStore) ListAllFolders() ([]Folder, error) {
+	ctx := context.Background()
+	ids, err := s.client.SMembers(ctx, redisPrefix+"folders:all").Result()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.listFoldersByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	sortFoldersByParentName(out)
+	return out, nil
+}
+
+func (s *redisStore) RenameFolder(id, name string, now int64) error {
+	ctx := context.Background()
+	cur, err := s.GetFolder(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	res, err := renameFolderScript.Run(ctx, s.client,
+		[]string{
+			folderKey(id),
+			folderNameKey(cur.ParentID, cur.Name),
+			folderNameKey(cur.ParentID, name),
+		},
+		id, name, now,
+	).Int()
+	if err != nil {
+		return err
+	}
+	switch res {
+	case 0:
+		return ErrNotFound
+	case 2:
+		return ErrConflict
+	default:
+		return nil
+	}
+}
+
+func (s *redisStore) MoveFolder(id, parentID string, now int64) error {
+	ctx := context.Background()
+	cur, err := s.GetFolder(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	keys := []string{
+		folderKey(id),
+		folderChildrenKey(cur.ParentID),
+		folderChildrenKey(parentID),
+		folderNameKey(cur.ParentID, cur.Name),
+		folderNameKey(parentID, cur.Name),
+		folderKey(parentID), // existence probe for the new parent
+	}
+	res, err := moveFolderScript.Run(ctx, s.client, keys,
+		id, parentID, cur.ParentID, now,
+	).Int()
+	if err != nil {
+		return err
+	}
+	switch res {
+	case 0:
+		return ErrNotFound
+	case 2:
+		return ErrConflict
+	case 3:
+		return ErrWrongState
+	case 4:
+		return ErrNotFound
+	default:
+		return nil
+	}
+}
+
+func (s *redisStore) DeleteFolderRow(id string) error {
+	ctx := context.Background()
+	cur, err := s.GetFolder(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.Del(ctx, folderKey(id))
+		pipe.SRem(ctx, folderChildrenKey(cur.ParentID), id)
+		pipe.SRem(ctx, redisPrefix+"folders:all", id)
+		pipe.Del(ctx, folderNameKey(cur.ParentID, cur.Name))
+		return nil
+	})
+	return err
+}
+
+func (s *redisStore) ListAllFiles() ([]FileRow, error) {
+	ctx := context.Background()
+	ids, err := s.client.ZRange(ctx, redisPrefix+"files:all", 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []FileRow{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	var out []FileRow
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		f := parseRedisFile(id, m)
+		if f == nil {
+			continue
+		}
+		f.SHA256 = ""
+		out = append(out, f.FileRow)
+	}
+	return out, nil
+}
+
+func (s *redisStore) MoveFile(id, folderID string) (bool, error) {
+	ctx := context.Background()
+	cur, err := s.GetFile(id)
+	if err != nil {
+		return false, err // ErrNotFound
+	}
+	res, err := moveFileScript.Run(ctx, s.client,
+		[]string{fileKey(id)}, cur.FolderID, folderID).Int()
+	if err != nil {
+		return false, err
+	}
+	switch res {
+	case 0:
+		return false, ErrNotFound
+	case 1:
+		return true, nil
+	default: // 2 = moved concurrently
+		if _, err := s.GetFile(id); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+}
+
+func (s *redisStore) SetFileFolderAndName(id, folderID, name string) error {
+	ctx := context.Background()
+	return s.client.HSet(ctx, fileKey(id),
+		"folder_id", folderID, "name", name).Err()
 }
 
 // AppendAudit assigns a sequence id, then pushes the JSON entry to

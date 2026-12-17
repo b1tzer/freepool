@@ -73,14 +73,21 @@ func (d sqlDialect) ddl() []string {
 				name VARCHAR(255) PRIMARY KEY, endpoint TEXT, bucket TEXT,
 				region TEXT, capacity_bytes BIGINT, public_endpoint TEXT, ord INT)`,
 			`CREATE TABLE IF NOT EXISTS files(
-				id VARCHAR(64) PRIMARY KEY, name TEXT, size BIGINT,
+				id VARCHAR(64) PRIMARY KEY, name TEXT, folder_id VARCHAR(64) NOT NULL DEFAULT '',
+				size BIGINT,
 				sha256 VARCHAR(64), content_type TEXT, backend VARCHAR(255),
 				bucket TEXT, obj_key TEXT, status VARCHAR(32),
 				created_at BIGINT, version INT DEFAULT 1,
 				expires_at BIGINT, deleted_at BIGINT,
 				INDEX idx_files_backend_status (backend, status),
 				INDEX idx_files_sha (sha256, size),
-				INDEX idx_files_deleted (status, deleted_at))`,
+				INDEX idx_files_deleted (status, deleted_at),
+				INDEX idx_files_folder (folder_id))`,
+			`CREATE TABLE IF NOT EXISTS folders(
+				id VARCHAR(64) PRIMARY KEY, parent_id VARCHAR(64) NOT NULL DEFAULT '',
+				name VARCHAR(255) NOT NULL, created_at BIGINT, updated_at BIGINT,
+				UNIQUE KEY uniq_parent_name (parent_id, name),
+				INDEX idx_folders_parent (parent_id))`,
 			`CREATE TABLE IF NOT EXISTS audit_log(
 				id BIGINT AUTO_INCREMENT PRIMARY KEY, ts BIGINT,
 				action VARCHAR(64), file_id VARCHAR(64), name TEXT,
@@ -97,7 +104,8 @@ func (d sqlDialect) ddl() []string {
 				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT,
 				region TEXT, capacity_bytes BIGINT, public_endpoint TEXT, ord INTEGER)`,
 			`CREATE TABLE IF NOT EXISTS files(
-				id TEXT PRIMARY KEY, name TEXT, size BIGINT,
+				id TEXT PRIMARY KEY, name TEXT, folder_id TEXT NOT NULL DEFAULT '',
+				size BIGINT,
 				sha256 TEXT, content_type TEXT, backend TEXT,
 				bucket TEXT, obj_key TEXT, status TEXT,
 				created_at BIGINT, version INTEGER DEFAULT 1,
@@ -108,6 +116,14 @@ func (d sqlDialect) ddl() []string {
 				ON files (sha256, size)`,
 			`CREATE INDEX IF NOT EXISTS idx_files_deleted
 				ON files (status, deleted_at)`,
+			`CREATE INDEX IF NOT EXISTS idx_files_folder
+				ON files (folder_id)`,
+			`CREATE TABLE IF NOT EXISTS folders(
+				id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '',
+				name TEXT NOT NULL, created_at BIGINT, updated_at BIGINT,
+				UNIQUE (parent_id, name))`,
+			`CREATE INDEX IF NOT EXISTS idx_folders_parent
+				ON folders (parent_id)`,
 			`CREATE TABLE IF NOT EXISTS audit_log(
 				id BIGSERIAL PRIMARY KEY, ts BIGINT, action TEXT,
 				file_id TEXT, name TEXT, backend TEXT, obj_key TEXT,
@@ -125,11 +141,18 @@ func (d sqlDialect) ddl() []string {
 				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT, region TEXT,
 				capacity_bytes INTEGER, public_endpoint TEXT);
 			CREATE TABLE IF NOT EXISTS files(
-				id TEXT PRIMARY KEY, name TEXT, size INTEGER, sha256 TEXT,
+				id TEXT PRIMARY KEY, name TEXT, folder_id TEXT NOT NULL DEFAULT '',
+				size INTEGER, sha256 TEXT,
 				content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
 				status TEXT, created_at INTEGER, version INTEGER DEFAULT 1,
 				expires_at INTEGER, deleted_at INTEGER,
 				FOREIGN KEY(backend) REFERENCES backends(name));
+			CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+			CREATE TABLE IF NOT EXISTS folders(
+				id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '',
+				name TEXT NOT NULL, created_at INTEGER, updated_at INTEGER,
+				UNIQUE(parent_id, name));
+			CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
 			CREATE TABLE IF NOT EXISTS audit_log(
 				id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
 				action TEXT, file_id TEXT, name TEXT, backend TEXT,
@@ -204,6 +227,12 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 		db.Close()
 		return nil, err
 	}
+	// The v0.5.0 folder column must exist BEFORE the DDL loop: the
+	// DDL creates an index on files(folder_id), which fails on a
+	// pre-v0.5 database that lacks the column. On a fresh database
+	// the probe and the ALTER both fail harmlessly (no table yet)
+	// and the DDL below creates the table with the column.
+	ensureFolderIDColumn(db)
 	for _, stmt := range dialect.ddl() {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
@@ -235,6 +264,20 @@ func ensurePublicEndpointColumn(db *sql.DB) {
 		return
 	}
 	_, _ = db.Exec("ALTER TABLE backends ADD COLUMN public_endpoint TEXT")
+}
+
+// ensureFolderIDColumn adds files.folder_id to databases created
+// before v0.5.0. Same probe-then-ALTER pattern as
+// ensurePublicEndpointColumn; the folders table itself comes from
+// ddl() (CREATE TABLE IF NOT EXISTS). Existing rows read back ” =
+// root, which is exactly what the migration expects.
+func ensureFolderIDColumn(db *sql.DB) {
+	rows, err := db.Query("SELECT folder_id FROM files LIMIT 0")
+	if err == nil {
+		rows.Close()
+		return
+	}
+	_, _ = db.Exec("ALTER TABLE files ADD COLUMN folder_id TEXT NOT NULL DEFAULT ''")
 }
 
 // migrateSQLite adds columns missing from pre-2026-12-14 databases.
@@ -272,7 +315,7 @@ func migrateSQLite(db *sql.DB) error {
 }
 
 const backendColumns = "name, endpoint, bucket, region, capacity_bytes, public_endpoint"
-const fileColumns = "id, name, size, sha256, content_type, backend, bucket, obj_key, status, created_at, version, expires_at, deleted_at"
+const fileColumns = "id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, created_at, version, expires_at, deleted_at"
 
 func scanBackend(row *sql.Row) (*Backend, error) {
 	var b Backend
@@ -374,7 +417,7 @@ func scanFileRow(rows *sql.Rows) (fileRecord, error) {
 	var f fileRecord
 	var deletedAt, expiresAt sql.NullInt64
 	var sha sql.NullString
-	err := rows.Scan(&f.ID, &f.Name, &f.Size, &sha, &f.ContentType,
+	err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt,
 		&f.Version, &expiresAt, &deletedAt)
 	if err != nil {
@@ -400,7 +443,7 @@ func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
 	var f fileRecord
 	var deletedAt, expiresAt sql.NullInt64
 	var sha sql.NullString
-	err := row.Scan(&f.ID, &f.Name, &f.Size, &sha, &f.ContentType,
+	err := row.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt,
 		&f.Version, &expiresAt, &deletedAt)
 	if err != nil {
@@ -448,11 +491,11 @@ func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 	// and expired intents, which the UI then aggregated into phantom
 	// folders (e.g. a "verify" folder with 2 files / 128 KiB that no
 	// longer existed after reconcile expired them).
-	query := "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
+	query := "SELECT id,name,folder_id,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
 		"FROM files WHERE status='completed' AND deleted_at IS NULL " +
 		"ORDER BY created_at DESC LIMIT 200"
 	if trash {
-		query = "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
+		query = "SELECT id,name,folder_id,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
 			"FROM files WHERE status='deleted' AND deleted_at IS NOT NULL " +
 			"ORDER BY deleted_at DESC LIMIT 200"
 	}
@@ -465,7 +508,7 @@ func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 	for rows.Next() {
 		var f FileRow
 		var deletedAt sql.NullInt64
-		if err := rows.Scan(&f.ID, &f.Name, &f.Size, &f.ContentType, &f.Backend,
+		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
 			&f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
 			return nil, err
 		}
@@ -480,8 +523,8 @@ func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 
 func (s *sqlStore) CreateFile(f *fileRecord) error {
 	_, err := s.db.Exec(s.dialect.q(
-		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"),
-		f.ID, f.Name, f.Size, nullableString(f.SHA256), f.ContentType,
+		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		f.ID, f.Name, f.FolderID, f.Size, nullableString(f.SHA256), f.ContentType,
 		f.Backend, f.Bucket, f.ObjKey, f.Status, f.CreatedAt, f.Version,
 		nullableInt(f.ExpiresAt), nullableInt(f.DeletedAt))
 	return err
@@ -645,7 +688,7 @@ func (s *sqlStore) UnclaimPurge(id string) error {
 
 func (s *sqlStore) ListBackendFiles(backend string) ([]FileRow, error) {
 	rows, err := s.db.Query(s.dialect.q(
-		"SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at "+
+		"SELECT id,name,folder_id,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at "+
 			"FROM files WHERE backend=? AND status IN ('completed','deleted','initiated','multipart')"),
 		backend)
 	if err != nil {
@@ -656,7 +699,7 @@ func (s *sqlStore) ListBackendFiles(backend string) ([]FileRow, error) {
 	for rows.Next() {
 		var f FileRow
 		var deletedAt sql.NullInt64
-		if err := rows.Scan(&f.ID, &f.Name, &f.Size, &f.ContentType, &f.Backend,
+		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
 			&f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
 			return nil, err
 		}
@@ -667,6 +710,220 @@ func (s *sqlStore) ListBackendFiles(backend string) ([]FileRow, error) {
 		out = append(out, f)
 	}
 	return out, rows.Err()
+}
+
+// --- metadata-only folders (v0.5.0) ---
+
+// isUniqueViolation reports whether err is a unique-constraint
+// violation on this dialect. The three dialects phrase it
+// differently (SQLite "UNIQUE constraint failed", MySQL "Duplicate
+// entry", Postgres "duplicate key value"), so the match is by
+// substring — good enough to turn a name clash into ErrConflict
+// instead of a 500.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint") ||
+		strings.Contains(msg, "Duplicate entry") ||
+		strings.Contains(msg, "duplicate key value")
+}
+
+func scanFolder(rows *sql.Rows) (Folder, error) {
+	var f Folder
+	err := rows.Scan(&f.ID, &f.ParentID, &f.Name, &f.CreatedAt, &f.UpdatedAt)
+	return f, err
+}
+
+func (s *sqlStore) CreateFolder(f *Folder) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"INSERT INTO folders VALUES (?,?,?,?,?)"),
+		f.ID, f.ParentID, f.Name, f.CreatedAt, f.UpdatedAt)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *sqlStore) GetFolder(id string) (*Folder, error) {
+	row := s.db.QueryRow(s.dialect.q(
+		"SELECT id, parent_id, name, created_at, updated_at FROM folders WHERE id=?"), id)
+	var f Folder
+	if err := row.Scan(&f.ID, &f.ParentID, &f.Name, &f.CreatedAt, &f.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &f, nil
+}
+
+func (s *sqlStore) GetFolderByParentAndName(parentID, name string) (*Folder, error) {
+	row := s.db.QueryRow(s.dialect.q(
+		"SELECT id, parent_id, name, created_at, updated_at FROM folders WHERE parent_id=? AND name=?"),
+		parentID, name)
+	var f Folder
+	if err := row.Scan(&f.ID, &f.ParentID, &f.Name, &f.CreatedAt, &f.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &f, nil
+}
+
+func (s *sqlStore) ListFolders(parentID string) ([]Folder, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT id, parent_id, name, created_at, updated_at FROM folders WHERE parent_id=? ORDER BY name"),
+		parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Folder
+	for rows.Next() {
+		f, err := scanFolder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) ListAllFolders() ([]Folder, error) {
+	rows, err := s.db.Query(
+		"SELECT id, parent_id, name, created_at, updated_at FROM folders ORDER BY parent_id, name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Folder
+	for rows.Next() {
+		f, err := scanFolder(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) RenameFolder(id, name string, now int64) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE folders SET name=?, updated_at=? WHERE id=?"), name, now, id)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	if _, err := s.GetFolder(id); err != nil {
+		return err // ErrNotFound
+	}
+	return nil
+}
+
+// MoveFolder changes a folder's parent, guarded on the parent the
+// caller read: if another move changed the parent first, the UPDATE
+// applies to 0 rows and the caller gets ErrWrongState. A name clash
+// in the new parent violates the UNIQUE(parent_id, name)
+// constraint and maps to ErrConflict.
+func (s *sqlStore) MoveFolder(id, parentID string, now int64) error {
+	cur, err := s.GetFolder(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	applied, err := s.conditionalUpdate(
+		"UPDATE folders SET parent_id=?, updated_at=? WHERE id=? AND parent_id=?",
+		parentID, now, id, cur.ParentID)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFolder(id); err != nil {
+		return err // ErrNotFound (deleted concurrently)
+	}
+	return ErrWrongState
+}
+
+func (s *sqlStore) DeleteFolderRow(id string) error {
+	res, err := s.db.Exec(s.dialect.q("DELETE FROM folders WHERE id=?"), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *sqlStore) ListAllFiles() ([]FileRow, error) {
+	rows, err := s.db.Query(
+		"SELECT id,name,folder_id,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
+			"FROM files ORDER BY created_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FileRow
+	for rows.Next() {
+		var f FileRow
+		var deletedAt sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
+			&f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			return nil, err
+		}
+		if deletedAt.Valid {
+			v := deletedAt.Int64
+			f.DeletedAt = &v
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// MoveFile moves a file to another folder, guarded on the folder the
+// caller read (see Store.MoveFile). The name is untouched.
+func (s *sqlStore) MoveFile(id, folderID string) (bool, error) {
+	cur, err := s.GetFile(id)
+	if err != nil {
+		return false, err // ErrNotFound
+	}
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET folder_id=? WHERE id=? AND folder_id=?",
+		folderID, id, cur.FolderID)
+	if err != nil {
+		return false, err
+	}
+	if applied {
+		return true, nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return false, err // ErrNotFound
+	}
+	return false, nil
+}
+
+// SetFileFolderAndName is the migration-only unconditional write
+// (see Store interface).
+func (s *sqlStore) SetFileFolderAndName(id, folderID, name string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET folder_id=?, name=? WHERE id=?"), folderID, name, id)
+	return err
 }
 
 func (s *sqlStore) AppendAudit(e AuditEntry) error {

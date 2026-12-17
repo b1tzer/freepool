@@ -15,8 +15,9 @@
 // whole-file single-backend placement, best-fit placement with an 85%
 // hard write-stop, two-phase upload with a 15-minute lease, copy-on-write
 // versions, soft-delete to a 7-day trash (reconcile physically purges
-// trash past 7 days; trash can also be purged by hand), logical
-// folders as name prefixes (service layer only, S3 has no folders),
+// trash past 7 days; trash can also be purged by hand), metadata-only
+// folders (v0.5.0: folders are rows in the metadata store, files
+// carry folder_id, object keys are flat file ids — see folders.go),
 // an append-only audit log (store + file), S3-native API with WebDAV
 // as a future translation layer.
 //
@@ -151,6 +152,15 @@ func main() {
 		log.Fatalf("open store: %v", err)
 	}
 	defer store.Close()
+	// One-time folder migration (v0.5.0): legacy names containing
+	// "/" become folder rows + basename files. Idempotent — a second
+	// run finds no "/" names and does nothing — and it never fails
+	// startup over one bad legacy row (see migrateFolders).
+	if n, err := migrateFolders(store); err != nil {
+		log.Fatalf("migrate folders: %v", err)
+	} else if n > 0 {
+		fmt.Printf("migrated %d files from name-derived folders to metadata folders\n", n)
+	}
 	// The master key secures OAuth secrets and sessions; settings
 	// load after it so stored secrets can be decrypted.
 	if err := initSecretKey(); err != nil {
@@ -204,6 +214,8 @@ func main() {
 	mux.HandleFunc("/api/quota", handleQuota)
 	mux.HandleFunc("/api/nodes", handleNodes)
 	mux.HandleFunc("/api/files", handleFiles)
+	mux.HandleFunc("/api/folders", handleFolders)
+	mux.HandleFunc("/api/folders/", handleFolderByID)
 	mux.HandleFunc("/api/download", handleDownload)
 	mux.HandleFunc("/api/download-url", handleDownloadURL)
 	mux.HandleFunc("/api/upload-intent", handleUploadIntent)

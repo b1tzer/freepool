@@ -55,6 +55,7 @@ Drive-style storage. FreePool does the boring thing instead:
 │   ├── settings.go        # settings cache, validation, env seeding
 │   ├── crypto.go          # master key, AES-256-GCM secret encryption, HMAC session signing
 │   ├── store.go           # Store interface, usage accounting, best-fit
+│   ├── folders.go         # metadata-only folders: path helpers, migration, recursive delete
 │   ├── store_sql.go       # SQLite / MySQL / PostgreSQL (one impl, dialect adapter)
 │   ├── store_redis.go     # Redis (KV counters, Lua transitions, recount)
 │   ├── store_conformance_test.go  # same scenarios vs SQLite + Redis
@@ -271,18 +272,24 @@ cookie.
 | `GET /api/health` | Liveness check |
 | `GET /api/quota` | Per-backend capacity / used / reserved / effective free |
 | `GET /api/nodes` | Local-disk node health (from pool-agents) |
-| `GET /api/files` | File list (metadata store, never S3 List); `?trash=1` lists the trash; `?prefix=folder/` lists one logical folder and returns its direct subfolders as `folders` |
+| `GET /api/files` | File list (metadata store, never S3 List); `?trash=1` lists the trash; `?folder_id=<id>` lists one folder (default root) and returns its direct subfolders as `folders` (with recursive counts) + `breadcrumb`; `?prefix=folder/` is the pre-v0.5 compat shim, resolved against the folder tree |
+| `GET /api/folders?parent_id=<id>` | Direct subfolders of one folder (+ breadcrumb); `?tree=1` returns the whole tree flat with full paths (for the move picker) |
+| `POST /api/folders` | Create a folder `{parent_id, name}` (409 on duplicate name in the parent) |
+| `POST /api/folders/<id>/rename` | Rename a folder `{name}` (409 on clash) |
+| `POST /api/folders/<id>/move` | Move a folder `{parent_id}` (409 into itself/descendant, or on name clash in the target) |
+| `DELETE /api/folders/<id>` | Delete a folder: subtree files to trash, folder rows gone (empty folder deletes immediately); returns `files_trashed` + `folders_deleted` |
+| `POST /api/files/<id>/move` | Move a file `{folder_id}` ("" = root; 409 if moved concurrently) |
 | `GET /api/download?id=` | 302 to a presigned GET URL |
 | `GET /api/download-url?id=` | Same URL as JSON (for the UI) |
-| `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup; names may carry `/` folder paths (validated) |
+| `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup; `folder_id` selects the folder, or a legacy `name` with `/` auto-creates the folders; the object key is the flat file id |
 | `POST /api/complete` | HEAD-verify size, then publish (conditional transition; concurrent completes are idempotent) |
 | `POST /api/multipart/start` | CreateMultipartUpload + per-part presigned URLs |
 | `DELETE /api/files/<id>` | Soft-delete to trash (7 days); completed files only (409 otherwise) |
-| `POST /api/files/<id>/restore` | Restore from trash |
+| `POST /api/files/<id>/restore` | Restore from trash (re-parents to the root if its folder is gone) |
 | `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone |
 | `POST /api/files/purge-all` | Empty the trash, per-file results |
 | `GET /api/audit?limit=100&action=` | Append-only audit log, newest first |
-| `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); physically purge trash past the retention days; list orphan objects (reported only) |
+| `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); report live files whose folder points at a missing row (`dangling_folders`); physically purge trash past the retention days; list orphan objects (reported only) |
 | `GET /auth/github` · `GET /auth/google` | Start OAuth login (redirect to the provider) |
 | `GET /auth/github/callback` · `GET /auth/google/callback` | OAuth callback: verify state, exchange code, check allowlist, set session cookie |
 | `POST /api/logout` | Clear the session cookie |
@@ -298,6 +305,36 @@ with folder navigation, trash with per-file purge and empty-trash,
 an audit-log tab, and a settings tab (OAuth, allowlist, parameters).
 Browser upload is single-PUT only (≤ 5 GiB); larger files need
 rclone or API multipart upload.
+
+## Folders (v0.5.0, metadata-only)
+
+Folders are rows in the metadata store (`folders` table / Redis
+`fp:folder:*`), never real directories or objects on a backend. A
+file carries `folder_id` ("" = root) and its stored name is the
+basename only; the virtual path ("照片/2026/a.jpg") is computed by
+walking parents (`virtualPath` in `folders.go` — the future S3/WebDAV
+adapters will reuse it to present the tree as keys/collections).
+Object keys are flat file ids since v0.5.0, so renaming or moving a
+folder never changes a key — and the old single-PUT vs multipart
+key-encoding split is gone. Existing files keep the key they were
+created with (never re-keyed).
+
+- Create/rename/move/delete folders via the API (see table above);
+  folder names are unique per parent, moving into itself or a
+  descendant is a 409, and folder writes are conditional (same
+  applied-flag pattern as purge claims), so a concurrent move loses
+  with 409 instead of silently winning.
+- Deleting a folder soft-deletes its subtree's files to trash and
+  removes the folder rows; an empty folder just disappears. Folders
+  have no trash state of their own — restoring a file whose folder
+  is gone re-parents it to the root.
+- Migration runs once per store open and is idempotent: legacy names
+  containing `/` are split into folder rows + basename, keys
+  untouched. Verified against a copy of a real pre-v0.5 database
+  before release.
+- Reconcile reports live files whose `folder_id` points at a missing
+  folder row (`dangling_folders`, report-only); the listing shows
+  such files at the root so they stay visible.
 
 ## Two signature pitfalls (already fixed — don't "fix" them back)
 

@@ -20,11 +20,32 @@ import (
 // row does not exist. SQL implementations map sql.ErrNoRows to it.
 var ErrNotFound = errors.New("freepool: not found")
 
+// ErrConflict is returned when a folder/file name already exists in
+// its parent folder (or a folder move would land on an existing name).
+// Handlers map it to 409.
+var ErrConflict = errors.New("freepool: name conflict")
+
 // ErrWrongState is returned by a conditional status transition when
 // the row exists but is not in the state the transition requires
 // (e.g. soft-deleting an initiated file, purging a live file,
 // restoring a file that is not in trash). Handlers map it to 409.
 var ErrWrongState = errors.New("freepool: wrong state for this operation")
+
+// Folder is one metadata-only folder row. Folders live ONLY in the
+// metadata store — never as real directories/objects on a backend.
+// A file's storage key is independent of its folder (see ObjKey in
+// FileRow): renaming or moving a folder never touches stored bytes.
+// The root is virtual: files and folders with ParentID "" sit at the
+// root, and there is no folder row for the root itself. (parent_id,
+// name) is unique per store, enforced by a DB constraint (SQL) or a
+// name index (Redis).
+type Folder struct {
+	ID        string `json:"id"`
+	ParentID  string `json:"parent_id"` // "" = root
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
 
 // AuditEntry is one row of the append-only audit log. Detail is a
 // free-form JSON string (counts, backend names); it never carries
@@ -70,17 +91,23 @@ func (b Backend) clientEndpoint() string {
 
 type FileRow struct {
 	ID          string `json:"id"`
-	Name        string `json:"name"`
+	Name        string `json:"name"`                // basename only (v0.5+); legacy rows are migrated on open
+	FolderID    string `json:"folder_id,omitempty"` // "" = root
 	Size        int64  `json:"size"`
 	SHA256      string `json:"sha256,omitempty"`
 	ContentType string `json:"content_type"`
 	Backend     string `json:"backend"`
 	Bucket      string `json:"bucket"`
-	ObjKey      string `json:"key"`
-	Status      string `json:"status"`
-	CreatedAt   int64  `json:"created_at"`
-	Version     int    `json:"version"`
-	DeletedAt   *int64 `json:"deleted_at,omitempty"`
+	// ObjKey is the flat storage key. Since v0.5.0 it is the file id
+	// itself, independent of any folder path — renaming or moving a
+	// folder never changes it. Older rows keep the key they were
+	// created with (never re-keyed); reconcile matches rows to
+	// objects by this key, never by name.
+	ObjKey    string `json:"key"`
+	Status    string `json:"status"`
+	CreatedAt int64  `json:"created_at"`
+	Version   int    `json:"version"`
+	DeletedAt *int64 `json:"deleted_at,omitempty"`
 }
 
 // fileRecord is the full metadata row as stored, including the intent
@@ -163,6 +190,44 @@ type Store interface {
 	// encrypted secrets, allowlists, numeric parameters).
 	GetSetting(key string) (string, error)
 	SetSetting(key, value string) error
+	// --- metadata-only folders (v0.5.0) ---
+	// CreateFolder inserts one folder row; a duplicate (parent_id,
+	// name) returns ErrConflict. GetFolderByParentAndName resolves
+	// one path segment. ListFolders returns direct children of a
+	// parent ("" = root); ListAllFolders returns every folder row.
+	CreateFolder(f *Folder) error
+	GetFolder(id string) (*Folder, error)
+	GetFolderByParentAndName(parentID, name string) (*Folder, error)
+	ListFolders(parentID string) ([]Folder, error)
+	ListAllFolders() ([]Folder, error)
+	// RenameFolder changes only the name (conditional on the row
+	// existing); a name already used in the same parent returns
+	// ErrConflict. MoveFolder changes only the parent: the caller
+	// must have checked for cycles (see isDescendantOf in
+	// folders.go); the store guards the update itself with a
+	// conditional write on the old parent, so a concurrent move
+	// loses with ErrWrongState instead of silently winning.
+	RenameFolder(id, name string, now int64) error
+	MoveFolder(id, parentID string, now int64) error
+	// DeleteFolderRow hard-deletes one folder row. The recursive
+	// folder delete in folders.go soft-deletes the subtree's files
+	// first, then calls this deepest-first.
+	DeleteFolderRow(id string) error
+	// ListAllFiles returns every file row of every status, uncapped
+	// — migration, reconcile's dangling-folder check and the folder
+	// listing aggregate from it. ListFiles stays capped at 200 and
+	// keeps its completed-only (live) / deleted-only (trash) filter.
+	ListAllFiles() ([]FileRow, error)
+	// MoveFile moves a file to another folder ("" = root), guarding
+	// the write on the folder the caller read: applied=false with
+	// err=nil means the row moved concurrently (the handler
+	// re-reads); a missing row returns ErrNotFound. The file name
+	// is untouched — only folder_id changes.
+	MoveFile(id, folderID string) (applied bool, err error)
+	// SetFileFolderAndName is the migration-only write: it sets a
+	// file's folder and basename unconditionally. Only migrateFolders
+	// calls it, single-threaded at startup.
+	SetFileFolderAndName(id, folderID, name string) error
 }
 
 // readBackendsConfig parses backends.json. Saving is the store's job

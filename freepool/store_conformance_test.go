@@ -456,6 +456,106 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("Folders", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c11", Endpoint: "https://c11.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		// Create nested folders; duplicate names 409.
+		photos := &Folder{ID: "c11-photos", ParentID: "", Name: "照片", CreatedAt: now, UpdatedAt: now}
+		if err := s.CreateFolder(photos); err != nil {
+			t.Fatalf("CreateFolder: %v", err)
+		}
+		if err := s.CreateFolder(&Folder{ID: "c11-dup", ParentID: "", Name: "照片", CreatedAt: now, UpdatedAt: now}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("duplicate folder: got %v, want ErrConflict", err)
+		}
+		y2026 := &Folder{ID: "c11-2026", ParentID: "c11-photos", Name: "2026", CreatedAt: now, UpdatedAt: now}
+		if err := s.CreateFolder(y2026); err != nil {
+			t.Fatalf("CreateFolder 2026: %v", err)
+		}
+		if f, err := s.GetFolderByParentAndName("c11-photos", "2026"); err != nil || f.ID != "c11-2026" {
+			t.Fatalf("GetFolderByParentAndName: %+v err %v", f, err)
+		}
+		if _, err := s.GetFolderByParentAndName("c11-photos", "2030"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("missing segment: got %v, want ErrNotFound", err)
+		}
+		kids, err := s.ListFolders("c11-photos")
+		if err != nil || len(kids) != 1 || kids[0].Name != "2026" {
+			t.Fatalf("ListFolders: %+v err %v", kids, err)
+		}
+		// Files carry folder_id; ListAllFiles sees them all.
+		for _, f := range []*fileRecord{
+			newFile("c11-f1", "c11", 100, "completed", now, nil),
+			newFile("c11-f2", "c11", 200, "completed", now, nil),
+		} {
+			if err := s.CreateFile(f); err != nil {
+				t.Fatalf("CreateFile: %v", err)
+			}
+		}
+		if applied, err := s.MoveFile("c11-f1", "c11-2026"); err != nil || !applied {
+			t.Fatalf("MoveFile: applied=%v err=%v", applied, err)
+		}
+		if f, _ := s.GetFile("c11-f1"); f.FolderID != "c11-2026" || f.Name != "f-c11-f1" {
+			t.Fatalf("moved file: %+v (name must be untouched)", f)
+		}
+		all, err := s.ListAllFiles()
+		if err != nil {
+			t.Fatalf("ListAllFiles: %v", err)
+		}
+		seen := map[string]bool{}
+		for _, f := range all {
+			seen[f.ID] = true
+		}
+		if !seen["c11-f1"] || !seen["c11-f2"] {
+			t.Fatalf("ListAllFiles: got %v", seen)
+		}
+		// Rename: a clash in the same parent 409s; renaming to a
+		// free name works and keeps the id (files do not move).
+		if err := s.RenameFolder("c11-2026", "2026", now); err != nil {
+			t.Fatalf("rename to same name: %v", err)
+		}
+		if err := s.CreateFolder(&Folder{ID: "c11-2027", ParentID: "c11-photos", Name: "2027", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("CreateFolder 2027: %v", err)
+		}
+		if err := s.RenameFolder("c11-2026", "2027", now); !errors.Is(err, ErrConflict) {
+			t.Fatalf("rename clash: got %v, want ErrConflict", err)
+		}
+		if err := s.RenameFolder("c11-2026", "2028", now); err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+		if f, _ := s.GetFolder("c11-2026"); f.Name != "2028" {
+			t.Fatalf("renamed folder: %+v", f)
+		}
+		// Move folder to the root; a move into a missing parent is
+		// the handler's 400, but the store reports the parent is
+		// gone only when it must resolve it — MoveFolder itself
+		// moves by id, so the cycle/conflict guards live above it.
+		if err := s.MoveFolder("c11-2026", "", now); err != nil {
+			t.Fatalf("MoveFolder to root: %v", err)
+		}
+		if f, _ := s.GetFolder("c11-2026"); f.ParentID != "" {
+			t.Fatalf("moved folder: %+v", f)
+		}
+		// DeleteFolderRow on a missing row is ErrNotFound.
+		if err := s.DeleteFolderRow("c11-2026"); err != nil {
+			t.Fatalf("DeleteFolderRow: %v", err)
+		}
+		if _, err := s.GetFolder("c11-2026"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("deleted folder should be gone, got %v", err)
+		}
+		if err := s.DeleteFolderRow("c11-2026"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("second DeleteFolderRow: got %v, want ErrNotFound", err)
+		}
+		// The file that lived in the deleted folder is now
+		// dangling; the store reports it verbatim — reconcile (the
+		// handler) flags it, and a move re-parents it.
+		if f, _ := s.GetFile("c11-f1"); f.FolderID != "c11-2026" {
+			t.Fatalf("file folder after folder delete: got %q", f.FolderID)
+		}
+		if applied, err := s.MoveFile("c11-f1", ""); err != nil || !applied {
+			t.Fatalf("MoveFile to root: applied=%v err=%v", applied, err)
+		}
+	})
+
 	t.Run("GetFileNotFound", func(t *testing.T) {
 		s := newStore(t)
 		if _, err := s.GetFile("does-not-exist"); !errors.Is(err, ErrNotFound) {
@@ -598,7 +698,7 @@ func dropSQLTables(t *testing.T, driver, dsn string) {
 		t.Fatalf("sql.Open: %v", err)
 	}
 	defer db.Close()
-	for _, stmt := range []string{"DROP TABLE IF EXISTS files", "DROP TABLE IF EXISTS backends"} {
+	for _, stmt := range []string{"DROP TABLE IF EXISTS files", "DROP TABLE IF EXISTS folders", "DROP TABLE IF EXISTS backends"} {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
 		}
