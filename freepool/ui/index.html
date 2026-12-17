@@ -56,6 +56,11 @@
   <!-- 登录 -->
   <div id="login" class="card login hidden">
     <h2>登录</h2>
+    <div id="oauthBtns">
+      <p><button class="act primary" id="ghLoginBtn" style="width:100%;padding:10px">用 GitHub 登录</button></p>
+      <p><button class="act primary" id="ggLoginBtn" style="width:100%;padding:10px">用 Google 登录</button></p>
+      <p class="muted" style="text-align:center;margin:4px 0">— 或者 —</p>
+    </div>
     <p class="muted">输入 FreePool 的 API token（只存在本浏览器里，不会发给除本站以外的任何地方）。</p>
     <input id="tokenInput" type="password" placeholder="API token" autocomplete="off">
     <p style="margin:12px 0 0"><button class="act primary" id="loginBtn" style="width:100%;padding:10px">进入</button></p>
@@ -70,13 +75,14 @@
       <button data-tab="files">文件管理</button>
       <button data-tab="trash">回收站</button>
       <button data-tab="audit">审计日志</button>
+      <button data-tab="settings">设置</button>
     </div>
     <div class="topbar"><span class="muted" id="statusLine"></span><span><button class="act" id="refreshBtn">刷新</button> <button class="act" id="logoutBtn">退出登录</button></span></div>
 
     <section id="tab-quota" class="card">
       <h2>存储总览</h2>
       <div id="quotaList"><p class="muted">加载中…</p></div>
-      <p class="muted">红色竖线是 85% 停写线：用到这里就只读不写，不会自动扩容扣费。</p>
+      <p class="muted" id="quotaNote">红色竖线是 85% 停写线：用到这里就只读不写，不会自动扩容扣费。</p>
     </section>
 
     <section id="tab-nodes" class="card hidden">
@@ -100,12 +106,12 @@
     </section>
 
     <section id="tab-trash" class="card hidden">
-      <h2>回收站（保留 7 天）</h2>
+      <h2 id="trashTitle">回收站（保留 7 天）</h2>
       <p><button class="act danger" id="purgeAllBtn">清空回收站</button>
       <span class="muted">彻底删除会删掉远端文件，无法恢复。</span></p>
       <div id="trashCrumbs" class="muted" style="margin:4px 0 8px"></div>
       <div class="scroll"><table><thead><tr><th>文件名</th><th>大小</th><th>后端</th><th>删除时间</th><th>操作</th></tr></thead><tbody id="trashBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table></div>
-      <p class="muted">删除只是软删除，远端文件保留 7 天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。</p>
+      <p class="muted" id="trashNote">删除只是软删除，远端文件保留 7 天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。</p>
     </section>
 
     <section id="tab-audit" class="card hidden">
@@ -114,6 +120,30 @@
       <span style="display:inline-block;margin-top:8px"><button class="act" id="auditBtn">查询</button></span></p>
       <div class="scroll"><table><thead><tr><th>时间</th><th>操作</th><th>文件</th><th>结果</th><th>详情</th></tr></thead><tbody id="auditBody"><tr><td colspan="5" class="muted">加载中…</td></tr></tbody></table></div>
       <p class="muted">记录上传、删除、彻底删除、恢复和对账；同一份日志还写在服务器的审计文件里。</p>
+    </section>
+
+    <section id="tab-settings" class="card hidden">
+      <h2>设置</h2>
+      <h3 style="margin:12px 0 6px;font-size:15px">GitHub 登录</h3>
+      <p><label><input type="checkbox" id="setGhEnabled"> 启用 GitHub 登录</label>
+      <span class="muted" id="setGhHas"></span> <a href="/auth/github">测试登录</a></p>
+      <p><input type="text" id="setGhId" placeholder="Client ID" autocomplete="off"></p>
+      <p><input type="password" id="setGhSecret" placeholder="Client Secret（已设置时留空不改）" autocomplete="off"></p>
+      <h3 style="margin:12px 0 6px;font-size:15px">Google 登录</h3>
+      <p><label><input type="checkbox" id="setGgEnabled"> 启用 Google 登录</label>
+      <span class="muted" id="setGgHas"></span> <a href="/auth/google">测试登录</a></p>
+      <p><input type="text" id="setGgId" placeholder="Client ID" autocomplete="off"></p>
+      <p><input type="password" id="setGgSecret" placeholder="Client Secret（已设置时留空不改）" autocomplete="off"></p>
+      <h3 style="margin:12px 0 6px;font-size:15px">登录白名单</h3>
+      <p><input type="text" id="setAllowGh" placeholder="GitHub 用户名，逗号分隔" autocomplete="off"></p>
+      <p><input type="text" id="setAllowGg" placeholder="Google 邮箱，逗号分隔" autocomplete="off"></p>
+      <p class="muted">只有白名单里的账号能登录。OAuth 只验证“你是谁”，能不能进由本站的白名单判断。</p>
+      <h3 style="margin:12px 0 6px;font-size:15px">参数</h3>
+      <p>停写线 <input type="text" id="setFrac" style="width:70px;display:inline-block" autocomplete="off"> %（50–95，默认 85；用到这里就只读不写）</p>
+      <p>回收站保留 <input type="text" id="setTrashDays" style="width:70px;display:inline-block" autocomplete="off"> 天（1–90，默认 7）</p>
+      <p><label><input type="checkbox" id="setVerify"> 上传完成时 HEAD 核对远端文件大小</label></p>
+      <p><button class="act primary" id="saveSettingsBtn">保存设置</button> <span id="settingsMsg" class="muted"></span></p>
+      <p class="muted">元数据存储后端（SQLite / MySQL / Postgres / Redis）的切换需要重启服务，不在这里改：改环境变量 FREEPOOL_STORE 后重启。</p>
     </section>
   </div>
 </div>
@@ -166,6 +196,12 @@ function showLogin(msg) {
   $("app").classList.add("hidden");
   $("login").classList.remove("hidden");
   if (msg) $("loginErr").textContent = msg;
+  // OAuth buttons only for providers that are enabled (public info).
+  fetch("/api/auth-config").then(r => r.json()).then(d => {
+    $("ghLoginBtn").style.display = d.github_enabled ? "" : "none";
+    $("ggLoginBtn").style.display = d.google_enabled ? "" : "none";
+    $("oauthBtns").style.display = (d.github_enabled || d.google_enabled) ? "" : "none";
+  }).catch(() => { $("oauthBtns").style.display = "none"; });
 }
 function showApp() {
   $("login").classList.add("hidden");
@@ -176,19 +212,21 @@ function showApp() {
 // ---- 总览 ----
 async function loadQuota() {
   const d = await api("/api/quota");
+  const stopPct = Math.round((d.write_stop_fraction == null ? 0.85 : d.write_stop_fraction) * 100);
   const el = $("quotaList");
   if (!d.backends || !d.backends.length) { el.innerHTML = "<p class='muted'>没有配置后端。</p>"; return; }
   el.innerHTML = d.backends.map(b => {
     const pct = b.capacity_bytes ? Math.min(100, b.used_bytes / b.capacity_bytes * 100) : 0;
-    const stopPct = 85;
     return `<div style="margin-bottom:14px">
       <div class="row"><strong>${esc(b.name)}</strong><span class="muted">桶 ${esc(b.bucket)}</span></div>
       <div class="bar"><i style="width:${pct}%"></i><em style="left:${stopPct}%"></em></div>
       <div class="row"><span>已用 ${fmtSize(b.used_bytes)} / 总容量 ${fmtSize(b.capacity_bytes)}</span><span>有效剩余 ${fmtSize(b.effective_free_bytes)}</span></div>
-      <div class="row"><span class="muted">85% 停写线内可用 ${fmtSize(b.effective_capacity_bytes)}${b.reserved_bytes ? " · 已预留 " + fmtSize(b.reserved_bytes) : ""}</span>
+      <div class="row"><span class="muted">${stopPct}% 停写线内可用 ${fmtSize(b.effective_capacity_bytes)}${b.reserved_bytes ? " · 已预留 " + fmtSize(b.reserved_bytes) : ""}</span>
       <span>${b.write_allowed ? '<span class="badge">可写入</span>' : '<span class="badge warn">已停写</span>'}</span></div>
     </div>`;
   }).join("");
+  const stopNote = $("quotaNote");
+  if (stopNote) stopNote.textContent = "红色竖线是 " + stopPct + "% 停写线：用到这里就只读不写，不会自动扩容扣费。";
 }
 
 // ---- 节点 ----
@@ -409,28 +447,80 @@ function uploadFile(file) {
   }).catch(e => { done("申请上传失败：" + e.message); toast("申请上传失败：" + e.message); });
 }
 
+// ---- 设置 ----
+async function loadSettings() {
+  const d = await api("/api/settings");
+  $("setGhEnabled").checked = !!d.github.enabled;
+  $("setGhId").value = d.github.client_id || "";
+  $("setGhSecret").value = "";
+  $("setGhHas").textContent = d.github.has_secret ? "已设置（… " + d.github.secret_last4 + "）" : "未设置";
+  $("setGgEnabled").checked = !!d.google.enabled;
+  $("setGgId").value = d.google.client_id || "";
+  $("setGgSecret").value = "";
+  $("setGgHas").textContent = d.google.has_secret ? "已设置（… " + d.google.secret_last4 + "）" : "未设置";
+  $("setAllowGh").value = (d.allowlist.github || []).join(", ");
+  $("setAllowGg").value = (d.allowlist.google || []).join(", ");
+  $("setVerify").checked = !!d.verify_on_complete;
+  $("setFrac").value = Math.round(d.write_stop_fraction * 100);
+  $("setTrashDays").value = d.trash_retention_days;
+  $("trashTitle").textContent = "回收站（保留 " + d.trash_retention_days + " 天）";
+  $("trashNote").textContent = "删除只是软删除，远端文件保留 " + d.trash_retention_days + " 天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。";
+  $("settingsMsg").textContent = "";
+}
+async function saveSettings() {
+  const msg = $("settingsMsg");
+  msg.textContent = "保存中…";
+  const body = {
+    github: { enabled: $("setGhEnabled").checked, client_id: $("setGhId").value.trim(), client_secret: $("setGhSecret").value },
+    google: { enabled: $("setGgEnabled").checked, client_id: $("setGgId").value.trim(), client_secret: $("setGgSecret").value },
+    allowlist: { github: $("setAllowGh").value, google: $("setAllowGg").value },
+    verify_on_complete: $("setVerify").checked,
+    write_stop_fraction: parseFloat($("setFrac").value) / 100,
+    trash_retention_days: parseInt($("setTrashDays").value, 10)
+  };
+  try {
+    // Cookie 会话要带 CSRF token；Bearer token 调用不需要。
+    const headers = { "Content-Type": "application/json" };
+    if (!token) {
+      const c = await api("/api/csrf");
+      if (c.csrf_token) headers["X-CSRF-Token"] = c.csrf_token;
+    }
+    await api("/api/settings", { method: "POST", headers, body: JSON.stringify(body) });
+    msg.textContent = "已保存";
+    toast("设置已保存");
+    loadSettings(); // 回显服务端确认后的值（secret 仍是掩码）
+  } catch (e) { msg.textContent = "保存失败：" + e.message; toast("保存失败：" + e.message); }
+}
+
 // ---- 标签页与启动 ----
 let currentTab = "quota";
 function switchTab(name) {
   currentTab = name;
   document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
-  ["quota", "nodes", "files", "trash", "audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== name));
+  ["quota", "nodes", "files", "trash", "audit", "settings"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== name));
   refresh(false);
 }
 function refresh(showOk) {
   const p = currentTab === "quota" ? loadQuota()
     : currentTab === "nodes" ? loadNodes()
     : currentTab === "files" ? loadFiles()
-    : currentTab === "trash" ? loadTrash() : loadAudit();
+    : currentTab === "trash" ? loadTrash()
+    : currentTab === "settings" ? loadSettings() : loadAudit();
   p.then(() => { $("statusLine").textContent = "已更新 " + new Date().toLocaleTimeString(); })
    .catch(e => { if (e.message !== "unauthorized") toast("加载失败：" + e.message); });
 }
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 $("refreshBtn").onclick = () => refresh(true);
-$("logoutBtn").onclick = () => showLogin();
+$("logoutBtn").onclick = async () => {
+  try { await api("/api/logout", { method: "POST" }); } catch (e) { /* 未登录也直接退 */ }
+  showLogin();
+};
 $("purgeAllBtn").onclick = () => purgeAllFiles();
 $("auditBtn").onclick = () => loadAudit();
 $("auditFilter").addEventListener("keydown", e => { if (e.key === "Enter") loadAudit(); });
+$("saveSettingsBtn").onclick = () => saveSettings();
+$("ghLoginBtn").onclick = () => { window.location.href = "/auth/github"; };
+$("ggLoginBtn").onclick = () => { window.location.href = "/auth/google"; };
 $("uploadBtn").onclick = () => $("fileInput").click();
 $("fileInput").addEventListener("change", e => {
   const f = e.target.files[0];
@@ -452,7 +542,17 @@ $("loginBtn").onclick = async () => {
 };
 $("tokenInput").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
 
-if (token) { showApp(); refresh(false); } else { showLogin(); }
+// 启动：先试一次已有的登录态（localStorage token 或 OAuth
+// cookie），成功就直接进主界面，401 才显示登录页。
+(async () => {
+  try {
+    await api("/api/quota");
+    showApp(); refresh(false);
+  } catch (e) {
+    if (e.message !== "unauthorized") toast("加载失败：" + e.message);
+    showLogin();
+  }
+})();
 </script>
 </body>
 </html>

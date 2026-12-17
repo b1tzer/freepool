@@ -35,7 +35,21 @@
 //	FREEPOOL_HOST        listen address (default 127.0.0.1; set to
 //	                     0.0.0.0 in Docker, where the container must
 //	                     accept connections from the Docker network)
-//	FREEPOOL_VERIFY      "1" to HEAD-verify on /complete (default "1")
+//	FREEPOOL_VERIFY      "1" to HEAD-verify on /complete (default "1");
+//	                     only seeds the setting on a fresh store —
+//	                     the Settings tab owns the value after that
+//	FREEPOOL_SECRET_KEY  32-byte master key (64 hex chars or base64)
+//	                     for OAuth secret encryption + session signing;
+//	                     without it a 0600 secret.key file is created
+//	                     (FREEPOOL_SECRET_KEY_FILE overrides the path)
+//	FREEPOOL_GITHUB_CLIENT_ID / FREEPOOL_GITHUB_CLIENT_SECRET
+//	FREEPOOL_GOOGLE_CLIENT_ID / FREEPOOL_GOOGLE_CLIENT_SECRET
+//	                     OAuth credentials: seed the settings on a
+//	                     fresh store, or paste them in the Settings tab
+//	FREEPOOL_ALLOWED_GITHUB_USERS / FREEPOOL_ALLOWED_GOOGLE_EMAILS
+//	                     comma-separated login allowlist (defaults:
+//	                     b1tzer / wk983843@gmail.com); seeds the
+//	                     settings on a fresh store
 //	FREEPOOL_<NAME>_KEY / FREEPOOL_<NAME>_SECRET  one pair per backend
 //	                     (name upper-cased, non-alphanumerics become "_")
 //
@@ -58,14 +72,14 @@ const (
 	MultipartLeaseSeconds = 7200                   // 2 h multipart lease (see below)
 	DownloadExpires       = 3600                   // 1 h presigned GET
 	MaxSinglePut          = 5 * 1024 * 1024 * 1024 // 5 GiB
-	WriteStopFraction     = 0.85                   // hard write-stop at 85% of nominal
-	TrashRetentionSeconds = 7 * 24 * 3600          // soft-deleted files kept 7 days
+	// TrashRetentionSeconds is the default trash retention; the live
+	// value comes from settings (trash_retention_days, default 7).
+	TrashRetentionSeconds = 7 * 24 * 3600 // soft-deleted files kept 7 days
 )
 
 var (
-	store            Store
-	token            string
-	verifyOnComplete bool
+	store Store
+	token string
 )
 
 // openStore selects the metadata store from FREEPOOL_STORE. A bad
@@ -127,7 +141,6 @@ func main() {
 	if token == "" {
 		log.Fatal("Set FREEPOOL_TOKEN first (e.g. FREEPOOL_TOKEN=$(openssl rand -hex 16)).")
 	}
-	verifyOnComplete = os.Getenv("FREEPOOL_VERIFY") != "0"
 	configPath := os.Getenv("FREEPOOL_CONFIG")
 	if configPath == "" {
 		configPath = "backends.json"
@@ -138,6 +151,14 @@ func main() {
 		log.Fatalf("open store: %v", err)
 	}
 	defer store.Close()
+	// The master key secures OAuth secrets and sessions; settings
+	// load after it so stored secrets can be decrypted.
+	if err := initSecretKey(); err != nil {
+		log.Fatalf("secret key: %v", err)
+	}
+	if err := initSettings(store); err != nil {
+		log.Fatalf("load settings: %v", err)
+	}
 	cfgBackends, err := readBackendsConfig(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -164,6 +185,22 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleUI)
 	mux.HandleFunc("/api/health", handleHealth)
+	mux.HandleFunc("/api/auth-config", handleAuthConfig)
+	mux.HandleFunc("/api/csrf", handleCSRF)
+	mux.HandleFunc("/api/settings", handleSettings)
+	mux.HandleFunc("/api/logout", handleLogout)
+	mux.HandleFunc("/auth/github", func(w http.ResponseWriter, r *http.Request) {
+		handleAuthStart(w, r, &githubProvider)
+	})
+	mux.HandleFunc("/auth/google", func(w http.ResponseWriter, r *http.Request) {
+		handleAuthStart(w, r, &googleProvider)
+	})
+	mux.HandleFunc("/auth/github/callback", func(w http.ResponseWriter, r *http.Request) {
+		handleAuthCallback(w, r, &githubProvider)
+	})
+	mux.HandleFunc("/auth/google/callback", func(w http.ResponseWriter, r *http.Request) {
+		handleAuthCallback(w, r, &googleProvider)
+	})
 	mux.HandleFunc("/api/quota", handleQuota)
 	mux.HandleFunc("/api/nodes", handleNodes)
 	mux.HandleFunc("/api/files", handleFiles)
@@ -176,7 +213,7 @@ func main() {
 	mux.HandleFunc("/api/audit", handleAudit)
 	// /api/files/<id> (DELETE) and /api/files/<id>/restore (POST)
 	mux.HandleFunc("/api/files/", handleFileByID)
-	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v)\n",
-		host, port, len(backends), verifyOnComplete)
+	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v, github_oauth=%v, google_oauth=%v)\n",
+		host, port, len(backends), getSettings().VerifyOnComplete, getSettings().GitHubEnabled, getSettings().GoogleEnabled)
 	log.Fatal(http.ListenAndServe(host+":"+port, mux))
 }

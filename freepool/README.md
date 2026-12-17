@@ -16,8 +16,10 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 - `store_sql.go` — `Store` 的 SQL 实现：SQLite / MySQL / PostgreSQL（database/sql + 方言适配：占位符、`ord` 列、upsert）
 - `store_redis.go` — `Store` 的 Redis 实现：键设计、Lua 原子迁移、用量计数器 + 对账自愈
 - `handlers.go` — 全部 API
+- `auth.go` — OAuth 登录（GitHub / Google）、session cookie、白名单、CSRF、设置 API
+- `settings.go` — 设置的缓存、校验、落盘（secret 加密存）；`crypto.go` — 主密钥、AES-256-GCM 加密、HMAC 签名
 - `nodes.go` — GET /api/nodes：服务端逐个调 pool-agent 的 `GET /health`（无认证、无密钥），汇总三块本地盘的在线状态
-- `ui.go` + `ui/index.html` — 管理界面（中文），`go:embed` 编进二进制，`/` 直接输出；登录 token 存浏览器 localStorage，上传走预签名直传
+- `ui.go` + `ui/index.html` — 管理界面（中文），`go:embed` 编进二进制，`/` 直接输出；登录支持 GitHub / Google OAuth 或 API token，设置在“设置”标签页
 - `sigv4_test.go`、`store_test.go`、`nodes_test.go`、`store_conformance_test.go` — AWS 官方示例签名、预签名结构、分层放置和 85% 停写、节点状态解析、文件列表/回收站、以及同一套场景在 SQLite 和 Redis（miniredis）上的 conformance 测试
 
 ## 存储后端（元数据可替换）
@@ -38,6 +40,44 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序列表、`fp:file:<id>` hash、`fp:files:all` / `fp:files:trash` / `fp:intents` 三个 sorted set、`fp:hash:<sha256>:<size>` 去重索引、`fp:used:<backend>` / `fp:reserved:<backend>` 计数器、`fp:audit` 列表（审计日志，最新在前，保留最近 10000 条）+ `fp:audit:seq` 序号。状态迁移（完成、过期、软删除、恢复、purge 抢占/完成）都走 Lua 脚本，保证文件行和计数器原子更新；`/api/reconcile` 会全量扫描重算计数器，自愈漂移。注意一个和 SQL 的细微差别：SQL 的 reserved 是“当前仍未过期”的意图，Redis 计数器是从创建数到终态的，意图过期到下次 reconcile 之间 reserved 会偏高一点（只会保守地挡写入，不会多分配），reconcile 后即一致。SQL 侧的审计在 `audit_log` 表里（三个方言的 DDL 各自建表，现有库启动时自动建）。
 
 换存储的迁移：v0.1.0 没有内置 `migrate` 子命令。空库切换直接改环境变量重启就行；已有数据的实例要切换，需要把旧库的记录搬过去（两个实现是同一个 `Store` 接口，复制就是 ListBackends/ListFiles/GetFile 读出来、SaveBackends/CreateFile 写进去），否则新库是空的，旧文件会变成桶里的孤儿对象（文件本身还在，但 FreePool 看不到）。
+
+## 登录与设置
+
+登录有两种，API 一律认：
+
+- **API token**（`FREEPOOL_TOKEN`）：调接口和网页 token 登录用，存在浏览器 localStorage。
+- **OAuth 登录**（GitHub / Google）：授权码流程，成功后发一个 HMAC 签名的 session cookie（HttpOnly、SameSite=Lax、HTTPS 时 Secure，7 天有效），不用 token 也能进网页。OAuth 只验证“你是谁”，能不能进由本站的白名单判断。
+
+白名单默认只放 `b1tzer`（GitHub 用户名）和 `wk983843@gmail.com`（Google 邮箱），在设置里改，比较时忽略大小写。
+
+### OAuth 应用（已建好）
+
+- GitHub OAuth App「FreePool」（b1tzer 名下），回调 `https://files.xpro.wang/auth/github/callback`。
+- Google OAuth 客户端「FreePool」（项目 `freepool-518011`，wk983843@gmail.com 名下，同意屏幕 External、Testing 状态、测试用户只有自己），回调 `https://files.xpro.wang/auth/google/callback`。
+
+换域名或新建应用时，回调地址要和上面保持一致（`https://<你的域名>/auth/<github|google>/callback`），否则提供方会拒绝。
+
+### 设置存在哪、怎么生效
+
+设置存在元数据 store 里（SQL 是 `settings` 表，Redis 是 `fp:settings` hash），启动时读进内存缓存，请求不查库。改设置立即生效，不用重启；唯一例外是**元数据存储后端本身**（SQLite / MySQL / Postgres / Redis）的切换，改 `FREEPOOL_STORE` 后重启才行，设置界面里没有这一项。
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| GitHub / Google 登录开关、Client ID、Client Secret | 关闭、空 | Client Secret 存之前用 AES-256-GCM 加密，API 只返回“已设置 + 末 4 位”，留空表示不改 |
+| 登录白名单 | `b1tzer` / `wk983843@gmail.com` | 逗号分隔；GitHub 用户名、Google 邮箱 |
+| 上传完成时 HEAD 核对 | 开 | 关掉后 `/api/complete` 不校验远端大小 |
+| 停写线 | 85% | 0.5–0.95；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
+| 回收站保留天数 | 7 天 | 1–90；对账按这个天数彻底删除 |
+
+环境变量只负责**播种**：`FREEPOOL_GITHUB_CLIENT_ID` / `FREEPOOL_GITHUB_CLIENT_SECRET`、`FREEPOOL_GOOGLE_CLIENT_ID` / `FREEPOOL_GOOGLE_CLIENT_SECRET`、`FREEPOOL_ALLOWED_GITHUB_USERS` / `FREEPOOL_ALLOWED_GOOGLE_EMAILS`、`FREEPOOL_VERIFY`（播种 verify 开关），只有对应设置还是空的时候才写入，设置里一旦保存过，环境变量就不再覆盖。
+
+### 主密钥
+
+`FREEPOOL_SECRET_KEY`（32 字节，64 个十六进制字符或 base64）是唯一的主密钥：OAuth secret 的加密和 session cookie 的签名都从它派生（用途不同、派生出的密钥不同）。没配它时，首次启动自动生成一个 0600 的 `secret.key` 文件（Docker 里是 `/data/secret.key`，`FREEPOOL_SECRET_KEY_FILE` 可改路径），日志里只写路径、不写密钥。**丢了它，存过的 OAuth secret 解不开、所有登录会话失效**，和数据库一起备份。
+
+### CSRF
+
+设置保存（POST /api/settings）用双重提交 CSRF：cookie 会话要先 GET /api/csrf 拿 token、再放进 `X-CSRF-Token` 请求头；Bearer token 调用不需要（token 本身就是凭证，浏览器不会自动带它）。设置保存会写审计日志（`settings` 操作，只记改了哪些 key，不记值）。
 
 ## 构建
 
@@ -69,7 +109,9 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## API
 
-和 Python 版一致：`GET /api/health`、`GET /api/quota`、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?prefix=目录/` 看一个逻辑目录并返回 `folders` 聚合）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，名字可带 `/` 目录路径）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、超 7 天回收站按安全顺序清理、孤儿对象只上报不自动删；旧字段 `trash_ready_for_physical_delete` 已取消）。
+和 Python 版一致：`GET /api/health`、`GET /api/quota`（返回 `write_stop_fraction`，即当前停写线）、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?prefix=目录/` 看一个逻辑目录并返回 `folders` 聚合）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，名字可带 `/` 目录路径）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、超保留天数回收站按安全顺序清理、孤儿对象只上报不自动删；旧字段 `trash_ready_for_physical_delete` 已取消）。
+
+登录与设置：`GET /auth/github`、`/auth/google`（跳提供方登录）、`GET /auth/github/callback`、`/auth/google/callback`（校验 state、换 token、取身份、过白名单、发 session cookie，失败返回中文错误页）、`POST /api/logout`（清 session cookie）、`GET /api/auth-config`（公开，只返回两个登录开关）、`GET /api/csrf`（取 CSRF token）、`GET /api/settings`（secret 只返回 `has_secret` + 末 4 位）、`POST /api/settings`（保存并校验；cookie 会话要带 `X-CSRF-Token`，Bearer 免 CSRF；secret 留空表示不改）。除 `/api/health` 和 `/api/auth-config` 外，所有 `/api/*` 都要 Bearer token 或有效的 session cookie。
 
 审计：所有变更写 `audit_log`（库）+ `FREEPOOL_AUDIT_FILE`（默认 `/srv/freepool/audit.log`，0600，JSON-lines），只记 key 名/对象 key、不记密钥值。并发：状态迁移全是条件更新（见 `store.go`），`concurrency_test.go` 覆盖 10 并发 purge 恰好 1 个赢、purge 对恢复恰好一个赢、complete 对软删除终态唯一且用量账一致。
 
