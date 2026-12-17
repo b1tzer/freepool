@@ -171,19 +171,19 @@ func (d sqlDialect) ddl() []string {
 func (d sqlDialect) upsertBackend() string {
 	switch d {
 	case dialectMySQL:
-		return `INSERT INTO backends VALUES (?,?,?,?,?,?,?)
+		return `INSERT INTO backends (name, endpoint, bucket, region, capacity_bytes, public_endpoint, ord) VALUES (?,?,?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE endpoint=VALUES(endpoint),
 			bucket=VALUES(bucket), region=VALUES(region),
 			capacity_bytes=VALUES(capacity_bytes),
 			public_endpoint=VALUES(public_endpoint), ord=VALUES(ord)`
 	case dialectPostgres:
-		return `INSERT INTO backends VALUES (?,?,?,?,?,?,?)
+		return `INSERT INTO backends (name, endpoint, bucket, region, capacity_bytes, public_endpoint, ord) VALUES (?,?,?,?,?,?,?)
 			ON CONFLICT (name) DO UPDATE SET endpoint=EXCLUDED.endpoint,
 			bucket=EXCLUDED.bucket, region=EXCLUDED.region,
 			capacity_bytes=EXCLUDED.capacity_bytes,
 			public_endpoint=EXCLUDED.public_endpoint, ord=EXCLUDED.ord`
 	default:
-		return "INSERT OR REPLACE INTO backends VALUES (?,?,?,?,?,?)"
+		return "INSERT OR REPLACE INTO backends (name, endpoint, bucket, region, capacity_bytes, public_endpoint) VALUES (?,?,?,?,?,?)"
 	}
 }
 
@@ -522,8 +522,15 @@ func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 }
 
 func (s *sqlStore) CreateFile(f *fileRecord) error {
+	// Explicit column list, NOT bare VALUES: ALTER TABLE appends a
+	// migrated column last, so on a pre-v0.5 database folder_id sits
+	// at the END of the physical row while the fresh DDL puts it
+	// third. A positional INSERT silently shifts every value by one
+	// (live v0.5.0 caught this: folder_id got NULL and the insert
+	// failed its NOT NULL constraint). The same hazard applies to
+	// the backends upsert and the folders insert below.
 	_, err := s.db.Exec(s.dialect.q(
-		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		"INSERT INTO files (id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, created_at, version, expires_at, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
 		f.ID, f.Name, f.FolderID, f.Size, nullableString(f.SHA256), f.ContentType,
 		f.Backend, f.Bucket, f.ObjKey, f.Status, f.CreatedAt, f.Version,
 		nullableInt(f.ExpiresAt), nullableInt(f.DeletedAt))
@@ -738,7 +745,7 @@ func scanFolder(rows *sql.Rows) (Folder, error) {
 
 func (s *sqlStore) CreateFolder(f *Folder) error {
 	_, err := s.db.Exec(s.dialect.q(
-		"INSERT INTO folders VALUES (?,?,?,?,?)"),
+		"INSERT INTO folders (id, parent_id, name, created_at, updated_at) VALUES (?,?,?,?,?)"),
 		f.ID, f.ParentID, f.Name, f.CreatedAt, f.UpdatedAt)
 	if err != nil {
 		if isUniqueViolation(err) {

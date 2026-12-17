@@ -130,6 +130,30 @@ func TestMigrateFoldersOldSchema(t *testing.T) {
 			t.Fatalf("virtualPath %s: got %q err %v, want %q", c.id, p, err, c.want)
 		}
 	}
+	// Regression (live v0.5.0 catch): creating a NEW file on this
+	// ALTER-migrated database must land every column in the right
+	// place. The old positional INSERT assumed the fresh-DDL order
+	// (folder_id third), but ALTER appends folder_id last, so the
+	// values shifted by one and folder_id got NULL (NOT NULL failed).
+	// The explicit column list in CreateFile fixes it; this asserts
+	// the write + read-back on the migrated schema.
+	newFile := &fileRecord{FileRow: FileRow{
+		ID: "m6", Name: "new.bin", FolderID: y2026.ID, Size: 1234,
+		SHA256: "aabbcc", ContentType: "application/octet-stream",
+		Backend: "u3", Bucket: "b", ObjKey: "m6", Status: "completed",
+		CreatedAt: now, Version: 1,
+	}}
+	if err := s.CreateFile(newFile); err != nil {
+		t.Fatalf("CreateFile on migrated schema: %v", err)
+	}
+	got, err := s.GetFile("m6")
+	if err != nil {
+		t.Fatalf("GetFile m6: %v", err)
+	}
+	if got.Name != "new.bin" || got.FolderID != y2026.ID || got.Size != 1234 ||
+		got.SHA256 != "aabbcc" || got.ObjKey != "m6" || got.Status != "completed" {
+		t.Fatalf("m6 read back wrong: %+v", got.FileRow)
+	}
 }
 
 func TestFolderPathHelpers(t *testing.T) {
