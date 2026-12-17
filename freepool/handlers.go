@@ -2,10 +2,10 @@ package main
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -101,28 +101,11 @@ func handleQuota(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || !requireAuth(w, r) {
 		return
 	}
-	rows, err := db.Query("SELECT name, endpoint, bucket, region, capacity_bytes FROM backends")
+	all, err := store.ListBackends()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var all []Backend
-	for rows.Next() {
-		var b Backend
-		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
-			rows.Close()
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		all = append(all, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Materialize first: with MaxOpenConns(1), querying usage while
-	// the rows cursor is still open deadlocks on the one connection.
 	type quota struct {
 		Name                   string `json:"name"`
 		Bucket                 string `json:"bucket"`
@@ -136,8 +119,7 @@ func handleQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	var out []quota
 	for _, b := range all {
-		used, _ := backendUsage(db, b.Name)
-		reserved, _ := backendReserved(db, b.Name)
+		used, reserved, _ := store.BackendUsage(b.Name)
 		effCap := effectiveCapacity(b.CapacityBytes)
 		effFree := effCap - used - reserved
 		out = append(out, quota{
@@ -158,35 +140,13 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// ?trash=1 lists soft-deleted files (7-day trash) for restore;
-	// default lists live files only. Both read SQLite, never S3.
+	// default lists live files only. Both read the metadata store,
+	// never S3.
 	trash := r.URL.Query().Get("trash") == "1"
-	query := "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
-		"FROM files WHERE status != 'deleted' AND deleted_at IS NULL " +
-		"ORDER BY created_at DESC LIMIT 200"
-	if trash {
-		query = "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
-			"FROM files WHERE status='deleted' AND deleted_at IS NOT NULL " +
-			"ORDER BY deleted_at DESC LIMIT 200"
-	}
-	rows, err := db.Query(query)
+	out, err := store.ListFiles(trash)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	defer rows.Close()
-	var out []FileRow
-	for rows.Next() {
-		var f FileRow
-		var deletedAt sql.NullInt64
-		if err := rows.Scan(&f.ID, &f.Name, &f.Size, &f.ContentType, &f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if deletedAt.Valid {
-			v := deletedAt.Int64
-			f.DeletedAt = &v
-		}
-		out = append(out, f)
 	}
 	if out == nil {
 		out = []FileRow{}
@@ -205,25 +165,22 @@ func handleDownloadURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := r.URL.Query().Get("id")
-	var backendName, bucket, key string
-	err := db.QueryRow(
-		"SELECT backend,bucket,obj_key FROM files "+
-			"WHERE id=? AND status='completed'", fid).Scan(&backendName, &bucket, &key)
-	if err != nil {
+	f, err := store.GetFile(fid)
+	if err != nil || f.Status != "completed" {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
-	b, err := backendByName(db, backendName)
+	b, err := store.BackendByName(f.Backend)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ak, sk := backendCreds(backendName)
+	ak, sk := backendCreds(f.Backend)
 	if ak == "" {
-		writeErr(w, http.StatusInternalServerError, "no credentials for "+backendName)
+		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
 		return
 	}
-	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(bucket, key), b.Region, DownloadExpires, "", nil)
+	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"url": url, "expires_in": DownloadExpires})
 }
 
@@ -232,25 +189,22 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := r.URL.Query().Get("id")
-	var backendName, bucket, key, ctype string
-	err := db.QueryRow(
-		"SELECT backend,bucket,obj_key,content_type FROM files "+
-			"WHERE id=? AND status='completed'", fid).Scan(&backendName, &bucket, &key, &ctype)
-	if err != nil {
+	f, err := store.GetFile(fid)
+	if err != nil || f.Status != "completed" {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
-	b, err := backendByName(db, backendName)
+	b, err := store.BackendByName(f.Backend)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ak, sk := backendCreds(backendName)
+	ak, sk := backendCreds(f.Backend)
 	if ak == "" {
-		writeErr(w, http.StatusInternalServerError, "no credentials for "+backendName)
+		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
 		return
 	}
-	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(bucket, key), b.Region, DownloadExpires, "", nil)
+	url := presignURL(ak, sk, "GET", b.Endpoint, s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
 	w.Header().Set("Location", url)
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusFound)
@@ -283,19 +237,17 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	// Dedup by content hash: same bytes already stored -> reference it
 	// instead of uploading (and charging) a second copy.
 	if sha != "" {
-		var id, backendName, bucket, key string
-		err := db.QueryRow(
-			"SELECT id,backend,bucket,obj_key FROM files "+
-				"WHERE sha256=? AND size=? AND status='completed' AND deleted_at IS NULL LIMIT 1",
-			sha, size).Scan(&id, &backendName, &bucket, &key)
-		if err == nil {
+		if dup, err := store.FileByHash(sha, size); err == nil {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"file_id": id, "backend": backendName, "bucket": bucket, "key": key,
+				"file_id": dup.ID, "backend": dup.Backend, "bucket": dup.Bucket, "key": dup.ObjKey,
 				"dedup": true, "howto": "already stored; no upload needed"})
+			return
+		} else if !errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 	}
-	b, err := pickBackend(db, size)
+	b, err := pickBackend(store, size)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -313,9 +265,12 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	key := fid + "/" + encodeName(name)
 	url := presignURL(ak, sk, "PUT", b.Endpoint, s3URI(b.Bucket, key), b.Region, UploadExpires, ctype, nil)
 	now := time.Now().Unix()
-	if _, err := db.Exec(
-		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-		fid, name, size, sha, ctype, b.Name, b.Bucket, key, "initiated", now, 1, now+UploadExpires, nil); err != nil {
+	expires := now + UploadExpires
+	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
+		ID: fid, Name: name, Size: size, SHA256: sha, ContentType: ctype,
+		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "initiated",
+		CreatedAt: now, Version: 1,
+	}, ExpiresAt: &expires}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -335,51 +290,45 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := strField(data, "file_id")
-	var backendName, bucket, key string
-	var size int64
-	var expiresAt sql.NullInt64
-	var status string
-	err = db.QueryRow(
-		"SELECT backend,bucket,obj_key,size,expires_at,status FROM files WHERE id=?",
-		fid).Scan(&backendName, &bucket, &key, &size, &expiresAt, &status)
+	f, err := store.GetFile(fid)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
-	if status == "completed" {
+	if f.Status == "completed" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "already_completed": true})
 		return
 	}
-	if expiresAt.Valid && expiresAt.Int64 < time.Now().Unix() {
-		db.Exec("UPDATE files SET status='expired' WHERE id=?", fid)
+	if f.ExpiresAt != nil && *f.ExpiresAt < time.Now().Unix() {
+		store.ExpireFile(fid)
 		writeErr(w, http.StatusGone, "intent expired; request a new upload-intent")
 		return
 	}
 	if verifyOnComplete {
-		b, err := backendByName(db, backendName)
+		b, err := store.BackendByName(f.Backend)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		ak, sk := backendCreds(backendName)
-		code, headers, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(bucket, key), "", b.Region, nil, "")
+		ak, sk := backendCreds(f.Backend)
+		code, headers, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
 		}
 		if code != 200 {
-			writeErr(w, http.StatusBadGateway, fmt.Sprintf("object not found on %s (HEAD %d); upload may have failed or not finished", backendName, code))
+			writeErr(w, http.StatusBadGateway, fmt.Sprintf("object not found on %s (HEAD %d); upload may have failed or not finished", f.Backend, code))
 			return
 		}
 		// Size must match the intent; a partial upload must not publish.
 		if cl := headers.Get("Content-Length"); cl != "" {
-			if n, _ := strconv.ParseInt(cl, 10, 64); n != size {
-				writeErr(w, http.StatusBadGateway, fmt.Sprintf("size mismatch: intent %d bytes, remote %d bytes", size, n))
+			if n, _ := strconv.ParseInt(cl, 10, 64); n != f.Size {
+				writeErr(w, http.StatusBadGateway, fmt.Sprintf("size mismatch: intent %d bytes, remote %d bytes", f.Size, n))
 				return
 			}
 		}
 	}
-	if _, err := db.Exec("UPDATE files SET status='completed', expires_at=NULL WHERE id=?", fid); err != nil {
+	if err := store.CompleteFile(fid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -407,7 +356,7 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name, size, parts>=2 required")
 		return
 	}
-	b, err := pickBackend(db, size)
+	b, err := pickBackend(store, size)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -453,9 +402,12 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	// 410s even though the object exists. The per-part presigned URLs
 	// stay at 15 min; only the DB lease is longer.
 	now := time.Now().Unix()
-	if _, err := db.Exec(
-		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-		fid, name, size, sha, ctype, b.Name, b.Bucket, key, "multipart", now, 1, now+MultipartLeaseSeconds, nil); err != nil {
+	expires := now + MultipartLeaseSeconds
+	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
+		ID: fid, Name: name, Size: size, SHA256: sha, ContentType: ctype,
+		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "multipart",
+		CreatedAt: now, Version: 1,
+	}, ExpiresAt: &expires}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -472,43 +424,21 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	// It never deletes remote objects itself; physical deletion is a
 	// separate, confirmed step.
 	now := time.Now().Unix()
-	res, err := db.Exec(
-		"UPDATE files SET status='expired' WHERE status IN ('initiated','multipart') "+
-			"AND expires_at IS NOT NULL AND expires_at < ?", now)
+	expired, err := store.ExpireIntents(now)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	expired, _ := res.RowsAffected()
-	rows, err := db.Query(
-		"SELECT id,name,size,backend,bucket,obj_key,deleted_at FROM files "+
-			"WHERE status='deleted' AND deleted_at IS NOT NULL AND deleted_at < ?",
-		now-TrashRetentionSeconds)
+	// Redis keeps usage in counters; re-derive them from the rows so
+	// any drift self-heals. SQL stores treat this as a no-op.
+	store.RecountUsage()
+	trashList, err := store.TrashCandidates(now - TrashRetentionSeconds)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	defer rows.Close()
-	type trash struct {
-		ID        string `json:"id"`
-		Name      string `json:"name"`
-		Size      int64  `json:"size"`
-		Backend   string `json:"backend"`
-		Bucket    string `json:"bucket"`
-		Key       string `json:"key"`
-		DeletedAt int64  `json:"deleted_at"`
-	}
-	var trashList []trash
-	for rows.Next() {
-		var t trash
-		if err := rows.Scan(&t.ID, &t.Name, &t.Size, &t.Backend, &t.Bucket, &t.Key, &t.DeletedAt); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		trashList = append(trashList, t)
 	}
 	if trashList == nil {
-		trashList = []trash{}
+		trashList = []TrashEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"expired_intents":                 expired,
@@ -526,17 +456,16 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		fid := parts[0]
-		var status string
-		err := db.QueryRow("SELECT status FROM files WHERE id=?", fid).Scan(&status)
+		f, err := store.GetFile(fid)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "file not found")
 			return
 		}
-		if status == "deleted" {
+		if f.Status == "deleted" {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already_deleted": true})
 			return
 		}
-		if _, err := db.Exec("UPDATE files SET status='deleted', deleted_at=? WHERE id=?", time.Now().Unix(), fid); err != nil {
+		if err := store.SoftDelete(fid, time.Now().Unix()); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -547,17 +476,16 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "restore" && r.Method == http.MethodPost {
 		fid := parts[0]
-		var status string
-		err := db.QueryRow("SELECT status FROM files WHERE id=?", fid).Scan(&status)
+		f, err := store.GetFile(fid)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "file not found")
 			return
 		}
-		if status != "deleted" {
+		if f.Status != "deleted" {
 			writeErr(w, http.StatusBadRequest, "file is not in trash")
 			return
 		}
-		if _, err := db.Exec("UPDATE files SET status='completed', deleted_at=NULL WHERE id=?", fid); err != nil {
+		if err := store.Restore(fid); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}

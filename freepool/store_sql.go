@@ -1,0 +1,494 @@
+package main
+
+// SQL metadata store: one implementation for SQLite, MySQL and
+// PostgreSQL over database/sql. The only dialect differences are
+// placeholders (? vs $1..$n), DDL, and the upsert statement; all
+// queries are otherwise identical, so behavior is the same on every
+// SQL backend.
+//
+// SQLite keeps its original schema and migration path verbatim (an
+// existing freepool.db must keep working). MySQL/PostgreSQL schemas
+// mirror it, plus an `ord` column on backends: SQLite preserves
+// backends.json insertion order via rowid, which other databases do
+// not have, so SQL stores outside SQLite order by `ord` instead.
+//
+// Drivers are pure Go (no cgo): modernc.org/sqlite, go-sql-driver/
+// mysql, lib/pq. The static binary stays cgo-free.
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/lib/pq"
+	_ "modernc.org/sqlite"
+)
+
+// sqlDialect identifies one of the three SQL backends.
+type sqlDialect string
+
+const (
+	dialectSQLite   sqlDialect = "sqlite"
+	dialectMySQL    sqlDialect = "mysql"
+	dialectPostgres sqlDialect = "postgres"
+)
+
+// q rewrites "?" placeholders to the dialect's form. SQLite and MySQL
+// use "?" as-is; PostgreSQL needs $1, $2, ... in order of appearance.
+func (d sqlDialect) q(query string) string {
+	if d != dialectPostgres {
+		return query
+	}
+	var b strings.Builder
+	n := 0
+	for _, c := range query {
+		if c == '?' {
+			n++
+			fmt.Fprintf(&b, "$%d", n)
+		} else {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// orderBy returns the ORDER BY clause that preserves backends.json
+// insertion order for this dialect.
+func (d sqlDialect) orderBy() string {
+	if d == dialectSQLite {
+		return "ORDER BY rowid"
+	}
+	return "ORDER BY ord"
+}
+
+// ddl returns the CREATE TABLE statements for the dialect.
+func (d sqlDialect) ddl() []string {
+	switch d {
+	case dialectMySQL:
+		return []string{`
+			CREATE TABLE IF NOT EXISTS backends(
+				name VARCHAR(255) PRIMARY KEY, endpoint TEXT, bucket TEXT,
+				region TEXT, capacity_bytes BIGINT, ord INT)`,
+			`CREATE TABLE IF NOT EXISTS files(
+				id VARCHAR(64) PRIMARY KEY, name TEXT, size BIGINT,
+				sha256 VARCHAR(64), content_type TEXT, backend VARCHAR(255),
+				bucket TEXT, obj_key TEXT, status VARCHAR(32),
+				created_at BIGINT, version INT DEFAULT 1,
+				expires_at BIGINT, deleted_at BIGINT,
+				INDEX idx_files_backend_status (backend, status),
+				INDEX idx_files_sha (sha256, size),
+				INDEX idx_files_deleted (status, deleted_at))`,
+		}
+	case dialectPostgres:
+		return []string{`
+			CREATE TABLE IF NOT EXISTS backends(
+				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT,
+				region TEXT, capacity_bytes BIGINT, ord INTEGER)`,
+			`CREATE TABLE IF NOT EXISTS files(
+				id TEXT PRIMARY KEY, name TEXT, size BIGINT,
+				sha256 TEXT, content_type TEXT, backend TEXT,
+				bucket TEXT, obj_key TEXT, status TEXT,
+				created_at BIGINT, version INTEGER DEFAULT 1,
+				expires_at BIGINT, deleted_at BIGINT)`,
+			`CREATE INDEX IF NOT EXISTS idx_files_backend_status
+				ON files (backend, status)`,
+			`CREATE INDEX IF NOT EXISTS idx_files_sha
+				ON files (sha256, size)`,
+			`CREATE INDEX IF NOT EXISTS idx_files_deleted
+				ON files (status, deleted_at)`,
+		}
+	default: // SQLite: original schema, unchanged.
+		return []string{`
+			CREATE TABLE IF NOT EXISTS backends(
+				name TEXT PRIMARY KEY, endpoint TEXT, bucket TEXT, region TEXT,
+				capacity_bytes INTEGER);
+			CREATE TABLE IF NOT EXISTS files(
+				id TEXT PRIMARY KEY, name TEXT, size INTEGER, sha256 TEXT,
+				content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
+				status TEXT, created_at INTEGER, version INTEGER DEFAULT 1,
+				expires_at INTEGER, deleted_at INTEGER,
+				FOREIGN KEY(backend) REFERENCES backends(name));
+		`}
+	}
+}
+
+// upsertBackend returns the dialect's upsert for one backend row.
+// The final argument is the insertion-order index (ord); SQLite
+// ignores it and relies on rowid instead.
+func (d sqlDialect) upsertBackend() string {
+	switch d {
+	case dialectMySQL:
+		return `INSERT INTO backends VALUES (?,?,?,?,?,?)
+			ON DUPLICATE KEY UPDATE endpoint=VALUES(endpoint),
+			bucket=VALUES(bucket), region=VALUES(region),
+			capacity_bytes=VALUES(capacity_bytes), ord=VALUES(ord)`
+	case dialectPostgres:
+		return `INSERT INTO backends VALUES (?,?,?,?,?,?)
+			ON CONFLICT (name) DO UPDATE SET endpoint=EXCLUDED.endpoint,
+			bucket=EXCLUDED.bucket, region=EXCLUDED.region,
+			capacity_bytes=EXCLUDED.capacity_bytes, ord=EXCLUDED.ord`
+	default:
+		return "INSERT OR REPLACE INTO backends VALUES (?,?,?,?,?)"
+	}
+}
+
+type sqlStore struct {
+	db      *sql.DB
+	dialect sqlDialect
+}
+
+func (s *sqlStore) Close() error { return s.db.Close() }
+
+func (s *sqlStore) RecountUsage() error { return nil } // usage is computed on the fly
+
+// openSQLStore opens (and migrates/creates) a SQL store. dsn is the
+// driver connection string: a file path for SQLite, a driver DSN for
+// MySQL/PostgreSQL (passed straight to sql.Open).
+func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
+	var driver string
+	switch dialect {
+	case dialectSQLite:
+		driver = "sqlite"
+	case dialectMySQL:
+		driver = "mysql"
+	case dialectPostgres:
+		driver = "postgres"
+	default:
+		return nil, fmt.Errorf("unknown SQL dialect %q", dialect)
+	}
+	db, err := sql.Open(driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if dialect == dialectSQLite {
+		// One connection: SQLite + a single writer avoids locking
+		// surprises, and this service is personal-use scale.
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(5)
+		db.SetMaxIdleConns(2)
+	}
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	for _, stmt := range dialect.ddl() {
+		if _, err := db.Exec(stmt); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	if dialect == dialectSQLite {
+		if err := migrateSQLite(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	return &sqlStore{db: db, dialect: dialect}, nil
+}
+
+// migrateSQLite adds columns missing from pre-2026-12-14 databases.
+func migrateSQLite(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(files)")
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	rows.Close()
+	for col, ddl := range map[string]string{
+		"version":    "INTEGER DEFAULT 1",
+		"expires_at": "INTEGER",
+		"deleted_at": "INTEGER",
+	} {
+		if !cols[col] {
+			if _, err := db.Exec(fmt.Sprintf("ALTER TABLE files ADD COLUMN %s %s", col, ddl)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+const backendColumns = "name, endpoint, bucket, region, capacity_bytes"
+const fileColumns = "id, name, size, sha256, content_type, backend, bucket, obj_key, status, created_at, version, expires_at, deleted_at"
+
+func scanBackend(row *sql.Row) (*Backend, error) {
+	var b Backend
+	if err := row.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &b, nil
+}
+
+func (s *sqlStore) ListBackends() ([]Backend, error) {
+	rows, err := s.db.Query("SELECT " + backendColumns + " FROM backends " + s.dialect.orderBy())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Backend
+	for rows.Next() {
+		var b Backend
+		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) DiskBackends() ([]Backend, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT " + backendColumns + " FROM backends WHERE name LIKE '%-disk' " + s.dialect.orderBy()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Backend
+	for rows.Next() {
+		var b Backend
+		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) BackendByName(name string) (*Backend, error) {
+	return scanBackend(s.db.QueryRow(s.dialect.q(
+		"SELECT "+backendColumns+" FROM backends WHERE name=?"), name))
+}
+
+func (s *sqlStore) SaveBackends(backends []Backend) error {
+	stmt := s.dialect.upsertBackend()
+	for i, b := range backends {
+		var err error
+		if s.dialect == dialectSQLite {
+			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes)
+		} else {
+			_, err = s.db.Exec(stmt, b.Name, b.Endpoint, b.Bucket, b.Region, b.CapacityBytes, i)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *sqlStore) BackendUsage(name string) (used, reserved int64, err error) {
+	err = s.db.QueryRow(s.dialect.q(
+		"SELECT COALESCE(SUM(size),0) FROM files WHERE backend=? "+
+			"AND status='completed' AND deleted_at IS NULL"), name).Scan(&used)
+	if err != nil {
+		return 0, 0, err
+	}
+	now := time.Now().Unix()
+	err = s.db.QueryRow(s.dialect.q(
+		"SELECT COALESCE(SUM(size),0) FROM files WHERE backend=? "+
+			"AND status IN ('initiated','multipart') "+
+			"AND expires_at IS NOT NULL AND expires_at > ?"),
+		name, now).Scan(&reserved)
+	if err != nil {
+		return 0, 0, err
+	}
+	return used, reserved, nil
+}
+
+func scanFileRow(rows *sql.Rows) (fileRecord, error) {
+	var f fileRecord
+	var deletedAt, expiresAt sql.NullInt64
+	var sha sql.NullString
+	err := rows.Scan(&f.ID, &f.Name, &f.Size, &sha, &f.ContentType,
+		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt,
+		&f.Version, &expiresAt, &deletedAt)
+	if err != nil {
+		return f, err
+	}
+	if sha.Valid {
+		f.SHA256 = sha.String
+	}
+	if expiresAt.Valid {
+		v := expiresAt.Int64
+		f.ExpiresAt = &v
+	}
+	if deletedAt.Valid {
+		v := deletedAt.Int64
+		f.DeletedAt = &v
+	}
+	return f, nil
+}
+
+func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
+	row := s.db.QueryRow(s.dialect.q(
+		"SELECT "+fileColumns+" FROM files WHERE id=?"), id)
+	var f fileRecord
+	var deletedAt, expiresAt sql.NullInt64
+	var sha sql.NullString
+	err := row.Scan(&f.ID, &f.Name, &f.Size, &sha, &f.ContentType,
+		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt,
+		&f.Version, &expiresAt, &deletedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if sha.Valid {
+		f.SHA256 = sha.String
+	}
+	if expiresAt.Valid {
+		v := expiresAt.Int64
+		f.ExpiresAt = &v
+	}
+	if deletedAt.Valid {
+		v := deletedAt.Int64
+		f.DeletedAt = &v
+	}
+	return &f, nil
+}
+
+func (s *sqlStore) FileByHash(sha256 string, size int64) (*fileRecord, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT "+fileColumns+" FROM files "+
+			"WHERE sha256=? AND size=? AND status='completed' AND deleted_at IS NULL LIMIT 1"),
+		sha256, size)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, ErrNotFound
+	}
+	f, err := scanFileRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &f, rows.Err()
+}
+
+func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
+	query := "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
+		"FROM files WHERE status != 'deleted' AND deleted_at IS NULL " +
+		"ORDER BY created_at DESC LIMIT 200"
+	if trash {
+		query = "SELECT id,name,size,content_type,backend,bucket,obj_key,status,created_at,version,deleted_at " +
+			"FROM files WHERE status='deleted' AND deleted_at IS NOT NULL " +
+			"ORDER BY deleted_at DESC LIMIT 200"
+	}
+	rows, err := s.db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FileRow
+	for rows.Next() {
+		var f FileRow
+		var deletedAt sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Name, &f.Size, &f.ContentType, &f.Backend,
+			&f.Bucket, &f.ObjKey, &f.Status, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			return nil, err
+		}
+		if deletedAt.Valid {
+			v := deletedAt.Int64
+			f.DeletedAt = &v
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) CreateFile(f *fileRecord) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"INSERT INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		f.ID, f.Name, f.Size, nullableString(f.SHA256), f.ContentType,
+		f.Backend, f.Bucket, f.ObjKey, f.Status, f.CreatedAt, f.Version,
+		nullableInt(f.ExpiresAt), nullableInt(f.DeletedAt))
+	return err
+}
+
+func nullableString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func nullableInt(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func (s *sqlStore) CompleteFile(id string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET status='completed', expires_at=NULL WHERE id=?"), id)
+	return err
+}
+
+func (s *sqlStore) ExpireFile(id string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET status='expired' WHERE id=?"), id)
+	return err
+}
+
+func (s *sqlStore) ExpireIntents(now int64) (int64, error) {
+	res, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET status='expired' WHERE status IN ('initiated','multipart') "+
+			"AND expires_at IS NOT NULL AND expires_at < ?"), now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (s *sqlStore) SoftDelete(id string, now int64) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET status='deleted', deleted_at=? WHERE id=?"), now, id)
+	return err
+}
+
+func (s *sqlStore) Restore(id string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"UPDATE files SET status='completed', deleted_at=NULL WHERE id=?"), id)
+	return err
+}
+
+func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT id,name,size,backend,bucket,obj_key,deleted_at FROM files "+
+			"WHERE status='deleted' AND deleted_at IS NOT NULL AND deleted_at < ?"),
+		olderThan)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TrashEntry
+	for rows.Next() {
+		var t TrashEntry
+		if err := rows.Scan(&t.ID, &t.Name, &t.Size, &t.Backend, &t.Bucket, &t.Key, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

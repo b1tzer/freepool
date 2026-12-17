@@ -50,24 +50,9 @@ type DiskNode struct {
 }
 
 // diskBackends returns the configured local-disk backends in
-// backends.json order (rowid preserves the insert order).
+// backends.json order (the store preserves insertion order).
 func diskBackends() ([]Backend, error) {
-	rows, err := db.Query(
-		"SELECT name, endpoint, bucket, region, capacity_bytes FROM backends "+
-			"WHERE name LIKE '%-disk' ORDER BY rowid")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Backend
-	for rows.Next() {
-		var b Backend
-		if err := rows.Scan(&b.Name, &b.Endpoint, &b.Bucket, &b.Region, &b.CapacityBytes); err != nil {
-			return nil, err
-		}
-		out = append(out, b)
-	}
-	return out, rows.Err()
+	return store.DiskBackends()
 }
 
 func fetchDiskNodes() ([]DiskNode, error) {

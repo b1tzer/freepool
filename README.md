@@ -4,9 +4,10 @@ Aggregate free S3-compatible storage into one logical pool — without ever
 routing file bytes through your server.
 
 FreePool is a control plane only. It stores file metadata and the
-file → backend mapping in SQLite, picks a backend for each upload, and hands
-the client a presigned URL. The client uploads and downloads **directly**
-to/from the backend. Your server never sees a file byte.
+file → backend mapping in a pluggable metadata store (SQLite by
+default; MySQL, PostgreSQL or Redis), picks a backend for each upload,
+and hands the client a presigned URL. The client uploads and downloads
+**directly** to/from the backend. Your server never sees a file byte.
 
 Backends can be any S3-compatible storage (Cloudflare R2, Backblaze B2,
 Altare U3, Oracle Object Storage, …) plus local disks exposed through the
@@ -50,7 +51,10 @@ Drive-style storage. FreePool does the boring thing instead:
 ├── freepool/              # FreePool control plane (Go, main implementation)
 │   ├── main.go            # env config, constants, routes (127.0.0.1 only)
 │   ├── handlers.go        # all API endpoints
-│   ├── store.go           # SQLite metadata, usage accounting, best-fit
+│   ├── store.go           # Store interface, usage accounting, best-fit
+│   ├── store_sql.go       # SQLite / MySQL / PostgreSQL (one impl, dialect adapter)
+│   ├── store_redis.go     # Redis (KV counters, Lua transitions, recount)
+│   ├── store_conformance_test.go  # same scenarios vs SQLite + Redis
 │   ├── sigv4.go           # SigV4 signing / presigned URLs (hand-rolled)
 │   ├── nodes.go           # GET /api/nodes: polls pool-agents' /health
 │   └── ui/index.html      # management UI (single file, go:embed)
@@ -125,7 +129,7 @@ All endpoints except `GET /api/health` require
 | `GET /api/health` | Liveness check |
 | `GET /api/quota` | Per-backend capacity / used / reserved / effective free |
 | `GET /api/nodes` | Local-disk node health (from pool-agents) |
-| `GET /api/files` | File list (SQLite, never S3 List); `?trash=1` lists the trash |
+| `GET /api/files` | File list (metadata store, never S3 List); `?trash=1` lists the trash |
 | `GET /api/download?id=` | 302 to a presigned GET URL |
 | `GET /api/download-url?id=` | Same URL as JSON (for the UI) |
 | `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup |
@@ -166,6 +170,20 @@ rejected.
   used bytes are counted by a startup walk of the pool dir.
 - No List operation by design — FreePool lists from its metadata.
 
+## Metadata storage
+
+`FREEPOOL_STORE=sqlite` (default), `mysql`, `postgres` or `redis`;
+`FREEPOOL_DSN` carries the connection string for the last three (a
+driver DSN for MySQL/PostgreSQL, a `redis://` URL or `host:port` for
+Redis; SQLite keeps using `FREEPOOL_DB`). Placement, the 85%
+write-stop, leases, dedup and trash behave the same on every store —
+one conformance suite runs the same scenarios against SQLite and
+Redis; MySQL/PostgreSQL conformance is env-gated
+(`FREEPOOL_TEST_MYSQL_DSN` / `FREEPOOL_TEST_PG_DSN`). Switching stores
+on an instance that already holds data needs a manual copy (there is
+no `migrate` subcommand yet); see `freepool/README.md` for the key
+layout and the honest migration path.
+
 ## Status / limitations
 
 - Verified end-to-end against a real U3 bucket and against three
@@ -174,7 +192,7 @@ rejected.
   (flat file list, S3-style keys only).
 - Trash has no automatic physical purge yet — `/api/reconcile` only
   lists candidates; physical deletion is a separate, confirmed step.
-- The SQLite metadata file is the lifeline: back it up. It is not
+- The metadata store is the lifeline: back it up. It is not
   replicated anywhere by this project.
 
 ## License

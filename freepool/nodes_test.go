@@ -14,10 +14,10 @@ import (
 // on all three nodes, 2026-12-17). A node that does not answer is
 // reported is_up=false with the capacity from backends.json.
 func TestDiskNodes(t *testing.T) {
-	oldDB, oldToken := db, token
-	db = testDB(t)
+	oldStore, oldToken := store, token
+	store = testStore(t)
 	token = "test-token"
-	defer func() { db, token = oldDB, oldToken }()
+	defer func() { store, token = oldStore, oldToken }()
 
 	health := func(hostname string, capacity, avail, total int64) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -32,10 +32,10 @@ func TestDiskNodes(t *testing.T) {
 	gaiaSrv := httptest.NewServer(health("gaia", 21474836480, 32843141120, 48274628608))
 	defer gaiaSrv.Close()
 
-	insertBackend(t, db, "u3", "https://u3.example", 10000000000)
-	insertBackend(t, db, "gaia-disk", gaiaSrv.URL, 21474836480)
-	insertBackend(t, db, "titan-disk", titanSrv.URL, 64424509440)
-	insertBackend(t, db, "sphinx-disk", "http://127.0.0.1:1", 21474836480)
+	insertBackend(t, store, "u3", "https://u3.example", 10000000000)
+	insertBackend(t, store, "gaia-disk", gaiaSrv.URL, 21474836480)
+	insertBackend(t, store, "titan-disk", titanSrv.URL, 64424509440)
+	insertBackend(t, store, "sphinx-disk", "http://127.0.0.1:1", 21474836480)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/nodes", nil)
 	req.Header.Set("Authorization", "Bearer test-token")
@@ -75,16 +75,16 @@ func TestDiskNodes(t *testing.T) {
 
 // GET /api/files lists live files; ?trash=1 lists the 7-day trash.
 func TestFilesListAndTrash(t *testing.T) {
-	oldDB, oldToken := db, token
-	db = testDB(t)
+	oldStore, oldToken := store, token
+	store = testStore(t)
 	token = "test-token"
-	defer func() { db, token = oldDB, oldToken }()
-	insertBackend(t, db, "u3", "https://u3.example", 1000)
-	insertBackend(t, db, "garage", "http://g.example", 1000)
-	insertFile(t, db, "live1", "u3", 100, "completed")
-	insertFile(t, db, "dead1", "garage", 200, "deleted")
-	if _, err := db.Exec("UPDATE files SET deleted_at=? WHERE id='dead1'", 1700000000); err != nil {
-		t.Fatalf("mark deleted: %v", err)
+	defer func() { store, token = oldStore, oldToken }()
+	insertBackend(t, store, "u3", "https://u3.example", 1000)
+	insertBackend(t, store, "garage", "http://g.example", 1000)
+	insertFile(t, store, "live1", "u3", 100, "completed")
+	insertFile(t, store, "dead1", "garage", 200, "completed")
+	if err := store.SoftDelete("dead1", 1700000000); err != nil {
+		t.Fatalf("soft delete: %v", err)
 	}
 
 	call := func(path string) map[string]any {
