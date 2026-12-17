@@ -185,7 +185,11 @@ async function api(path, opts) {
   opts = opts || {};
   opts.headers = Object.assign({ "Authorization": "Bearer " + token }, opts.headers || {});
   const r = await fetch(path, opts);
-  if (r.status === 401) { showLogin("Token 无效或已过期，请重新输入。"); throw new Error("unauthorized"); }
+  // 401：静默回登录页（不带报错文案），同时抛错让调用方停手。
+  // 不带文案是关键——启动探测时这里的 401 是预期内的（旧 token
+  // 失效），不能把“Token 无效”红字留在登录页上；用户主动输错
+  // token 时，登录按钮自己会报“Token 不对”。
+  if (r.status === 401) { showLogin(); throw new Error("unauthorized"); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
   return data;
@@ -195,7 +199,9 @@ function showLogin(msg) {
   token = ""; localStorage.removeItem(TOKEN_KEY);
   $("app").classList.add("hidden");
   $("login").classList.remove("hidden");
-  if (msg) $("loginErr").textContent = msg;
+  // 没给 msg 就清空旧提示，否则启动时残留的 token 会把上次的
+  // 报错一直留在登录页上。
+  $("loginErr").textContent = msg || "";
   // OAuth buttons only for providers that are enabled (public info).
   fetch("/api/auth-config").then(r => r.json()).then(d => {
     $("ghLoginBtn").style.display = d.github_enabled ? "" : "none";
@@ -507,7 +513,10 @@ function refresh(showOk) {
     : currentTab === "trash" ? loadTrash()
     : currentTab === "settings" ? loadSettings() : loadAudit();
   p.then(() => { $("statusLine").textContent = "已更新 " + new Date().toLocaleTimeString(); })
-   .catch(e => { if (e.message !== "unauthorized") toast("加载失败：" + e.message); });
+   .catch(e => {
+     if (e.message === "unauthorized") { showLogin(); return; }
+     toast("加载失败：" + e.message);
+   });
 }
 document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 $("refreshBtn").onclick = () => refresh(true);
