@@ -1,0 +1,74 @@
+# Live FreePool deployment on titan — migrated 2026-12-17 from systemd to Docker.
+#
+# This is NOT the repo's single-machine quick-start (docker-compose.yml):
+# that one uses named volumes and a fresh DB. This stack bind-mounts the
+# live data dir /srv/freepool (SQLite freepool.db, audit.log, backends.json)
+# and /srv/pool, and reuses the live env files, so the API token, OAuth
+# credentials, U3/disk keys and session signing key all carry over.
+#
+# Images are the locally built v0.4.1 (built on titan from repo main
+# 9be4044; GHCR v0.4.1 was still building when this was deployed).
+# To upgrade: rebuild from the repo and retag, then `up -d` again.
+#
+# Usage:
+#   docker compose -f /srv/freepool/docker-compose.yml -p freepool up -d
+#   docker compose -f /srv/freepool/docker-compose.yml -p freepool ps
+#   docker compose -f /srv/freepool/docker-compose.yml -p freepool logs -f freepool
+#
+# Rollback to systemd (unit + binary kept, service only disabled):
+#   docker compose -f /srv/freepool/docker-compose.yml -p freepool down
+#   systemctl enable --now freepool pool-agent
+# (Data files are owned by uid 10001 for the containers; root-run systemd
+# services can still read/write them, so no chown-back is needed.)
+#
+# Permissions the containers need (set at migration time, keep on upgrades):
+#   chown 10001:10001 /srv/freepool /srv/freepool/freepool.db /srv/freepool/audit.log
+#   chown -R 10001:10001 /srv/pool
+# freepool.env stays 600 root (compose reads it on the host); backends.json
+# is mounted read-only; the binaries and *.bak-* stay root-owned.
+
+services:
+  freepool:
+    image: freepool:0.4.1
+    container_name: freepool
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - /srv/freepool/freepool.env
+    environment:
+      # These override the host paths in freepool.env with in-container paths.
+      FREEPOOL_HOST: "0.0.0.0"
+      FREEPOOL_PORT: "8080"
+      FREEPOOL_CONFIG: /config/backends.json
+      FREEPOOL_DB: /data/freepool.db
+      FREEPOOL_AUDIT_FILE: /data/audit.log
+    volumes:
+      - /srv/freepool:/data
+      - /srv/freepool/backends.json:/config/backends.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  pool-agent:
+    image: pool-agent:0.4.1
+    container_name: freepool-pool-agent
+    restart: unless-stopped
+    ports:
+      - "3900:3900"
+    env_file:
+      - /root/pool-agent.env
+    environment:
+      # POOL_DIR in the env file is /srv/pool; inside the container it is /data.
+      POOL_DIR: /data
+    volumes:
+      - /srv/pool:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3900/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
