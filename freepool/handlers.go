@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,52 +135,120 @@ func normalizePrefix(p string) string {
 	return p
 }
 
-// folderEntry is one direct subfolder of a listed prefix, aggregated
-// from the file names under it.
+// folderEntry is one direct subfolder of a listed folder, with
+// recursive file counts (all live files in its subtree). The id is
+// what the UI navigates and acts on; name is the display name.
 type folderEntry struct {
+	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Count int    `json:"count"`
 	Size  int64  `json:"size"`
 }
 
-// splitPrefix separates a filtered file list into direct files and
-// direct subfolders of prefix. Only the rows ListFiles returned
-// (max 200) are aggregated — very large folders may aggregate
-// incompletely; pagination is not reworked here.
-func splitPrefix(files []FileRow, prefix string) ([]FileRow, []folderEntry) {
-	var direct []FileRow
-	folders := map[string]*folderEntry{}
-	var order []string
-	for _, f := range files {
-		if prefix != "" && !strings.HasPrefix(f.Name, prefix) {
-			continue
-		}
-		rest := strings.TrimPrefix(f.Name, prefix)
-		if i := strings.Index(rest, "/"); i >= 0 {
-			name := rest[:i]
-			agg, ok := folders[name]
-			if !ok {
-				agg = &folderEntry{Name: name}
-				folders[name] = agg
-				order = append(order, name)
-			}
-			agg.Count++
-			agg.Size += f.Size
-			continue
-		}
-		direct = append(direct, f)
+// folderView is the data behind GET /api/files and GET /api/folders:
+// the direct files and subfolders of one folder, plus the breadcrumb.
+// It is built from one full load of the folder table and the file
+// table (personal scale: hundreds of rows), so subtree counts are
+// exact and the 200-row cap applies only to the direct file list,
+// not to the aggregation.
+type folderView struct {
+	files      []FileRow
+	folders    []folderEntry
+	breadcrumb []Folder
+}
+
+// loadFolderView builds the view for folderID. trash selects the
+// trash listing (deleted files) instead of the live listing
+// (completed files). Files whose folder_id points at a folder that
+// no longer exists ("dangling" — the folder was deleted while the
+// file was in trash, or a concurrent delete interleaved) are shown
+// at the root instead of hidden, so they stay visible and
+// actionable; reconcile still reports them.
+func loadFolderView(folderID string, trash bool) (*folderView, error) {
+	allFolders, err := store.ListAllFolders()
+	if err != nil {
+		return nil, err
 	}
-	var out []folderEntry
-	for _, name := range order {
-		out = append(out, *folders[name])
+	parentOf := map[string]string{}
+	for _, f := range allFolders {
+		parentOf[f.ID] = f.ParentID
+	}
+	allFiles, err := store.ListAllFiles()
+	if err != nil {
+		return nil, err
+	}
+	// Subtree stats: each file adds its size to every ancestor
+	// folder (recursive counts, matching the old prefix aggregation).
+	stats := map[string]*folderEntry{}
+	for _, f := range allFolders {
+		stats[f.ID] = &folderEntry{ID: f.ID, Name: f.Name}
+	}
+	// isLive reports whether a row belongs in this view.
+	isLive := func(f FileRow) bool {
+		if trash {
+			return f.Status == "deleted" && f.DeletedAt != nil
+		}
+		return f.Status == "completed" && f.DeletedAt == nil
+	}
+	var direct []FileRow
+	for _, f := range allFiles {
+		if !isLive(f) {
+			continue
+		}
+		fid := f.FolderID
+		if fid != "" {
+			if _, ok := parentOf[fid]; !ok {
+				fid = "" // dangling: show at root
+			}
+		}
+		// Add to every ancestor's stats.
+		for cur := fid; cur != ""; {
+			if st, ok := stats[cur]; ok {
+				st.Count++
+				st.Size += f.Size
+			}
+			cur = parentOf[cur]
+		}
+		if fid == folderID {
+			direct = append(direct, f)
+		}
+	}
+	// Direct subfolders of this folder, in name order.
+	var subs []folderEntry
+	for _, f := range allFolders {
+		if f.ParentID == folderID {
+			subs = append(subs, *stats[f.ID])
+		}
+	}
+	sort.Slice(subs, func(i, j int) bool { return subs[i].Name < subs[j].Name })
+	// Direct files, newest first, capped at 200 (the old ListFiles
+	// cap, applied here after filtering instead of before).
+	sort.Slice(direct, func(i, j int) bool { return direct[i].CreatedAt > direct[j].CreatedAt })
+	if len(direct) > 200 {
+		direct = direct[:200]
 	}
 	if direct == nil {
 		direct = []FileRow{}
 	}
-	if out == nil {
-		out = []folderEntry{}
+	if subs == nil {
+		subs = []folderEntry{}
 	}
-	return direct, out
+	crumbs, err := folderPath(store, folderID)
+	if err != nil {
+		return nil, err
+	}
+	return &folderView{files: direct, folders: subs, breadcrumb: crumbs}, nil
+}
+
+// displayName returns a file's virtual path for audit entries and
+// user-facing messages ("照片/2026/a.jpg"); if the folder chain is
+// broken it falls back to the bare basename so auditing never fails
+// a request.
+func displayName(f FileRow) string {
+	if p, err := virtualPath(store, f); err == nil {
+		return p
+	}
+	return f.Name
 }
 
 // --- routes ---
@@ -236,25 +305,294 @@ func handleFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	// ?trash=1 lists soft-deleted files (7-day trash) for restore;
 	// default lists live files only. Both read the metadata store,
-	// never S3. ?prefix=<folder>/ filters to one logical folder and
-	// adds a "folders" list of its direct subfolders (aggregated
-	// from the file names; S3 itself has no folders).
+	// never S3. ?folder_id=<id> selects one folder (default root);
+	// ?prefix=<path>/ is the pre-v0.5 compat shim: it resolves the
+	// path against the folder tree and serves that folder's view
+	// (an unresolvable prefix returns an empty view, not an error,
+	// so old links keep working).
 	trash := r.URL.Query().Get("trash") == "1"
-	prefix := normalizePrefix(r.URL.Query().Get("prefix"))
-	out, err := store.ListFiles(trash)
+	folderID := r.URL.Query().Get("folder_id")
+	if folderID == "" {
+		if prefix := normalizePrefix(r.URL.Query().Get("prefix")); prefix != "" {
+			fid, err := resolveFolderPath(store, prefix)
+			if err == nil {
+				folderID = fid
+			} else {
+				// Unresolvable legacy prefix: empty view.
+				writeJSON(w, http.StatusOK, map[string]any{
+					"files": []FileRow{}, "folders": []folderEntry{},
+					"folder_id": "", "breadcrumb": []Folder{{ID: "", Name: "根目录"}},
+					"prefix": prefix, "trash": trash})
+				return
+			}
+		}
+	}
+	if folderID != "" {
+		if _, err := store.GetFolder(folderID); err != nil {
+			writeErr(w, http.StatusNotFound, "folder not found")
+			return
+		}
+	}
+	view, err := loadFolderView(folderID, trash)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if out == nil {
-		out = []FileRow{}
-	}
-	files, folders := splitPrefix(out, prefix)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"files": files, "folders": folders, "prefix": prefix, "trash": trash})
+		"files": view.files, "folders": view.folders,
+		"folder_id": folderID, "breadcrumb": view.breadcrumb,
+		"prefix": "", "trash": trash})
 }
 
-// handleDownloadURL is the UI-friendly variant of /api/download: it
+// handleFolders serves GET /api/folders (list one folder's direct
+// children, or ?tree=1 for the whole tree flat with paths, for the
+// move picker) and POST /api/folders (create).
+func handleFolders(w http.ResponseWriter, r *http.Request) {
+	if !requireAuth(w, r) {
+		return
+	}
+	if r.Method == http.MethodGet {
+		if r.URL.Query().Get("tree") == "1" {
+			all, err := store.ListAllFolders()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			type treeFolder struct {
+				ID       string `json:"id"`
+				ParentID string `json:"parent_id"`
+				Name     string `json:"name"`
+				Path     string `json:"path"`
+			}
+			byID := map[string]Folder{}
+			for _, f := range all {
+				byID[f.ID] = f
+			}
+			out := []treeFolder{}
+			for _, f := range all {
+				// Walk up to build the full path (in-memory, no
+				// extra store reads).
+				var segs []string
+				for cur := f.ID; cur != ""; {
+					parent, ok := byID[cur]
+					if !ok {
+						break
+					}
+					segs = append([]string{parent.Name}, segs...)
+					cur = parent.ParentID
+				}
+				out = append(out, treeFolder{
+					ID: f.ID, ParentID: f.ParentID, Name: f.Name,
+					Path: strings.Join(segs, "/")})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"folders": out})
+			return
+		}
+		parentID := r.URL.Query().Get("parent_id")
+		if parentID != "" {
+			if _, err := store.GetFolder(parentID); err != nil {
+				writeErr(w, http.StatusNotFound, "folder not found")
+				return
+			}
+		}
+		view, err := loadFolderView(parentID, false)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"folders": view.folders, "parent_id": parentID,
+			"breadcrumb": view.breadcrumb})
+		return
+	}
+	if r.Method == http.MethodPost {
+		data, err := readBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		parentID := strings.TrimSpace(strField(data, "parent_id"))
+		name := strings.TrimSpace(strField(data, "name"))
+		if err := validateFolderName(name); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if parentID != "" {
+			if _, err := store.GetFolder(parentID); err != nil {
+				writeErr(w, http.StatusBadRequest, "parent folder not found")
+				return
+			}
+		}
+		now := time.Now().Unix()
+		f := &Folder{ID: randomID(), ParentID: parentID, Name: name,
+			CreatedAt: now, UpdatedAt: now}
+		if err := store.CreateFolder(f); err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeErr(w, http.StatusConflict, "a folder with this name already exists here")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "folder-create", FileID: f.ID,
+			Name: name, Result: "ok",
+			Detail: fmt.Sprintf(`{"parent_id":%q}`, parentID)})
+		writeJSON(w, http.StatusCreated, map[string]any{"folder": f})
+		return
+	}
+	writeErr(w, http.StatusNotFound, "not found")
+}
+
+// handleFolderByID serves /api/folders/<id>/rename (POST),
+// /api/folders/<id>/move (POST) and /api/folders/<id> (DELETE).
+func handleFolderByID(w http.ResponseWriter, r *http.Request) {
+	if !requireAuth(w, r) {
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/folders/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || r.Method != http.MethodPost {
+		if len(parts) == 1 && r.Method == http.MethodDelete {
+			// Recursive delete: subtree files to trash, folder rows
+			// gone. Serialized with reconcile/purge-all: all three
+			// walk the trash, so they must never interleave.
+			reconcileMu.Lock()
+			defer reconcileMu.Unlock()
+			id := parts[0]
+			f, err := store.GetFolder(id)
+			if err != nil {
+				writeErr(w, http.StatusNotFound, "folder not found")
+				return
+			}
+			trashed, deleted, err := deleteFolderTree(store, id, time.Now().Unix())
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			recordAudit(AuditEntry{Action: "folder-delete", FileID: id,
+				Name: f.Name, Result: "ok",
+				Detail: fmt.Sprintf(`{"files_trashed":%d,"folders_deleted":%d}`, trashed, deleted)})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "folder_id": id,
+				"files_trashed": trashed, "folders_deleted": deleted})
+			return
+		}
+		writeErr(w, http.StatusNotFound, "not found")
+		return
+	}
+	id, action := parts[0], parts[1]
+	data, err := readBody(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	now := time.Now().Unix()
+	switch action {
+	case "rename":
+		name := strings.TrimSpace(strField(data, "name"))
+		if err := validateFolderName(name); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		f, err := store.GetFolder(id)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "folder not found")
+			return
+		}
+		if err := store.RenameFolder(id, name, now); err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeErr(w, http.StatusConflict, "a folder with this name already exists here")
+				return
+			}
+			if errors.Is(err, ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "folder not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "folder-rename", FileID: id,
+			Name: name, Result: "ok",
+			Detail: fmt.Sprintf(`{"old_name":%q}`, f.Name)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "folder_id": id, "name": name})
+	case "move":
+		parentID := strings.TrimSpace(strField(data, "parent_id"))
+		f, err := store.GetFolder(id)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "folder not found")
+			return
+		}
+		if parentID != "" {
+			if _, err := store.GetFolder(parentID); err != nil {
+				writeErr(w, http.StatusBadRequest, "target folder not found")
+				return
+			}
+			// Cycle check: the target must not be the folder
+			// itself or one of its descendants.
+			inside, err := isDescendantOf(store, parentID, id)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if inside {
+				writeErr(w, http.StatusConflict, "cannot move a folder into itself or its own subfolder")
+				return
+			}
+		}
+		if err := store.MoveFolder(id, parentID, now); err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeErr(w, http.StatusConflict, "a folder with this name already exists in the target folder")
+				return
+			}
+			if errors.Is(err, ErrWrongState) {
+				writeErr(w, http.StatusConflict, "folder was moved concurrently; retry")
+				return
+			}
+			if errors.Is(err, ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "folder not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "folder-move", FileID: id,
+			Name: f.Name, Result: "ok",
+			Detail: fmt.Sprintf(`{"old_parent_id":%q,"parent_id":%q}`, f.ParentID, parentID)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "folder_id": id, "parent_id": parentID})
+	default:
+		writeErr(w, http.StatusNotFound, "not found")
+	}
+}
+
+// resolveUploadTarget resolves an upload's (name, folder_id) into a
+// folder id and a basename. folder_id wins when given (the name must
+// then be a bare basename); otherwise a legacy name containing "/"
+// is split and the intermediate folders are auto-created, so old
+// clients keep working unchanged.
+func resolveUploadTarget(name, folderID string) (string, string, error) {
+	if folderID != "" {
+		if err := validateBasename(name); err != nil {
+			return "", "", err
+		}
+		if _, err := store.GetFolder(folderID); err != nil {
+			return "", "", errors.New("folder not found")
+		}
+		return folderID, name, nil
+	}
+	segments, basename, err := splitLegacyName(name)
+	if err != nil {
+		return "", "", err
+	}
+	if len(segments) == 0 {
+		return "", basename, nil
+	}
+	fid, err := ensureFolderPath(store, segments)
+	if err != nil {
+		return "", "", err
+	}
+	return fid, basename, nil
+}
+
 // returns the presigned GET URL as JSON instead of a 302. Browsers
 // cannot read a 302 Location from a fetch with an Authorization header
 // (and following it would carry the Bearer token to the backend,
@@ -326,7 +664,10 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		ctype = "application/octet-stream"
 	}
 	sha := strField(data, "sha256")
-	if err := validateName(name); err != nil {
+	// Folder target: folder_id wins; a legacy name with "/" is split
+	// and the folders auto-created. The stored name is the basename.
+	folderID, basename, err := resolveUploadTarget(name, strField(data, "folder_id"))
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -366,19 +707,23 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := randomID()
-	key := fid + "/" + encodeName(name)
+	// Flat object key (v0.5.0): the file id itself, independent of
+	// any folder path — renaming or moving a folder never changes
+	// it, and the old single-PUT vs multipart key-encoding split
+	// (one %2F-encoded the name, the other used it raw) is gone.
+	key := fid
 	url := presignURL(ak, sk, "PUT", b.clientEndpoint(), s3URI(b.Bucket, key), b.Region, UploadExpires, ctype, nil)
 	now := time.Now().Unix()
 	expires := now + UploadExpires
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
-		ID: fid, Name: name, Size: size, SHA256: sha, ContentType: ctype,
+		ID: fid, Name: basename, FolderID: folderID, Size: size, SHA256: sha, ContentType: ctype,
 		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "initiated",
 		CreatedAt: now, Version: 1,
 	}, ExpiresAt: &expires}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "upload-intent", FileID: fid, Name: name,
+	recordAudit(AuditEntry{Action: "upload-intent", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d}`, size)})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -454,7 +799,7 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "file is "+f2.Status+", cannot complete")
 		return
 	}
-	recordAudit(AuditEntry{Action: "complete", FileID: fid, Name: f.Name,
+	recordAudit(AuditEntry{Action: "complete", FileID: fid, Name: displayName(f.FileRow),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 }
@@ -476,7 +821,11 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		ctype = "application/octet-stream"
 	}
 	sha := strField(data, "sha256")
-	if err := validateName(name); err != nil {
+	// Same folder resolution as single-PUT intents (see
+	// resolveUploadTarget): folder_id wins, legacy "/" names split
+	// with folders auto-created.
+	folderID, basename, err := resolveUploadTarget(name, strField(data, "folder_id"))
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -499,7 +848,10 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := randomID()
-	key := fid + "/" + name
+	// Flat object key (v0.5.0): the file id itself, same as
+	// single-PUT intents — no more encoding split between the two
+	// upload paths.
+	key := fid
 	uri := s3URI(b.Bucket, key)
 	code, _, body, err := signedRequest(ak, sk, "POST", b.Endpoint, uri, "uploads", b.Region, nil, ctype)
 	if err != nil {
@@ -532,14 +884,14 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().Unix()
 	expires := now + MultipartLeaseSeconds
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
-		ID: fid, Name: name, Size: size, SHA256: sha, ContentType: ctype,
+		ID: fid, Name: basename, FolderID: folderID, Size: size, SHA256: sha, ContentType: ctype,
 		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "multipart",
 		CreatedAt: now, Version: 1,
 	}, ExpiresAt: &expires}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "multipart-start", FileID: fid, Name: name,
+	recordAudit(AuditEntry{Action: "multipart-start", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -570,7 +922,7 @@ func purgeOne(id string) (fileRecord, error) {
 	}
 	fail := func(err error) (fileRecord, error) {
 		store.UnclaimPurge(id)
-		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed", Error: err.Error()})
 		return zero, err
 	}
@@ -621,7 +973,7 @@ func purgeOne(id string) (fileRecord, error) {
 	if backendMissing {
 		detail = fmt.Sprintf(`{"size":%d,"backend_missing":true}`, f.Size)
 	}
-	entry := AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+	entry := AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok", Detail: detail}
 	if err := store.FinishPurge(id, entry); err != nil {
 		// The object is already gone but the row is still tracked
@@ -629,7 +981,7 @@ func purgeOne(id string) (fileRecord, error) {
 		// record — reconcile will surface it as a missing object
 		// and the purge can be retried (DELETE is idempotent).
 		store.UnclaimPurge(id)
-		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: f.Name,
+		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed",
 			Error: "FinishPurge: " + err.Error()})
 		return zero, err
@@ -678,6 +1030,8 @@ func purgeAll() (purged []purgeResult, failed []purgeResult) {
 //     the full safety sequence and audit entries.
 //  4. List every backend's objects; keys no DB row references are
 //     orphans — reported only, never auto-deleted.
+//  5. Report live files whose folder_id points at a missing folder
+//     row ("dangling_folders") — report-only, like missing objects.
 func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
@@ -704,8 +1058,14 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 		Backend string `json:"backend"`
 		Key     string `json:"key"`
 	}
+	type danglingEntry struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		FolderID string `json:"folder_id"`
+	}
 	var missing []missingEntry
 	var orphans []orphanEntry
+	var dangling []danglingEntry
 	backends, err := store.ListBackends()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -725,12 +1085,12 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 			}
 			ak, sk := backendCreds(b.Name)
 			if ak == "" {
-				missing = append(missing, missingEntry{ID: f.ID, Name: f.Name, Backend: b.Name, Key: f.ObjKey})
+				missing = append(missing, missingEntry{ID: f.ID, Name: displayName(f), Backend: b.Name, Key: f.ObjKey})
 				continue
 			}
 			code, _, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
 			if err != nil || code != 200 {
-				missing = append(missing, missingEntry{ID: f.ID, Name: f.Name, Backend: b.Name, Key: f.ObjKey})
+				missing = append(missing, missingEntry{ID: f.ID, Name: displayName(f), Backend: b.Name, Key: f.ObjKey})
 			}
 		}
 		keys, err := listBackendObjects(b)
@@ -742,6 +1102,35 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 			if !known[k] {
 				orphans = append(orphans, orphanEntry{Backend: b.Name, Key: k})
 			}
+		}
+	}
+	// Dangling folders: live files whose folder_id points at a
+	// folder row that no longer exists. The folder was deleted
+	// while the file was in trash (files restore to the root), or a
+	// concurrent delete interleaved. Report-only, like missing
+	// objects: the files still show at the root, and the next
+	// restore or move re-parents them.
+	allFolders, err := store.ListAllFolders()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	folderExists := map[string]bool{}
+	for _, f := range allFolders {
+		folderExists[f.ID] = true
+	}
+	allFiles, err := store.ListAllFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, f := range allFiles {
+		if f.Status != "completed" || f.DeletedAt != nil {
+			continue
+		}
+		if f.FolderID != "" && !folderExists[f.FolderID] {
+			dangling = append(dangling, danglingEntry{
+				ID: f.ID, Name: displayName(f), FolderID: f.FolderID})
 		}
 	}
 	cands, err := store.TrashCandidates(now - trashRetentionSeconds())
@@ -764,6 +1153,9 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if orphans == nil {
 		orphans = []orphanEntry{}
 	}
+	if dangling == nil {
+		dangling = []danglingEntry{}
+	}
 	if purged == nil {
 		purged = []purgeResult{}
 	}
@@ -771,15 +1163,16 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 		purgeFailed = []purgeResult{}
 	}
 	recordAudit(AuditEntry{Action: "reconcile", Result: "ok",
-		Detail: fmt.Sprintf(`{"expired_intents":%d,"missing":%d,"orphans":%d,"purged":%d,"purge_failed":%d}`,
-			expired, len(missing), len(orphans), len(purged), len(purgeFailed))})
+		Detail: fmt.Sprintf(`{"expired_intents":%d,"missing":%d,"orphans":%d,"dangling_folders":%d,"purged":%d,"purge_failed":%d}`,
+			expired, len(missing), len(orphans), len(dangling), len(purged), len(purgeFailed))})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"expired_intents": expired,
-		"missing":         missing,
-		"orphans":         orphans,
-		"purged":          purged,
-		"purge_failed":    purgeFailed,
-		"note":            fmt.Sprintf("missing objects are reported, never deleted; orphan objects are reported, never auto-deleted; trash older than %d days is physically purged", getSettings().TrashRetentionDays)})
+		"expired_intents":  expired,
+		"missing":          missing,
+		"orphans":          orphans,
+		"dangling_folders": dangling,
+		"purged":           purged,
+		"purge_failed":     purgeFailed,
+		"note":             fmt.Sprintf("missing objects are reported, never deleted; orphan objects are reported, never auto-deleted; trash older than %d days is physically purged", getSettings().TrashRetentionDays)})
 }
 
 // handleAudit serves GET /api/audit?limit=100&action=purge — the
@@ -814,8 +1207,9 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 
 // handleFileByID serves /api/files/<id> (DELETE = soft-delete),
 // /api/files/<id>/restore (POST), /api/files/<id>/purge (POST =
-// permanent delete, trash only) and /api/files/purge-all (POST =
-// empty the trash).
+// permanent delete, trash only), /api/files/<id>/move (POST = move
+// to another folder) and /api/files/purge-all (POST = empty the
+// trash).
 func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
 		return
@@ -882,7 +1276,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "delete", FileID: fid, Name: f.Name,
+		recordAudit(AuditEntry{Action: "delete", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "file_id": fid, "trashed": true,
@@ -900,6 +1294,14 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "file is not in trash")
 			return
 		}
+		// A trashed file whose folder was deleted while it sat in
+		// trash comes back to the root: its folder_id would dangle
+		// otherwise (folders have no trash state of their own).
+		if f.FolderID != "" {
+			if _, err := store.GetFolder(f.FolderID); err != nil {
+				store.MoveFile(fid, "")
+			}
+		}
 		if err := store.Restore(fid); err != nil {
 			if errors.Is(err, ErrWrongState) {
 				writeErr(w, http.StatusConflict, "file is not in trash")
@@ -908,9 +1310,48 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: f.Name,
+		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "move" && r.Method == http.MethodPost {
+		fid := parts[0]
+		f, err := store.GetFile(fid)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		data, err := readBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		folderID := strings.TrimSpace(strField(data, "folder_id"))
+		if folderID != "" {
+			if _, err := store.GetFolder(folderID); err != nil {
+				writeErr(w, http.StatusBadRequest, "target folder not found")
+				return
+			}
+		}
+		applied, err := store.MoveFile(fid, folderID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !applied {
+			// Lost a race with another move: re-read to report.
+			if _, err := store.GetFile(fid); err != nil {
+				writeErr(w, http.StatusNotFound, "file not found")
+				return
+			}
+			writeErr(w, http.StatusConflict, "file was moved concurrently; retry")
+			return
+		}
+		recordAudit(AuditEntry{Action: "file-move", FileID: fid, Name: displayName(f.FileRow),
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok",
+			Detail: fmt.Sprintf(`{"old_folder_id":%q,"folder_id":%q}`, f.FolderID, folderID)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "folder_id": folderID})
 		return
 	}
 	writeErr(w, http.StatusNotFound, "not found")

@@ -109,11 +109,19 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## API
 
-和 Python 版一致：`GET /api/health`、`GET /api/quota`（返回 `write_stop_fraction`，即当前停写线）、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?prefix=目录/` 看一个逻辑目录并返回 `folders` 聚合）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，名字可带 `/` 目录路径）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、超保留天数回收站按安全顺序清理、孤儿对象只上报不自动删；旧字段 `trash_ready_for_physical_delete` 已取消）。
+和 Python 版一致：`GET /api/health`、`GET /api/quota`（返回 `write_stop_fraction`，即当前停写线）、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?folder_id=<id>` 看一个文件夹并返回 `folders` 聚合 + 面包屑，`?prefix=目录/` 是旧版兼容）、`GET /api/folders`（子文件夹列表，`?tree=1` 返回整棵树）、`POST /api/folders`（新建文件夹）、`POST /api/folders/<id>/rename`、`POST /api/folders/<id>/move`、`DELETE /api/folders/<id>`（递归进回收站）、`POST /api/files/<id>/move`（移动文件）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，`folder_id` 指定文件夹，或旧版名字带 `/` 自动建文件夹；对象 key 是扁平的文件 id）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`（文件夹已删时恢复到根目录）、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、孤儿对象只上报不自动删、活文件 folder_id 指向缺失文件夹时上报 `dangling_folders`；旧字段 `trash_ready_for_physical_delete` 已取消）。
 
 登录与设置：`GET /auth/github`、`/auth/google`（跳提供方登录）、`GET /auth/github/callback`、`/auth/google/callback`（校验 state、换 token、取身份、过白名单、发 session cookie，失败返回中文错误页）、`POST /api/logout`（清 session cookie）、`GET /api/auth-config`（公开，只返回两个登录开关）、`GET /api/csrf`（取 CSRF token）、`GET /api/settings`（secret 只返回 `has_secret` + 末 4 位）、`POST /api/settings`（保存并校验；cookie 会话要带 `X-CSRF-Token`，Bearer 免 CSRF；secret 留空表示不改）。除 `/api/health` 和 `/api/auth-config` 外，所有 `/api/*` 都要 Bearer token 或有效的 session cookie。
 
 审计：所有变更写 `audit_log`（库）+ `FREEPOOL_AUDIT_FILE`（默认 `/srv/freepool/audit.log`，0600，JSON-lines），只记 key 名/对象 key、不记密钥值。并发：状态迁移全是条件更新（见 `store.go`），`concurrency_test.go` 覆盖 10 并发 purge 恰好 1 个赢、purge 对恢复恰好一个赢、complete 对软删除终态唯一且用量账一致。
+
+## 文件夹（v0.5.0，元数据层）
+
+文件夹只是元数据表里的一行（`folders` 表 / Redis `fp:folder:*`），后端上没有任何目录或占位对象。文件带 `folder_id`（空 = 根目录），名字只存 basename；虚拟路径（`照片/2026/a.jpg`）由 `folders.go` 的 `virtualPath` 沿父链拼出来，S3/WebDAV 翻译层以后复用同一批 helper。对象 key 从 v0.5.0 起是扁平的文件 id，改名/移动文件夹不改 key；老文件保留原来的 key，永不重写。
+
+- 同一父文件夹下名字唯一；移进自己或子孙文件夹返回 409；改名/移动/删除都走条件更新（和 purge 抢占同一套 applied 模式），并发移动只有一个赢。
+- 删文件夹：子树里的活文件先进回收站，再删文件夹行；空文件夹直接消失。文件夹本身没有回收站状态，恢复时文件夹没了就回到根目录。
+- 迁移：每次打开 store 时跑一次，幂等——名字里带 `/` 的老文件拆成文件夹行 + basename，key 不动。发版前已在真实旧库的拷贝上验证过。
 
 ## 实测
 
