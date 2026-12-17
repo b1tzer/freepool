@@ -190,6 +190,12 @@ is what your browser/phone uses for presigned upload/download URLs
 Compose manages one machine. For a second disk on another server, run
 `pool-agent` there (binary or its Docker image), add it to `backends.json`:
 
+> 注意：`docker compose build` 只能编出本机架构的镜像。titan 是 arm64，
+> gaia/sphinx 是 amd64——不要把一台机器上本地编的镜像拷到另一架构的
+> 机器上，容器会 `exec format error` 起不来（2026-12-17 gaia 迁移时
+> 踩过这个坑）。异构节点直接拉 GHCR 的多架构镜像，例如
+> `ghcr.io/b1tzer/pool-agent:0.4.1`，或者在那台机器上本地构建。
+
 ```json
 {"name": "node2-disk", "endpoint": "http://<node2>:3900",
  "public_endpoint": "http://<node2>:3900",

@@ -8,6 +8,10 @@
 #
 # Images are the locally built v0.4.1 (built on titan from repo main
 # 9be4044; GHCR v0.4.1 was still building when this was deployed).
+# WARNING: these tags are single-arch (titan = arm64). Do NOT copy them
+# to gaia/sphinx (amd64) — the container will fail with `exec format
+# error`. Heterogeneous nodes must pull the GHCR multi-arch image
+# (ghcr.io/b1tzer/pool-agent:0.4.1); see pool-agent.live.yml.
 # To upgrade: rebuild from the repo and retag, then `up -d` again.
 #
 # Usage:

@@ -1,0 +1,44 @@
+# Standalone pool-agent deployment for a disk node (gaia / sphinx) — migrated 2026-12-17 from systemd to Docker.
+#
+# The repo's docker-compose.yml runs pool-agent as part of the single-machine
+# stack with a named volume; a remote disk node only needs this one service,
+# bind-mounting the live data dir /srv/pool and reusing the node's key file.
+#
+# Usage (on the node, as root):
+#   docker compose -f /root/pool-agent/docker-compose.yml -p pool-agent up -d
+#   docker compose -f /root/pool-agent/docker-compose.yml -p pool-agent logs -f
+#
+# Rollback to systemd (unit + binary kept, service only disabled):
+#   docker compose -f /root/pool-agent/docker-compose.yml -p pool-agent down
+#   systemctl enable --now pool-agent
+# (Data files are owned by uid 10001 for the container; the root-run systemd
+# service can still read/write them, so no chown-back is needed.)
+#
+# Permissions the container needs (set at migration time):
+#   chown -R 10001:10001 /srv/pool
+# /root/pool-agent.env stays 600 root (compose reads it on the host).
+
+services:
+  pool-agent:
+    # 用 GHCR 的多架构镜像（linux/amd64 + linux/arm64），不要用别的机器上
+    # 本地构建的镜像：`docker compose build` 只能编出本机架构，titan 是
+    # arm64、gaia/sphinx 是 amd64，拿错了容器会 `exec format error` 起不来
+    # （2026-12-17 gaia 迁移时就踩过这个坑，已回滚到 systemd）。
+    image: ghcr.io/b1tzer/pool-agent:0.4.1
+    container_name: freepool-pool-agent
+    restart: unless-stopped
+    ports:
+      - "3900:3900"
+    env_file:
+      - /root/pool-agent.env
+    environment:
+      # POOL_DIR in the env file is /srv/pool; inside the container it is /data.
+      POOL_DIR: /data
+    volumes:
+      - /srv/pool:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3900/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
