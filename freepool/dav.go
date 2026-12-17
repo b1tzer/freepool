@@ -666,6 +666,12 @@ func davError(w http.ResponseWriter, code int, msg string) {
 // prefix (default /dav) and /dav/ (see main.go). When DAV is
 // disabled it is a clean 404, like any unmapped path.
 func handleDav(w http.ResponseWriter, r *http.Request) {
+	// Never cacheable: files.xpro.wang sits behind Cloudflare, and a
+	// cached 302/206 would serve stale redirects or byte ranges.
+	// no-store also keeps Cloudflare from "fetching the full object"
+	// for a Range request (which would drop Range and turn the
+	// request into a plain GET -> 302 here).
+	w.Header().Set("Cache-Control", "no-store")
 	st := getSettings()
 	if !st.DavEnabled {
 		http.NotFound(w, r)
@@ -1266,6 +1272,10 @@ func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		davError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Advertise range support on the redirect itself: a CDN in front
+	// (Cloudflare) may otherwise fetch the full object for a Range
+	// request, dropping Range and landing here as a plain GET.
+	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Location", url)
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusFound)

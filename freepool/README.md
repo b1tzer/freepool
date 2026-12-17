@@ -131,7 +131,7 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 - **方法：** OPTIONS（`DAV: 1, 2`）、PROPFIND（Depth 0/1，infinity 按 `dav_max_depth` 截到 1）、GET、HEAD、PUT、DELETE、MKCOL、MOVE、COPY、LOCK、UNLOCK、PROPPATCH。所有变更写审计（`dav-put`、`dav-delete` 等）。
 - **上传——中转（默认，`dav_relay_uploads=true`）：** 请求体经 FreePool 流向后端，复用 intent → PUT → complete（HEAD 核对）流程。有 Content-Length 直接流式上传；chunked/无长度先落盘到 `<db 目录>/.dav-staging`（启动时清孤儿文件），再上传。单 PUT ≤ 5 GiB（`dav_max_upload_bytes`，超了 413），85% 停写线适用（507）。新建 201、覆盖 204（旧版进回收站）。PUT 不自动建中间文件夹，父目录不存在返回 409。
 - **上传——重定向（`dav_relay_uploads=false`）：** 建 intent（必须有 Content-Length，否则 411），返回 307 到预签名 PUT 地址。尽力而为：很多客户端（尤其 Finder）不会在 307 后重发正文。客户端若已直接 PUT 成功，下次访问时懒完成（HEAD 核对后发布）。
-- **GET：** 普通 GET 302 到预签名下载地址（同 `/api/download`）；Range GET 走服务器中转（重定向会丢 Range 头）。
+- **GET：** 普通 GET 302 到预签名下载地址（同 `/api/download`）；Range GET 走服务器中转（重定向会丢 Range 头）。所有 DAV 响应带 `Cache-Control: no-store`，302 还带 `Accept-Ranges: bytes`，否则前面的 CDN（Cloudflare）可能为 Range 请求拉取整个对象而不带 Range 头，导致 Range GET 变成 302（v0.6.1 修复）。
 - **存储来源（`dav_backend`）：** 为空 = 与网页上传一样的最佳适配；填后端名（`u3` / `gaia-disk` / `titan-disk` / `sphinx-disk`）则 WebDAV 上传只进该后端，保存时校验名字存在。
 - **MOVE** 只改元数据，跨后端也行。**COPY** 只限同一后端（否则 502）：U3 用 S3 CopyObject，pool-agent 用服务器中转流式复制——pool-agent 没有 CopyObject（它对 CopyObject 返回 200 但存一个空对象），所以复制完一定 HEAD 核对大小，不对就回退到中转复制。文件夹 COPY 递归。
 - **LOCK：** 独占写锁，只在内存里（重启丢失），超时取 `dav_lock_timeout_seconds`（默认 3600），带 `If` 头的 LOCK 是刷新，PROPFIND 带 `lockdiscovery`。没带 token 对锁定资源 PUT/DELETE/MOVE 返回 423。
