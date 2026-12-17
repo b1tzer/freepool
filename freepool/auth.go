@@ -462,7 +462,6 @@ func settingsResponse(st Settings) map[string]any {
 		"trash_retention_days": st.TrashRetentionDays,
 		"webdav": map[string]any{
 			"enabled":              st.DavEnabled,
-			"prefix":               st.DavPrefix,
 			"username":             st.DavUsername,
 			"has_password":         davHas,
 			"password_last4":       davLast,
@@ -633,9 +632,6 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	// the OAuth client secrets. A pinned backend must exist.
 	if dv, ok := data["webdav"].(map[string]any); ok {
 		st.DavEnabled = boolField(dv, "enabled", cur.DavEnabled)
-		if v, ok := dv["prefix"].(string); ok && strings.TrimSpace(v) != "" {
-			st.DavPrefix = normalizeDavPrefix(v)
-		}
 		if v, ok := dv["username"].(string); ok {
 			st.DavUsername = strings.TrimSpace(v)
 		}

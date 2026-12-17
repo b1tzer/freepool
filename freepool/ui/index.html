@@ -146,7 +146,7 @@
       <h3 style="margin:12px 0 6px;font-size:15px">WebDAV</h3>
       <p><label><input type="checkbox" id="setDavEnabled"> 启用 WebDAV</label>
       <span class="muted" id="setDavHas"></span></p>
-      <p>挂载路径 <input type="text" id="setDavPrefix" placeholder="/dav" autocomplete="off"> <span class="muted">（改路径需重启服务）</span></p>
+      <p>挂载地址 <span class="muted">固定为 /dav（https://files.xpro.wang/dav/）</span></p>
       <p><input type="text" id="setDavUsername" placeholder="用户名" autocomplete="off"></p>
       <p><input type="password" id="setDavPassword" placeholder="密码（已设置时留空不改）" autocomplete="off"></p>
       <p>存储来源 <select id="setDavBackend"></select> <span class="muted">（自动 = 与网页上传一样的最佳适配；指定后端则 WebDAV 上传只进该后端）</span></p>
@@ -513,7 +513,6 @@ async function loadSettings() {
   // WebDAV (v0.6.0).
   const dv = d.webdav || {};
   $("setDavEnabled").checked = !!dv.enabled;
-  $("setDavPrefix").value = dv.prefix || "/dav";
   $("setDavUsername").value = dv.username || "";
   $("setDavPassword").value = "";
   $("setDavHas").textContent = dv.has_password ? "密码已设置（… " + dv.password_last4 + "）" : "未设置密码";
@@ -541,7 +540,7 @@ async function loadSettings() {
   $("settingsMsg").textContent = "";
 }
 function davMountURL() {
-  return location.origin + ($("setDavPrefix").value.trim() || "/dav") + "/";
+  return location.origin + "/dav/";
 }
 function renderDavUsage() {
   const url = davMountURL();
@@ -570,7 +569,6 @@ async function saveSettings() {
     trash_retention_days: parseInt($("setTrashDays").value, 10),
     webdav: {
       enabled: $("setDavEnabled").checked,
-      prefix: $("setDavPrefix").value.trim(),
       username: $("setDavUsername").value.trim(),
       password: $("setDavPassword").value,
       backend: $("setDavBackend").value,
@@ -630,7 +628,7 @@ $("copyDavRcloneBtn").onclick = async () => {
     $("davCopyMsg").textContent = "已复制（pass 需自行填入，见注释）";
   } catch (e) { $("davCopyMsg").textContent = "复制失败：" + e.message; }
 };
-["setDavPrefix", "setDavUsername"].forEach(id => $(id).addEventListener("input", renderDavUsage));
+$("setDavUsername").addEventListener("input", renderDavUsage);
 $("ghLoginBtn").onclick = () => { window.location.href = "/auth/github"; };
 $("ggLoginBtn").onclick = () => { window.location.href = "/auth/google"; };
 $("uploadBtn").onclick = () => $("fileInput").click();
