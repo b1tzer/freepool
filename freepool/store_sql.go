@@ -97,6 +97,10 @@ func (d sqlDialect) ddl() []string {
 				INDEX idx_audit_ts (ts))`,
 			`CREATE TABLE IF NOT EXISTS settings(
 				key_name VARCHAR(255) PRIMARY KEY, value TEXT)`,
+			`CREATE TABLE IF NOT EXISTS dav_props(
+				owner_type VARCHAR(32), owner_id VARCHAR(64),
+				name VARCHAR(255), value TEXT,
+				PRIMARY KEY (owner_type, owner_id, name))`,
 		}
 	case dialectPostgres:
 		return []string{`
@@ -134,6 +138,9 @@ func (d sqlDialect) ddl() []string {
 				ON audit_log (ts)`,
 			`CREATE TABLE IF NOT EXISTS settings(
 				key_name TEXT PRIMARY KEY, value TEXT)`,
+			`CREATE TABLE IF NOT EXISTS dav_props(
+				owner_type TEXT, owner_id TEXT, name TEXT, value TEXT,
+				PRIMARY KEY (owner_type, owner_id, name))`,
 		}
 	default: // SQLite: original schema, unchanged.
 		return []string{`
@@ -161,6 +168,9 @@ func (d sqlDialect) ddl() []string {
 			CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 			CREATE TABLE IF NOT EXISTS settings(
 				key_name TEXT PRIMARY KEY, value TEXT);
+			CREATE TABLE IF NOT EXISTS dav_props(
+				owner_type TEXT, owner_id TEXT, name TEXT, value TEXT,
+				PRIMARY KEY (owner_type, owner_id, name));
 		`}
 	}
 }
@@ -1026,5 +1036,58 @@ func (s *sqlStore) SetSetting(key, value string) error {
 		stmt = "INSERT OR REPLACE INTO settings VALUES (?,?)"
 	}
 	_, err := s.db.Exec(s.dialect.q(stmt), key, value)
+	return err
+}
+
+// Dead properties for WebDAV (v0.6.0): one row per (owner, Clark
+// name). The table is created by ddl() on every open, so existing
+// databases gain it automatically. All writes name their columns
+// explicitly (see the v0.5.0 positional-INSERT lesson).
+func (s *sqlStore) SetProp(ownerType, ownerID, name, value string) error {
+	var stmt string
+	switch s.dialect {
+	case dialectMySQL:
+		stmt = "INSERT INTO dav_props (owner_type, owner_id, name, value) VALUES (?,?,?,?) " +
+			"ON DUPLICATE KEY UPDATE value=VALUES(value)"
+	case dialectPostgres:
+		stmt = "INSERT INTO dav_props (owner_type, owner_id, name, value) VALUES (?,?,?,?) " +
+			"ON CONFLICT (owner_type, owner_id, name) DO UPDATE SET value=EXCLUDED.value"
+	default:
+		stmt = "INSERT OR REPLACE INTO dav_props (owner_type, owner_id, name, value) VALUES (?,?,?,?)"
+	}
+	_, err := s.db.Exec(s.dialect.q(stmt), ownerType, ownerID, name, value)
+	return err
+}
+
+func (s *sqlStore) GetProps(ownerType, ownerID string) (map[string]string, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT name, value FROM dav_props WHERE owner_type=? AND owner_id=? ORDER BY name"),
+		ownerType, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name, value string
+		if err := rows.Scan(&name, &value); err != nil {
+			return nil, err
+		}
+		out[name] = value
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) DeleteProp(ownerType, ownerID, name string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"DELETE FROM dav_props WHERE owner_type=? AND owner_id=? AND name=?"),
+		ownerType, ownerID, name)
+	return err
+}
+
+func (s *sqlStore) DeletePropsFor(ownerType, ownerID string) error {
+	_, err := s.db.Exec(s.dialect.q(
+		"DELETE FROM dav_props WHERE owner_type=? AND owner_id=?"),
+		ownerType, ownerID)
 	return err
 }

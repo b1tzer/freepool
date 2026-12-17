@@ -657,54 +657,114 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
-	name := strField(data, "name")
-	size := intField(data, "size")
 	ctype := strField(data, "content_type")
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
-	sha := strField(data, "sha256")
+	intent, ierr := createUploadIntent(uploadIntentRequest{
+		Name: strField(data, "name"), FolderID: strField(data, "folder_id"),
+		Size: intField(data, "size"), ContentType: ctype, SHA256: strField(data, "sha256"),
+	})
+	if ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	if intent.Dedup {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"file_id": intent.FileID, "backend": intent.Backend, "bucket": intent.Bucket, "key": intent.Key,
+			"dedup": true, "howto": "already stored; no upload needed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"file_id": intent.FileID, "backend": intent.Backend, "bucket": intent.Bucket, "key": intent.Key,
+		"upload_url": intent.UploadURL, "expires_in": UploadExpires, "expires_at": intent.ExpiresAt,
+		"howto": "PUT the file bytes to upload_url with exactly the same Content-Type, then POST /api/complete within 15 minutes"})
+}
+
+// uploadIntentRequest describes one single-PUT intent creation.
+// The REST handler and the WebDAV relay upload share it.
+type uploadIntentRequest struct {
+	Name, FolderID string
+	Size           int64
+	ContentType    string
+	SHA256         string
+	// BackendName pins the placement to one backend ("" = best-fit).
+	BackendName string
+	// ServerEndpoint signs the presigned URL with the backend's
+	// server-side Endpoint instead of the client-facing endpoint:
+	// for FreePool itself as the PUT client (WebDAV relay), which
+	// cannot reach a client-facing address like its own Tailscale
+	// IP from inside the container.
+	ServerEndpoint bool
+	// LeaseSeconds overrides the 15-min intent lease (0 = default).
+	// WebDAV relay uses the 2-h multipart lease so a slow large
+	// upload cannot expire mid-stream.
+	LeaseSeconds int64
+}
+
+type uploadIntent struct {
+	FileID, Backend, Bucket, Key, UploadURL string
+	ExpiresAt                               int64
+	Dedup                                   bool
+}
+
+// intentError carries the HTTP status the REST handler reports for
+// an intent/complete failure. WebDAV maps 500s to 502.
+type intentError struct {
+	status int
+	msg    string
+}
+
+func (e *intentError) Error() string { return e.msg }
+
+// createUploadIntent runs the shared single-PUT intent flow:
+// folder resolution, size checks, dedup (when SHA256 is given),
+// backend placement, presigned URL, the initiated row, audit.
+func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 	// Folder target: folder_id wins; a legacy name with "/" is split
 	// and the folders auto-created. The stored name is the basename.
-	folderID, basename, err := resolveUploadTarget(name, strField(data, "folder_id"))
+	folderID, basename, err := resolveUploadTarget(req.Name, req.FolderID)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, &intentError{http.StatusBadRequest, err.Error()}
 	}
-	if size <= 0 {
-		writeErr(w, http.StatusBadRequest, "size required")
-		return
+	if req.Size <= 0 {
+		return nil, &intentError{http.StatusBadRequest, "size required"}
 	}
-	if size > MaxSinglePut {
-		writeErr(w, http.StatusBadRequest, "over 5 GiB single-PUT limit; use multipart")
-		return
+	if req.Size > MaxSinglePut {
+		return nil, &intentError{http.StatusBadRequest, "over 5 GiB single-PUT limit; use multipart"}
 	}
 	// Dedup by content hash: same bytes already stored -> reference it
 	// instead of uploading (and charging) a second copy.
-	if sha != "" {
-		if dup, err := store.FileByHash(sha, size); err == nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"file_id": dup.ID, "backend": dup.Backend, "bucket": dup.Bucket, "key": dup.ObjKey,
-				"dedup": true, "howto": "already stored; no upload needed"})
-			return
+	if req.SHA256 != "" {
+		if dup, err := store.FileByHash(req.SHA256, req.Size); err == nil {
+			return &uploadIntent{FileID: dup.ID, Backend: dup.Backend, Bucket: dup.Bucket, Key: dup.ObjKey, Dedup: true}, nil
 		} else if !errors.Is(err, ErrNotFound) {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, &intentError{http.StatusInternalServerError, err.Error()}
 		}
 	}
-	b, err := pickBackend(store, size)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if b == nil {
-		writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
-		return
+	var b *Backend
+	if req.BackendName != "" {
+		b, err = store.BackendByName(req.BackendName)
+		if err != nil {
+			return nil, &intentError{http.StatusInternalServerError, err.Error()}
+		}
+		if free, err := effectiveFree(store, *b); err != nil {
+			return nil, &intentError{http.StatusInternalServerError, err.Error()}
+		} else if free < req.Size {
+			return nil, &intentError{507, fmt.Sprintf("backend %s has no room (%.0f%% write-stop)", b.Name, writeStopFraction()*100)}
+		}
+	} else {
+		b, err = pickBackend(store, req.Size)
+		if err != nil {
+			return nil, &intentError{http.StatusInternalServerError, err.Error()}
+		}
+		if b == nil {
+			return nil, &intentError{507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100)}
+		}
 	}
 	ak, sk := backendCreds(b.Name)
 	if ak == "" {
-		writeErr(w, http.StatusInternalServerError, "no credentials for "+b.Name)
-		return
+		return nil, &intentError{http.StatusInternalServerError, "no credentials for " + b.Name}
 	}
 	fid := randomID()
 	// Flat object key (v0.5.0): the file id itself, independent of
@@ -712,24 +772,28 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	// it, and the old single-PUT vs multipart key-encoding split
 	// (one %2F-encoded the name, the other used it raw) is gone.
 	key := fid
-	url := presignURL(ak, sk, "PUT", b.clientEndpoint(), s3URI(b.Bucket, key), b.Region, UploadExpires, ctype, nil)
+	endpoint := b.clientEndpoint()
+	if req.ServerEndpoint {
+		endpoint = b.Endpoint
+	}
+	lease := int64(UploadExpires)
+	if req.LeaseSeconds > 0 {
+		lease = req.LeaseSeconds
+	}
+	url := presignURL(ak, sk, "PUT", endpoint, s3URI(b.Bucket, key), b.Region, int(lease), req.ContentType, nil)
 	now := time.Now().Unix()
-	expires := now + UploadExpires
+	expires := now + lease
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
-		ID: fid, Name: basename, FolderID: folderID, Size: size, SHA256: sha, ContentType: ctype,
+		ID: fid, Name: basename, FolderID: folderID, Size: req.Size, SHA256: req.SHA256, ContentType: req.ContentType,
 		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "initiated",
 		CreatedAt: now, Version: 1,
 	}, ExpiresAt: &expires}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, &intentError{http.StatusInternalServerError, err.Error()}
 	}
 	recordAudit(AuditEntry{Action: "upload-intent", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
-		Detail: fmt.Sprintf(`{"size":%d}`, size)})
-	writeJSON(w, http.StatusOK, map[string]any{
-		"file_id": fid, "backend": b.Name, "bucket": b.Bucket, "key": key,
-		"upload_url": url, "expires_in": UploadExpires, "expires_at": now + UploadExpires,
-		"howto": "PUT the file bytes to upload_url with exactly the same Content-Type, then POST /api/complete within 15 minutes"})
+		Detail: fmt.Sprintf(`{"size":%d}`, req.Size)})
+	return &uploadIntent{FileID: fid, Backend: b.Name, Bucket: b.Bucket, Key: key, UploadURL: url, ExpiresAt: expires}, nil
 }
 
 func handleComplete(w http.ResponseWriter, r *http.Request) {
@@ -742,66 +806,74 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := strField(data, "file_id")
-	f, err := store.GetFile(fid)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "file not found")
+	already, ierr := completeUpload(fid)
+	if ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
 		return
 	}
-	if f.Status == "completed" {
+	if already {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "already_completed": true})
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+}
+
+// completeUpload runs the shared /api/complete flow for one file:
+// expiry check (expiring the row), HEAD verification of size when
+// enabled, the conditional CompleteFile write, audit. It returns
+// alreadyCompleted=true when the file was already completed. The
+// WebDAV relay upload and the server-side copy use it too, so the
+// publish path is one piece of code everywhere.
+func completeUpload(fid string) (bool, *intentError) {
+	f, err := store.GetFile(fid)
+	if err != nil {
+		return false, &intentError{http.StatusNotFound, "file not found"}
+	}
+	if f.Status == "completed" {
+		return true, nil
+	}
 	if f.ExpiresAt != nil && *f.ExpiresAt < time.Now().Unix() {
 		store.ExpireFile(fid)
-		writeErr(w, http.StatusGone, "intent expired; request a new upload-intent")
-		return
+		return false, &intentError{http.StatusGone, "intent expired; request a new upload-intent"}
 	}
 	if verifyOnCompleteEnabled() {
 		b, err := store.BackendByName(f.Backend)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+			return false, &intentError{http.StatusInternalServerError, err.Error()}
 		}
 		ak, sk := backendCreds(f.Backend)
 		code, headers, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(f.Bucket, f.ObjKey), "", b.Region, nil, "")
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, err.Error())
-			return
+			return false, &intentError{http.StatusBadGateway, err.Error()}
 		}
 		if code != 200 {
-			writeErr(w, http.StatusBadGateway, fmt.Sprintf("object not found on %s (HEAD %d); upload may have failed or not finished", f.Backend, code))
-			return
+			return false, &intentError{http.StatusBadGateway, fmt.Sprintf("object not found on %s (HEAD %d); upload may have failed or not finished", f.Backend, code)}
 		}
 		// Size must match the intent; a partial upload must not publish.
 		if cl := headers.Get("Content-Length"); cl != "" {
 			if n, _ := strconv.ParseInt(cl, 10, 64); n != f.Size {
-				writeErr(w, http.StatusBadGateway, fmt.Sprintf("size mismatch: intent %d bytes, remote %d bytes", f.Size, n))
-				return
+				return false, &intentError{http.StatusBadGateway, fmt.Sprintf("size mismatch: intent %d bytes, remote %d bytes", f.Size, n)}
 			}
 		}
 	}
 	applied, err := store.CompleteFile(fid)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return false, &intentError{http.StatusInternalServerError, err.Error()}
 	}
 	if !applied {
 		// Lost a race: re-read and report the real state.
 		f2, err := store.GetFile(fid)
 		if err != nil {
-			writeErr(w, http.StatusNotFound, "file not found")
-			return
+			return false, &intentError{http.StatusNotFound, "file not found"}
 		}
 		if f2.Status == "completed" {
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "already_completed": true})
-			return
+			return true, nil
 		}
-		writeErr(w, http.StatusConflict, "file is "+f2.Status+", cannot complete")
-		return
+		return false, &intentError{http.StatusConflict, "file is " + f2.Status + ", cannot complete"}
 	}
 	recordAudit(AuditEntry{Action: "complete", FileID: fid, Name: displayName(f.FileRow),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+	return false, nil
 }
 
 func handleMultipartStart(w http.ResponseWriter, r *http.Request) {

@@ -449,6 +449,7 @@ type providerSettingsOut struct {
 func settingsResponse(st Settings) map[string]any {
 	ghHas, ghLast := maskSecret(st.GitHubClientSecret)
 	gHas, gLast := maskSecret(st.GoogleClientSecret)
+	davHas, davLast := maskSecret(st.DavPassword)
 	return map[string]any{
 		"github": providerSettingsOut{Enabled: st.GitHubEnabled, ClientID: st.GitHubClientID, HasSecret: ghHas, SecretLast: ghLast},
 		"google": providerSettingsOut{Enabled: st.GoogleEnabled, ClientID: st.GoogleClientID, HasSecret: gHas, SecretLast: gLast},
@@ -459,6 +460,18 @@ func settingsResponse(st Settings) map[string]any {
 		"verify_on_complete":   st.VerifyOnComplete,
 		"write_stop_fraction":  st.WriteStopFraction,
 		"trash_retention_days": st.TrashRetentionDays,
+		"webdav": map[string]any{
+			"enabled":              st.DavEnabled,
+			"prefix":               st.DavPrefix,
+			"username":             st.DavUsername,
+			"has_password":         davHas,
+			"password_last4":       davLast,
+			"backend":              st.DavBackend,
+			"relay_uploads":        st.DavRelayUploads,
+			"max_upload_bytes":     st.DavMaxUploadBytes,
+			"lock_timeout_seconds": st.DavLockTimeoutSecond,
+			"max_depth":            st.DavMaxDepth,
+		},
 	}
 }
 
@@ -518,6 +531,21 @@ func intFieldOr(m map[string]any, key string, def int) (int, error) {
 		return n, nil
 	}
 	return 0, fmt.Errorf("%s must be an integer", key)
+}
+
+// int64Field parses a JSON number (or a numeric string) as int64.
+func int64Field(v any, def int64) (int64, error) {
+	switch t := v.(type) {
+	case float64:
+		return int64(t), nil
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("must be an integer: %q", t)
+		}
+		return n, nil
+	}
+	return 0, fmt.Errorf("must be an integer")
 }
 
 func strListField(m map[string]any, key string, def []string) []string {
@@ -601,6 +629,50 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.TrashRetentionDays = days
+	// WebDAV (v0.6.0). A blank password keeps the stored one, like
+	// the OAuth client secrets. A pinned backend must exist.
+	if dv, ok := data["webdav"].(map[string]any); ok {
+		st.DavEnabled = boolField(dv, "enabled", cur.DavEnabled)
+		if v, ok := dv["prefix"].(string); ok && strings.TrimSpace(v) != "" {
+			st.DavPrefix = normalizeDavPrefix(v)
+		}
+		if v, ok := dv["username"].(string); ok {
+			st.DavUsername = strings.TrimSpace(v)
+		}
+		if v, ok := dv["password"].(string); ok && v != "" {
+			st.DavPassword = v
+		}
+		if v, ok := dv["backend"].(string); ok {
+			st.DavBackend = strings.TrimSpace(v)
+		}
+		st.DavRelayUploads = boolField(dv, "relay_uploads", cur.DavRelayUploads)
+		if v, ok := dv["max_upload_bytes"]; ok {
+			n, err := int64Field(v, cur.DavMaxUploadBytes)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			st.DavMaxUploadBytes = n
+		}
+		if n, err := intFieldOr(dv, "lock_timeout_seconds", cur.DavLockTimeoutSecond); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		} else {
+			st.DavLockTimeoutSecond = n
+		}
+		if n, err := intFieldOr(dv, "max_depth", cur.DavMaxDepth); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		} else {
+			st.DavMaxDepth = n
+		}
+	}
+	if st.DavBackend != "" {
+		if _, err := store.BackendByName(st.DavBackend); err != nil {
+			writeErr(w, http.StatusBadRequest, "dav backend not found: "+st.DavBackend)
+			return
+		}
+	}
 
 	changed, err := saveSettings(store, st)
 	if err != nil {

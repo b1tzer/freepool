@@ -456,6 +456,57 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("DavProps", func(t *testing.T) {
+		s := newStore(t)
+		// Empty at first; set + overwrite + independent owners.
+		if props, err := s.GetProps("file", "c12-f1"); err != nil || len(props) != 0 {
+			t.Fatalf("empty props: %v err %v", props, err)
+		}
+		if err := s.SetProp("file", "c12-f1", "{urn:x}color", "red"); err != nil {
+			t.Fatalf("SetProp: %v", err)
+		}
+		if err := s.SetProp("file", "c12-f1", "{DAV:}displayname", "pretty"); err != nil {
+			t.Fatalf("SetProp: %v", err)
+		}
+		if err := s.SetProp("folder", "c12-dir", "{urn:x}color", "blue"); err != nil {
+			t.Fatalf("SetProp folder: %v", err)
+		}
+		props, err := s.GetProps("file", "c12-f1")
+		if err != nil || len(props) != 2 || props["{urn:x}color"] != "red" || props["{DAV:}displayname"] != "pretty" {
+			t.Fatalf("GetProps: %v err %v", props, err)
+		}
+		if props, err := s.GetProps("folder", "c12-dir"); err != nil || len(props) != 1 || props["{urn:x}color"] != "blue" {
+			t.Fatalf("folder props leaked into file props: %v err %v", props, err)
+		}
+		// Overwrite one value; the other survives.
+		if err := s.SetProp("file", "c12-f1", "{urn:x}color", "green"); err != nil {
+			t.Fatalf("SetProp overwrite: %v", err)
+		}
+		if props, _ := s.GetProps("file", "c12-f1"); props["{urn:x}color"] != "green" || props["{DAV:}displayname"] != "pretty" {
+			t.Fatalf("overwrite: %v", props)
+		}
+		// Delete one prop; deleting a missing prop is a no-op.
+		if err := s.DeleteProp("file", "c12-f1", "{DAV:}displayname"); err != nil {
+			t.Fatalf("DeleteProp: %v", err)
+		}
+		if err := s.DeleteProp("file", "c12-f1", "{urn:x}nope"); err != nil {
+			t.Fatalf("DeleteProp missing: %v", err)
+		}
+		if props, _ := s.GetProps("file", "c12-f1"); len(props) != 1 || props["{urn:x}color"] != "green" {
+			t.Fatalf("after delete: %v", props)
+		}
+		// DeletePropsFor clears the whole owner, nothing else.
+		if err := s.DeletePropsFor("file", "c12-f1"); err != nil {
+			t.Fatalf("DeletePropsFor: %v", err)
+		}
+		if props, _ := s.GetProps("file", "c12-f1"); len(props) != 0 {
+			t.Fatalf("after DeletePropsFor: %v", props)
+		}
+		if props, _ := s.GetProps("folder", "c12-dir"); len(props) != 1 {
+			t.Fatalf("DeletePropsFor hit another owner: %v", props)
+		}
+	})
+
 	t.Run("Folders", func(t *testing.T) {
 		s := newStore(t)
 		saveBackends(t, s, Backend{Name: "c11", Endpoint: "https://c11.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})

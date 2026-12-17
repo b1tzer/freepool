@@ -35,6 +35,18 @@ const (
 	keyVerifyOnComplete   = "verify_on_complete"
 	keyWriteStopFraction  = "write_stop_fraction"
 	keyTrashRetentionDays = "trash_retention_days"
+	// WebDAV (v0.6.0). The password is stored encrypted, like the
+	// OAuth client secrets; the prefix needs a restart to take
+	// effect (routes are registered at startup).
+	keyDavEnabled           = "dav.enabled"
+	keyDavPrefix            = "dav.prefix"
+	keyDavUsername          = "dav.username"
+	keyDavPassword          = "dav.password"
+	keyDavBackend           = "dav.backend"
+	keyDavRelayUploads      = "dav.relay_uploads"
+	keyDavMaxUploadBytes    = "dav.max_upload_bytes"
+	keyDavLockTimeoutSecond = "dav.lock_timeout_seconds"
+	keyDavMaxDepth          = "dav.max_depth"
 )
 
 // Defaults: the values a fresh install behaves with before anything
@@ -44,6 +56,12 @@ const (
 	defaultTrashRetentionDays = 7
 	defaultAllowGitHub        = "b1tzer"
 	defaultAllowGoogle        = "wk983843@gmail.com"
+	// WebDAV defaults (v0.6.0): off until enabled in Settings.
+	defaultDavPrefix            = "/dav"
+	defaultDavUsername          = "dav"
+	defaultDavMaxUploadBytes    = 5 * 1024 * 1024 * 1024 // 5 GiB, like the browser single-PUT limit
+	defaultDavLockTimeoutSecond = 3600
+	defaultDavMaxDepth          = 1
 )
 
 type Settings struct {
@@ -58,15 +76,33 @@ type Settings struct {
 	VerifyOnComplete   bool
 	WriteStopFraction  float64
 	TrashRetentionDays int
+	// WebDAV (v0.6.0). DavPassword is decrypted; never serialized
+	// to an API response. DavBackend "" means best-fit placement
+	// like the REST API; a backend name pins WebDAV uploads to it.
+	DavEnabled           bool
+	DavPrefix            string
+	DavUsername          string
+	DavPassword          string
+	DavBackend           string
+	DavRelayUploads      bool
+	DavMaxUploadBytes    int64
+	DavLockTimeoutSecond int
+	DavMaxDepth          int
 }
 
 func defaultSettings() Settings {
 	return Settings{
-		AllowGitHub:        []string{defaultAllowGitHub},
-		AllowGoogle:        []string{defaultAllowGoogle},
-		VerifyOnComplete:   true,
-		WriteStopFraction:  defaultWriteStopFraction,
-		TrashRetentionDays: defaultTrashRetentionDays,
+		AllowGitHub:          []string{defaultAllowGitHub},
+		AllowGoogle:          []string{defaultAllowGoogle},
+		VerifyOnComplete:     true,
+		WriteStopFraction:    defaultWriteStopFraction,
+		TrashRetentionDays:   defaultTrashRetentionDays,
+		DavPrefix:            defaultDavPrefix,
+		DavUsername:          defaultDavUsername,
+		DavRelayUploads:      true,
+		DavMaxUploadBytes:    defaultDavMaxUploadBytes,
+		DavLockTimeoutSecond: defaultDavLockTimeoutSecond,
+		DavMaxDepth:          defaultDavMaxDepth,
 	}
 }
 
@@ -241,7 +277,100 @@ func loadSettings(s Store) (Settings, error) {
 		}
 		out.TrashRetentionDays = d
 	}
+	// WebDAV (v0.6.0). A stored prefix that would collide with the
+	// API/OAuth routes fails startup loudly instead of silently
+	// shadowing them.
+	enabled, err = getSettingOr(s, keyDavEnabled, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	out.DavEnabled = enabled == "1"
+	if out.DavPrefix, err = getSettingOr(s, keyDavPrefix, defaultDavPrefix); err != nil {
+		return Settings{}, err
+	}
+	out.DavPrefix = normalizeDavPrefix(out.DavPrefix)
+	if err := validateDavPrefix(out.DavPrefix); err != nil {
+		return Settings{}, fmt.Errorf("stored %s=%q: %v", keyDavPrefix, out.DavPrefix, err)
+	}
+	if out.DavUsername, err = getSettingOr(s, keyDavUsername, defaultDavUsername); err != nil {
+		return Settings{}, err
+	}
+	davSecret, err := getSettingOr(s, keyDavPassword, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	if out.DavPassword, err = decryptSecret(davSecret); err != nil {
+		return Settings{}, fmt.Errorf("decrypt dav password: %v", err)
+	}
+	if out.DavBackend, err = getSettingOr(s, keyDavBackend, ""); err != nil {
+		return Settings{}, err
+	}
+	relay, err := getSettingOr(s, keyDavRelayUploads, "1")
+	if err != nil {
+		return Settings{}, err
+	}
+	out.DavRelayUploads = relay != "0"
+	maxUpStr, err := getSettingOr(s, keyDavMaxUploadBytes, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	if maxUpStr != "" {
+		n, err := strconv.ParseInt(maxUpStr, 10, 64)
+		if err != nil || n < 1<<20 || n > 5<<30 {
+			return Settings{}, fmt.Errorf("stored %s=%q is out of range 1MiB-5GiB", keyDavMaxUploadBytes, maxUpStr)
+		}
+		out.DavMaxUploadBytes = n
+	}
+	lockStr, err := getSettingOr(s, keyDavLockTimeoutSecond, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	if lockStr != "" {
+		n, err := strconv.Atoi(lockStr)
+		if err != nil || n < 60 || n > 86400 {
+			return Settings{}, fmt.Errorf("stored %s=%q is out of range 60-86400", keyDavLockTimeoutSecond, lockStr)
+		}
+		out.DavLockTimeoutSecond = n
+	}
+	depthStr, err := getSettingOr(s, keyDavMaxDepth, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	if depthStr != "" {
+		n, err := strconv.Atoi(depthStr)
+		if err != nil || (n != 0 && n != 1) {
+			return Settings{}, fmt.Errorf("stored %s=%q must be 0 or 1", keyDavMaxDepth, depthStr)
+		}
+		out.DavMaxDepth = n
+	}
 	return out, nil
+}
+
+// normalizeDavPrefix trims a trailing slash (except the root, which
+// is rejected by validation) so "/dav/" and "/dav" behave the same.
+func normalizeDavPrefix(p string) string {
+	p = strings.TrimSpace(p)
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
+}
+
+// validateDavPrefix rejects prefixes that would collide with the
+// REST API (/api/*), the OAuth routes (/auth/*), or the UI root
+// itself. The mount path is a plain path prefix, no wildcards.
+func validateDavPrefix(p string) error {
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("dav prefix must start with /")
+	}
+	if p == "/" || p == "/api" || strings.HasPrefix(p, "/api/") ||
+		p == "/auth" || strings.HasPrefix(p, "/auth/") {
+		return fmt.Errorf("dav prefix %q collides with a built-in route", p)
+	}
+	if strings.Contains(p, "//") || strings.ContainsAny(p, " \t\r\n") {
+		return fmt.Errorf("dav prefix %q contains spaces or //", p)
+	}
+	return nil
 }
 
 // initSettings loads the settings from the store into the cache.
@@ -282,6 +411,28 @@ func validateSettings(st Settings) error {
 		if !strings.Contains(entry, "@") || strings.ContainsAny(entry, " \t\r\n") {
 			return fmt.Errorf("google allowlist entry must be an email: %q", entry)
 		}
+	}
+	// WebDAV (v0.6.0).
+	if err := validateDavPrefix(normalizeDavPrefix(st.DavPrefix)); err != nil {
+		return err
+	}
+	if strings.ContainsAny(st.DavUsername, " \t\r\n") || len(st.DavUsername) > 100 {
+		return fmt.Errorf("dav username looks invalid: %q", st.DavUsername)
+	}
+	if st.DavEnabled && (st.DavUsername == "" || st.DavPassword == "") {
+		return fmt.Errorf("dav is enabled but username/password are not set")
+	}
+	if strings.ContainsAny(st.DavBackend, " \t\r\n") {
+		return fmt.Errorf("dav backend looks invalid: %q", st.DavBackend)
+	}
+	if st.DavMaxUploadBytes < 1<<20 || st.DavMaxUploadBytes > 5<<30 {
+		return fmt.Errorf("dav max_upload_bytes must be 1MiB-5GiB")
+	}
+	if st.DavLockTimeoutSecond < 60 || st.DavLockTimeoutSecond > 86400 {
+		return fmt.Errorf("dav lock_timeout_seconds must be 60-86400")
+	}
+	if st.DavMaxDepth != 0 && st.DavMaxDepth != 1 {
+		return fmt.Errorf("dav max_depth must be 0 or 1")
 	}
 	return nil
 }
@@ -352,6 +503,40 @@ func saveSettings(s Store, st Settings) ([]string, error) {
 	if err := set(keyTrashRetentionDays, strconv.Itoa(st.TrashRetentionDays)); err != nil {
 		return nil, err
 	}
+	// WebDAV (v0.6.0). The password is stored encrypted, like the
+	// OAuth secrets; the caller passes the stored password through
+	// when the UI left the field blank.
+	if err := set(keyDavEnabled, boolStr(st.DavEnabled)); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavPrefix, normalizeDavPrefix(st.DavPrefix)); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavUsername, st.DavUsername); err != nil {
+		return nil, err
+	}
+	enc, err = encryptSecret(st.DavPassword)
+	if err != nil {
+		return nil, err
+	}
+	if err := set(keyDavPassword, enc); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavBackend, st.DavBackend); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavRelayUploads, boolStr(st.DavRelayUploads)); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavMaxUploadBytes, strconv.FormatInt(st.DavMaxUploadBytes, 10)); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavLockTimeoutSecond, strconv.Itoa(st.DavLockTimeoutSecond)); err != nil {
+		return nil, err
+	}
+	if err := set(keyDavMaxDepth, strconv.Itoa(st.DavMaxDepth)); err != nil {
+		return nil, err
+	}
 	fresh, err := loadSettings(s)
 	if err != nil {
 		return nil, err
@@ -388,6 +573,15 @@ func diffSettings(s Store, st Settings) ([]string, error) {
 	add(keyVerifyOnComplete, cur.VerifyOnComplete != st.VerifyOnComplete)
 	add(keyWriteStopFraction, cur.WriteStopFraction != st.WriteStopFraction)
 	add(keyTrashRetentionDays, cur.TrashRetentionDays != st.TrashRetentionDays)
+	add(keyDavEnabled, cur.DavEnabled != st.DavEnabled)
+	add(keyDavPrefix, normalizeDavPrefix(cur.DavPrefix) != normalizeDavPrefix(st.DavPrefix))
+	add(keyDavUsername, cur.DavUsername != st.DavUsername)
+	add(keyDavPassword, cur.DavPassword != st.DavPassword)
+	add(keyDavBackend, cur.DavBackend != st.DavBackend)
+	add(keyDavRelayUploads, cur.DavRelayUploads != st.DavRelayUploads)
+	add(keyDavMaxUploadBytes, cur.DavMaxUploadBytes != st.DavMaxUploadBytes)
+	add(keyDavLockTimeoutSecond, cur.DavLockTimeoutSecond != st.DavLockTimeoutSecond)
+	add(keyDavMaxDepth, cur.DavMaxDepth != st.DavMaxDepth)
 	return changed, nil
 }
 
