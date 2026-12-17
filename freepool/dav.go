@@ -1,8 +1,8 @@
 // WebDAV (v0.6.0) — native DAV mount inside the freepool binary,
 // sharing the store, audit system and settings with the REST API.
 //
-// Mounted at the configured prefix (default /dav) on the existing
-// host, e.g. https://files.xpro.wang/dav/. No new subdomain.
+// Mounted at the fixed path /dav (v0.6.2: not user-configurable)
+// on the existing host, e.g. https://files.xpro.wang/dav/. No new subdomain.
 //
 // Design notes (see MVP-DESIGN.md for the full spec):
 //   - Folders are metadata entities (v0.5.0); DAV paths resolve
@@ -662,22 +662,26 @@ func davError(w http.ResponseWriter, code int, msg string) {
 	fmt.Fprint(w, msg)
 }
 
-// handleDav is the WebDAV entry point, mounted at the configured
-// prefix (default /dav) and /dav/ (see main.go). When DAV is
-// disabled it is a clean 404, like any unmapped path.
+// davPrefix is the fixed WebDAV mount path (v0.6.2): /dav, not
+// user-configurable. The mount is a plain URL prefix under the
+// existing host; /dav/ is the WebDAV root.
+const davPrefix = "/dav"
+
+// handleDav is the WebDAV entry point, mounted at /dav and /dav/
+// (see main.go). When DAV is disabled it is a clean 404, like any
+// unmapped path.
 func handleDav(w http.ResponseWriter, r *http.Request) {
-	// Never cacheable: files.xpro.wang sits behind Cloudflare, and a
-	// cached 302/206 would serve stale redirects or byte ranges.
-	// no-store also keeps Cloudflare from "fetching the full object"
-	// for a Range request (which would drop Range and turn the
-	// request into a plain GET -> 302 here).
+	// Never cacheable: a cached 302/206 would serve stale redirects
+	// or byte ranges, and an intermediate cache that "fetches the
+	// full object" for a Range request would drop Range and turn
+	// the request into a plain GET -> 302 here.
 	w.Header().Set("Cache-Control", "no-store")
 	st := getSettings()
 	if !st.DavEnabled {
 		http.NotFound(w, r)
 		return
 	}
-	prefix := st.DavPrefix
+	prefix := davPrefix
 	escaped := r.URL.EscapedPath()
 	if !strings.HasPrefix(escaped, prefix) {
 		http.NotFound(w, r)
@@ -1202,7 +1206,7 @@ func davHandlePropfind(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` +
 		`<D:multistatus xmlns:D="DAV:">`)
-	b.WriteString(davResponse(st.DavPrefix, t, st, mode, requested))
+	b.WriteString(davResponse(davPrefix, t, st, mode, requested))
 	if depth >= 1 && !t.isFile {
 		children, err := davChildren(t)
 		if err != nil {
@@ -1210,7 +1214,7 @@ func davHandlePropfind(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 			return
 		}
 		for _, c := range children {
-			b.WriteString(davResponse(st.DavPrefix, c, st, mode, requested))
+			b.WriteString(davResponse(davPrefix, c, st, mode, requested))
 		}
 	}
 	b.WriteString(`</D:multistatus>`)
@@ -1753,10 +1757,10 @@ func davParseDestination(r *http.Request, st Settings) ([]string, error) {
 	if u.Host != "" && u.Host != r.Host {
 		return nil, fmt.Errorf("cross-host destination")
 	}
-	if !strings.HasPrefix(u.EscapedPath(), st.DavPrefix) {
+	if !strings.HasPrefix(u.EscapedPath(), davPrefix) {
 		return nil, fmt.Errorf("destination is outside the WebDAV tree")
 	}
-	rest := strings.TrimPrefix(u.EscapedPath(), st.DavPrefix)
+	rest := strings.TrimPrefix(u.EscapedPath(), davPrefix)
 	p, err := davParsePath(rest)
 	if err != nil {
 		return nil, err
@@ -2316,7 +2320,7 @@ func davHandleProppatch(w http.ResponseWriter, r *http.Request, p davParsedPath,
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` +
 		`<D:multistatus xmlns:D="DAV:">` +
-		`<D:response><D:href>` + xmlEscape(davHref(st.DavPrefix, davPathSegments(t))) + `</D:href>`)
+		`<D:response><D:href>` + xmlEscape(davHref(davPrefix, davPathSegments(t))) + `</D:href>`)
 	nsIndex := map[string]string{}
 	nsCounter := 0
 	for _, status := range order {

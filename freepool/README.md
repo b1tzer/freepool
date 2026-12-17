@@ -125,7 +125,7 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## WebDAV（v0.6.0，原生挂载）
 
-挂在 freepool 二进制内部（`dav.go`），与 REST API 共用 store、审计和设置，默认路径 `/dav`，挂在现有域名上：`https://files.xpro.wang/dav/`（没有单独子域名）。设置页 WebDAV 区开关，默认关；改挂载路径需重启，开关即时生效。
+挂在 freepool 二进制内部（`dav.go`），与 REST API 共用 store、审计和设置，挂载路径固定为 `/dav`（v0.6.2 起不可改），挂在现有域名上：`https://files.xpro.wang/dav/`（没有单独子域名）。设置页 WebDAV 区开关，默认关；开关即时生效。
 
 - **认证：** HTTP Basic（设置里的用户名/密码，密码 AES-GCM 加密存储，界面掩码、留空不改），Bearer token 和 OAuth session cookie 也可。未授权返回 401 + Basic challenge。
 - **方法：** OPTIONS（`DAV: 1, 2`）、PROPFIND（Depth 0/1，infinity 按 `dav_max_depth` 截到 1）、GET、HEAD、PUT、DELETE、MKCOL、MOVE、COPY、LOCK、UNLOCK、PROPPATCH。所有变更写审计（`dav-put`、`dav-delete` 等）。

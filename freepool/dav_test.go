@@ -153,7 +153,6 @@ func setupDavTest(t *testing.T) (Store, *fakeS3) {
 	st.DavEnabled = true
 	st.DavUsername = "dav"
 	st.DavPassword = "secret"
-	st.DavPrefix = "/dav"
 	st.DavRelayUploads = true
 	st.DavMaxUploadBytes = 5 << 30
 	st.DavLockTimeoutSecond = 3600
@@ -684,16 +683,11 @@ func TestDavSettingsValidation(t *testing.T) {
 	st := defaultSettings()
 	st.DavEnabled = true
 	st.DavUsername = "dav"
-	st.DavPassword = "secret"
-	st.DavPrefix = "/api"
-	if err := validateSettings(st); err == nil {
-		t.Fatal("prefix /api should be rejected")
-	}
-	st.DavPrefix = "/dav"
 	st.DavPassword = ""
 	if err := validateSettings(st); err == nil {
 		t.Fatal("enabled DAV without a password should be rejected")
 	}
+	st.DavPassword = "secret"
 	st.DavPassword = "secret"
 	st.DavMaxUploadBytes = 0
 	if err := validateSettings(st); err == nil {
@@ -728,7 +722,7 @@ func TestDavSettingsAPI(t *testing.T) {
 		t.Fatalf("initSettings: %v", err)
 	}
 	// Save a WebDAV block through the settings API.
-	body := `{"webdav":{"enabled":true,"prefix":"/dav","username":"dav","password":"s3cr3t","backend":"fake","relay_uploads":true,"max_upload_bytes":1073741824,"lock_timeout_seconds":600,"max_depth":1}}`
+	body := `{"webdav":{"enabled":true,"username":"dav","password":"s3cr3t","backend":"fake","relay_uploads":true,"max_upload_bytes":1073741824,"lock_timeout_seconds":600,"max_depth":1}}`
 	rec := doRequest(t, handleSettings, "POST", "/api/settings", body, bearerHeaders())
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST settings: got %d: %s", rec.Code, rec.Body.String())

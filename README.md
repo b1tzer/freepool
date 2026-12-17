@@ -340,12 +340,12 @@ created with (never re-keyed).
 
 ## WebDAV (v0.6.0, native)
 
-Mounted inside the freepool binary at a configurable prefix
-(default `/dav`) on the existing host — `https://files.xpro.wang/dav/`,
-no separate subdomain. Enable it in the Settings tab (WebDAV section)
-or via `POST /api/settings` (`webdav.enabled`); it ships disabled.
-Changing the mount prefix needs a restart (routes are registered at
-startup); toggling it on/off takes effect immediately.
+Mounted inside the freepool binary at the fixed path `/dav`
+(not user-configurable since v0.6.2) on the existing host —
+`https://files.xpro.wang/dav/`, no separate subdomain. Enable it in
+the Settings tab (WebDAV section) or via `POST /api/settings`
+(`webdav.enabled`); it ships disabled. Toggling it on/off takes
+effect immediately.
 
 - **Auth:** HTTP Basic with the username/password from Settings
   (password AES-GCM-encrypted at rest, masked in the UI, blank means

@@ -55,7 +55,7 @@ def j(body):
 
 def set_dav(enabled, relay=True, backend=''):
     code, body = req('POST', '/api/settings', json.dumps({'webdav': {
-        'enabled': enabled, 'prefix': '/dav', 'username': 'dav',
+        'enabled': enabled, 'username': 'dav',
         'password': DAV_PASS, 'backend': backend, 'relay_uploads': relay,
         'max_upload_bytes': 5368709120, 'lock_timeout_seconds': 3600,
         'max_depth': 1}}), {'Content-Type': 'application/json'})
