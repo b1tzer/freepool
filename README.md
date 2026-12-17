@@ -354,7 +354,10 @@ effect immediately.
 - **Methods:** OPTIONS (`DAV: 1, 2`), PROPFIND (Depth 0/1; infinity is
   capped by `dav_max_depth`, default 1), GET, HEAD, PUT, DELETE, MKCOL,
   MOVE, COPY, LOCK, UNLOCK, PROPPATCH. All mutations are audited
-  (`dav-put`, `dav-delete`, …).
+  (`dav-put`, `dav-delete`, …). GET on a collection returns a plain
+  HTML directory listing (v0.6.3) so opening `/dav/` in a browser
+  shows the files instead of a 405; GET on a file is the download
+  (302 to the presigned URL, Range relayed).
 - **Uploads — relay (default, `dav_relay_uploads=true`):** the body
   streams through FreePool to the backend with the shared intent →
   PUT → complete (HEAD-verify) flow. Content-Length present: streamed
