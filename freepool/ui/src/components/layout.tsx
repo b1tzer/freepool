@@ -16,7 +16,7 @@ import { useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/lib/theme";
 
@@ -155,12 +155,14 @@ export function AppShell({
 
       <div className="md:pl-64">
         <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur supports-[backdrop-filter]:bg-background/60 sm:px-6">
-          <SheetTrigger asChild>
-            <Button variant="ghost" size="icon" className="md:hidden" onClick={() => setSheetOpen(true)}>
-              <Menu className="size-5" />
-              <span className="sr-only">打开导航</span>
-            </Button>
-          </SheetTrigger>
+          {/* Plain button: the Sheet is controlled via sheetOpen, so it
+              must NOT be a SheetTrigger — a trigger outside <Sheet>
+              throws "`DialogTrigger` must be used within `Dialog`" and
+              unmounts the whole app (v0.7.0 blank-page bug). */}
+          <Button variant="ghost" size="icon" className="md:hidden" onClick={() => setSheetOpen(true)}>
+            <Menu className="size-5" />
+            <span className="sr-only">打开导航</span>
+          </Button>
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-base font-semibold leading-tight">{meta.title}</h1>
             <p className="hidden truncate text-xs text-muted-foreground sm:block">{meta.subtitle}</p>
