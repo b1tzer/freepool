@@ -406,6 +406,9 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
+		if !requireNotFrozen(w) {
+			return
+		}
 		data, err := readBody(r)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "bad json")
@@ -447,6 +450,11 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 // /api/folders/<id>/move (POST) and /api/folders/<id> (DELETE).
 func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
+		return
+	}
+	// Both branches below are writes (rename/move, recursive
+	// delete); there is no GET on this route.
+	if !requireNotFrozen(w) {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/folders/")
@@ -652,6 +660,9 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
 	}
+	if !requireNotFrozen(w) {
+		return
+	}
 	data, err := readBody(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json")
@@ -800,6 +811,9 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
 	}
+	if !requireNotFrozen(w) {
+		return
+	}
 	data, err := readBody(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json")
@@ -878,6 +892,9 @@ func completeUpload(fid string) (bool, *intentError) {
 
 func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
 		return
 	}
 	data, err := readBody(r)
@@ -1108,6 +1125,12 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
 	}
+	// Freeze before taking the mutex: a migration that starts while
+	// reconcile runs is refused by the lock, and a reconcile that
+	// arrives during a migration is refused here.
+	if !requireNotFrozen(w) {
+		return
+	}
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
 	now := time.Now().Unix()
@@ -1284,6 +1307,11 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 // trash).
 func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
+		return
+	}
+	// Every branch below is a write (purge-all, purge, delete,
+	// restore, move); there is no GET on this route.
+	if !requireNotFrozen(w) {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/files/")

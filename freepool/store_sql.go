@@ -404,6 +404,101 @@ func (s *sqlStore) SaveBackends(backends []Backend) error {
 	return nil
 }
 
+// DeleteBackend removes one backend row. It is idempotent: deleting
+// a name that is not stored deletes zero rows and returns nil.
+func (s *sqlStore) DeleteBackend(name string) error {
+	_, err := s.db.Exec(s.dialect.q("DELETE FROM backends WHERE name=?"), name)
+	return err
+}
+
+// RepointFile atomically moves one file row to another backend,
+// guarded on the row's current backend and on status in
+// (completed, deleted). See Store.RepointFile: applied=false with a
+// nil error means the row is already elsewhere or in another state
+// (the caller re-reads it); a missing row returns ErrNotFound.
+func (s *sqlStore) RepointFile(id, fromBackend, toBackend, toBucket, toKey string) (bool, error) {
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET backend=?, bucket=?, obj_key=? WHERE id=? AND backend=? AND status IN ('completed','deleted')",
+		toBackend, toBucket, toKey, id, fromBackend)
+	if err != nil {
+		return false, err
+	}
+	if applied {
+		return true, nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return false, err // ErrNotFound
+	}
+	return false, nil
+}
+
+// BackendFileCounts counts live / trash / unfinished-upload rows
+// for one backend. Expired rows are not counted.
+func (s *sqlStore) BackendFileCounts(backend string) (live, trash, intents int, err error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT status, COUNT(*) FROM files WHERE backend=? AND status IN ('completed','deleted','initiated','multipart','purging') GROUP BY status"), backend)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return 0, 0, 0, err
+		}
+		switch status {
+		case "completed":
+			live = n
+		case "deleted", "purging":
+			trash = n
+		case "initiated", "multipart":
+			intents += n
+		}
+	}
+	return live, trash, intents, rows.Err()
+}
+
+// DiscardBackendFiles deletes every file row for the backend
+// (live, trash, intents, expired) plus their dead props, in one
+// transaction, and returns the removed counts. Remote objects are
+// untouched. A crash before commit deletes nothing (the caller
+// reports the error and the backend stays); the operation is
+// idempotent, so a retry after a partial failure is safe.
+func (s *sqlStore) DiscardBackendFiles(backend string) (live, trash, intents int, err error) {
+	live, trash, intents, err = s.BackendFileCounts(backend)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	// Expired rows are not in the counts but are rows too: count
+	// them as intents in the returned number so the audit total
+	// matches the rows removed.
+	var expired int
+	err = s.db.QueryRow(s.dialect.q(
+		"SELECT COUNT(*) FROM files WHERE backend=? AND status='expired'"), backend).Scan(&expired)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	intents += expired
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(s.dialect.q(
+		"DELETE FROM dav_props WHERE owner_type='file' AND owner_id IN (SELECT id FROM files WHERE backend=?)"), backend); err != nil {
+		return 0, 0, 0, err
+	}
+	if _, err := tx.Exec(s.dialect.q(
+		"DELETE FROM files WHERE backend=?"), backend); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	return live, trash, intents, nil
+}
+
 func (s *sqlStore) BackendUsage(name string) (used, reserved int64, err error) {
 	err = s.db.QueryRow(s.dialect.q(
 		"SELECT COALESCE(SUM(size),0) FROM files WHERE backend=? "+

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 )
 
 // ErrNotFound is returned by GetFile/FileByHash/BackendByName when the
@@ -80,7 +81,18 @@ type Backend struct {
 	PublicEndpoint string `json:"public_endpoint,omitempty"`
 }
 
-// clientEndpoint returns the endpoint presigned (client-facing) URLs
+// backendKind reports whether a backend is a local-disk node or an
+// S3 object store. The discriminator is the name suffix, the same
+// convention DiskBackends uses (SQL: name LIKE '%-disk'): a backend
+// whose name ends in "-disk" is a pool-agent disk node, anything else
+// is S3. Add flows enforce the suffix (disk names must end in
+// "-disk", S3 names must not), so no schema change is needed.
+func backendKind(name string) string {
+	if strings.HasSuffix(name, "-disk") {
+		return "disk"
+	}
+	return "s3"
+}
 // are built with: PublicEndpoint when set, else Endpoint.
 func (b Backend) clientEndpoint() string {
 	if b.PublicEndpoint != "" {
@@ -141,6 +153,42 @@ type Store interface {
 	DiskBackends() ([]Backend, error)
 	BackendByName(name string) (*Backend, error)
 	SaveBackends(backends []Backend) error
+	// DeleteBackend removes one backend row. It is idempotent:
+	// deleting a name that is not stored returns nil. Callers must
+	// have checked that the backend holds no files first — this
+	// method does not look at the files table. Note SaveBackends
+	// upserts the given list but never deletes rows absent from it
+	// (and the Redis implementation rebuilds the whole list), so
+	// add/delete flows always pass the FULL list to SaveBackends
+	// and use DeleteBackend for removals.
+	DeleteBackend(name string) error
+	// RepointFile atomically moves one file row to another backend:
+	// backend/bucket/obj_key change in one conditional update
+	// guarded on the row's current backend and on status in
+	// (completed, deleted). It returns applied=false (nil error)
+	// when the row is missing (ErrNotFound), is on a different
+	// backend already, or is in another status — the migration
+	// worker treats that as "already moved / not applicable" and
+	// re-reads the row. DeletedAt is untouched, so a trashed file
+	// keeps its 7-day clock. Only completed rows move usage
+	// counters (SQL computes usage from rows; Redis moves the
+	// used counter from the old backend to the new one).
+	RepointFile(id, fromBackend, toBackend, toBucket, toKey string) (bool, error)
+	// BackendFileCounts returns live (completed), trash (deleted)
+	// and unfinished-upload (initiated/multipart, any expiry)
+	// row counts for one backend. Expired rows are not counted:
+	// they are dead rows reconcile sweeps. Used by the backends
+	// list and by the delete refusal (409 with counts).
+	BackendFileCounts(backend string) (live, trash, intents int, err error)
+	// DiscardBackendFiles deletes EVERY file row referencing the
+	// backend (live, trash, intents, expired) and returns how many
+	// rows of each kind were removed (intents here counts all
+	// initiated/multipart rows removed, expired included). Remote
+	// objects are NOT touched — the node/bucket keeps them until
+	// the user cleans it separately. Dead props of discarded files
+	// are dropped with the rows; folders are untouched (they are
+	// backend-independent). Used only by force-delete.
+	DiscardBackendFiles(backend string) (live, trash, intents int, err error)
 	BackendUsage(name string) (used, reserved int64, err error)
 	GetFile(id string) (*fileRecord, error)
 	FileByHash(sha256 string, size int64) (*fileRecord, error)

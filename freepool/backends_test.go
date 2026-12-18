@@ -1,0 +1,312 @@
+package main
+
+// Tests for v0.8.0 backend/device management (backends.go).
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestValidateBackendName(t *testing.T) {
+	cases := []struct {
+		name, kind string
+		ok         bool
+	}{
+		{"gaia-disk", "disk", true},
+		{"a-disk", "disk", true},
+		{"x", "s3", true},
+		{"u3", "s3", true},
+		{"my-store-2", "s3", true},
+		{"gaia", "disk", false},       // disk must end -disk
+		{"u3-disk", "s3", false},      // s3 must not end -disk
+		{"-disk", "disk", false},      // nothing before the suffix
+		{"Gaia-disk", "disk", false},  // uppercase
+		{"gaia_disk", "disk", false},  // underscore
+		{"gaia disk", "disk", false},  // space
+		{"-gaia-disk", "disk", false}, // leading dash
+		{"gaia-disk-", "disk", false}, // trailing dash
+		{"", "s3", false},
+		{strings.Repeat("a", 65), "s3", false}, // > 64 chars
+		{strings.Repeat("a", 64), "s3", true},
+	}
+	for _, c := range cases {
+		err := validateBackendName(c.name, c.kind)
+		if c.ok && err != nil {
+			t.Errorf("validateBackendName(%q, %q) = %v, want ok", c.name, c.kind, err)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("validateBackendName(%q, %q) = nil, want error", c.name, c.kind)
+		}
+	}
+}
+
+func TestNormalizeEndpoint(t *testing.T) {
+	cases := []struct {
+		raw, kind, want string
+		ok              bool
+	}{
+		{"100.112.17.123", "disk", "http://100.112.17.123:3900", true},
+		{"100.112.17.123:3900", "disk", "http://100.112.17.123:3900", true},
+		{"http://100.112.17.123:3900", "disk", "http://100.112.17.123:3900", true},
+		{"https://example.com", "s3", "https://example.com", true},
+		{"example.com", "s3", "http://example.com", true},
+		{"example.com/", "s3", "http://example.com", true},
+		{"http://a:1/b", "disk", "", false},   // path not allowed
+		{"ftp://a", "s3", "", false},          // bad scheme
+		{"http://user@a", "s3", "", false},    // userinfo
+		{"", "disk", "", false},               // empty
+		{"http://a/b?x=1", "s3", "", false},   // query
+	}
+	for _, c := range cases {
+		got, err := normalizeEndpoint(c.raw, c.kind)
+		if c.ok && (err != nil || got != c.want) {
+			t.Errorf("normalizeEndpoint(%q, %q) = %q, %v, want %q", c.raw, c.kind, got, err, c.want)
+		}
+		if !c.ok && err == nil {
+			t.Errorf("normalizeEndpoint(%q, %q) = %q, want error", c.raw, c.kind, got)
+		}
+	}
+}
+
+func TestDockerRunCommand(t *testing.T) {
+	b := Backend{Name: "node-disk", Endpoint: "http://100.1.2.3:3900",
+		PublicEndpoint: "http://100.1.2.3:3900", Bucket: "pool", Region: "pool",
+		CapacityBytes: 21474836480}
+	cmd := dockerRunCommand(b, "AK123", "SK456")
+	for _, want := range []string{
+		"docker run -d --name pool-agent --restart unless-stopped",
+		"-p 3900:3900",
+		"-e POOL_ADDR=:3900", "-e POOL_DIR=/data", "-e POOL_BUCKET=pool",
+		"-e POOL_ACCESS_KEY=AK123", "-e POOL_SECRET_KEY=SK456",
+		"-e POOL_CAPACITY_BYTES=21474836480",
+		"-v /srv/pool:/data",
+		"ghcr.io/b1tzer/pool-agent:0.4.1",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("docker command missing %q:\n%s", want, cmd)
+		}
+	}
+	// Capacity 0 omits POOL_CAPACITY_BYTES (pool-agent uses the
+	// whole disk) — the check endpoint syncs it later.
+	b.CapacityBytes = 0
+	if strings.Contains(dockerRunCommand(b, "AK", "SK"), "POOL_CAPACITY_BYTES") {
+		t.Errorf("capacity 0 must omit POOL_CAPACITY_BYTES")
+	}
+}
+
+func TestRandomKey(t *testing.T) {
+	for _, n := range []int{20, 40} {
+		k, err := randomKey(n)
+		if err != nil || len(k) != n {
+			t.Fatalf("randomKey(%d) = %q, %v", n, k, err)
+		}
+		for _, c := range k {
+			if !strings.ContainsRune(keyAlphabet, c) {
+				t.Fatalf("randomKey(%d) has non-alphanumeric char %q", n, c)
+			}
+		}
+	}
+	k1, _ := randomKey(20)
+	k2, _ := randomKey(20)
+	if k1 == k2 {
+		t.Fatalf("randomKey returned the same value twice")
+	}
+}
+
+func TestBackendCredsSettingsFirst(t *testing.T) {
+	testSecretKey(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	// Stored credentials win over env vars.
+	if err := saveBackendCreds("node-disk", "STORED-AK", "STORED-SK"); err != nil {
+		t.Fatalf("saveBackendCreds: %v", err)
+	}
+	t.Setenv("FREEPOOL_NODE_DISK_KEY", "ENV-AK")
+	t.Setenv("FREEPOOL_NODE_DISK_SECRET", "ENV-SK")
+	if ak, sk := backendCreds("node-disk"); ak != "STORED-AK" || sk != "STORED-SK" {
+		t.Fatalf("backendCreds = %q/%q, want stored pair", ak, sk)
+	}
+	// No stored credentials -> env fallback.
+	if ak, sk := backendCreds("other-disk"); ak != "" || sk != "" {
+		t.Fatalf("backendCreds(other-disk) = %q/%q, want empty", ak, sk)
+	}
+	t.Setenv("FREEPOOL_OTHER_DISK_KEY", "ENV2-AK")
+	t.Setenv("FREEPOOL_OTHER_DISK_SECRET", "ENV2-SK")
+	if ak, sk := backendCreds("other-disk"); ak != "ENV2-AK" || sk != "ENV2-SK" {
+		t.Fatalf("backendCreds(other-disk) = %q/%q, want env pair", ak, sk)
+	}
+	// Clearing removes the stored pair; env takes over again.
+	deleteBackendCreds("node-disk")
+	if ak, _ := backendCreds("node-disk"); ak != "ENV-AK" {
+		t.Fatalf("after deleteBackendCreds, backendCreds = %q, want ENV-AK", ak)
+	}
+}
+
+// --- HTTP handler tests (auth via the Bearer token) ---
+
+func testTokenAuth(t *testing.T) {
+	t.Helper()
+	old := token
+	token = "test-token"
+	t.Cleanup(func() { token = old })
+}
+
+func doAPI(t *testing.T, h http.HandlerFunc, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var rdr *strings.Reader
+	if body == "" {
+		rdr = strings.NewReader("")
+	} else {
+		rdr = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
+func TestBackendAddDiskAndCheck(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	// A fake pool-agent answering /health with no quota and a 20 GiB disk.
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"hostname":"node1","bucket":"pool","capacity_bytes":0,"used_bytes":0,"disk_total_bytes":21474836480,"disk_available_bytes":20000000000,"version":"1.1.0"}`)
+	}))
+	defer health.Close()
+	rec := doAPI(t, handleBackends, "POST", "/api/backends",
+		`{"kind":"disk","name":"node-disk","endpoint":`+fmt.Sprintf("%q", health.URL)+`}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("add disk: %d %s", rec.Code, rec.Body.String())
+	}
+	var added struct {
+		Backend       Backend `json:"backend"`
+		DockerCommand string  `json:"docker_command"`
+		Reachable     bool    `json:"reachable"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &added); err != nil {
+		t.Fatalf("decode add response: %v", err)
+	}
+	if added.Backend.Bucket != "pool" || added.Backend.Region != "pool" {
+		t.Fatalf("disk backend bucket/region = %q/%q, want pool/pool", added.Backend.Bucket, added.Backend.Region)
+	}
+	if added.Backend.CapacityBytes != 21474836480 {
+		t.Fatalf("capacity auto-detected = %d, want 21474836480 (disk total)", added.Backend.CapacityBytes)
+	}
+	if !added.Reachable || !strings.Contains(added.DockerCommand, "ghcr.io/b1tzer/pool-agent:0.4.1") {
+		t.Fatalf("add response: reachable=%v command=%q", added.Reachable, added.DockerCommand)
+	}
+	// Duplicate name -> 409.
+	rec = doAPI(t, handleBackends, "POST", "/api/backends",
+		`{"kind":"disk","name":"node-disk","endpoint":"http://127.0.0.1:3900"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate add: %d, want 409", rec.Code)
+	}
+	// Check endpoint: reachable, capacity synced.
+	rec = doAPI(t, handleBackendByName, "POST", "/api/backends/node-disk/check", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("check: %d %s", rec.Code, rec.Body.String())
+	}
+	var checked map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &checked)
+	if checked["reachable"] != true || checked["version"] != "1.1.0" {
+		t.Fatalf("check response: %v", checked)
+	}
+	// docker-command re-renders from the stored credentials.
+	rec = doAPI(t, handleBackendByName, "GET", "/api/backends/node-disk/docker-command", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "POOL_ACCESS_KEY=") {
+		t.Fatalf("docker-command: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBackendAddS3RejectsDeadEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	// Nothing listens on this port: the S3 probe must fail BEFORE
+	// saving, so no dead backend is created.
+	rec := doAPI(t, handleBackends, "POST", "/api/backends",
+		`{"kind":"s3","name":"dead-s3","endpoint":"http://127.0.0.1:9","bucket":"test-bucket","region":"auto","access_key":"ak","secret":"sk","capacity_bytes":1000}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("dead S3 add: %d, want 502", rec.Code)
+	}
+	if _, err := store.BackendByName("dead-s3"); err == nil {
+		t.Fatalf("dead backend was saved")
+	}
+	// S3 without a capacity is refused.
+	rec = doAPI(t, handleBackends, "POST", "/api/backends",
+		`{"kind":"s3","name":"nocap","endpoint":"http://127.0.0.1:9","bucket":"test-bucket","access_key":"ak","secret":"sk"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("S3 without capacity: %d, want 400", rec.Code)
+	}
+}
+
+func TestBackendDeleteForceAndCounts(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	saveBackends(t, s,
+		Backend{Name: "gone-disk", Endpoint: "http://127.0.0.1:3900", Bucket: "pool", Region: "pool", CapacityBytes: 10000},
+		Backend{Name: "keep-s3", Endpoint: "http://127.0.0.1:9", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+	now := int64(1790000000)
+	_ = s.CreateFile(newFile("d-f1", "gone-disk", 100, "completed", now, nil))
+	_ = s.CreateFile(newFile("d-f2", "gone-disk", 50, "completed", now, nil))
+	_ = s.SoftDelete("d-f2", now)
+	_ = s.CreateFile(newFile("d-f3", "gone-disk", 25, "initiated", now, ptrInt64(now+900)))
+	_ = s.CreateFile(newFile("d-f4", "keep-s3", 70, "completed", now, nil))
+	// Plain delete of a non-empty backend -> 409 with the counts.
+	rec := doAPI(t, handleBackendByName, "DELETE", "/api/backends/gone-disk", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("plain delete: %d, want 409", rec.Code)
+	}
+	var refused map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &refused)
+	if refused["live_files"] != float64(1) || refused["trash_files"] != float64(1) || refused["intents"] != float64(1) {
+		t.Fatalf("409 counts: %v", refused)
+	}
+	// Force-delete: rows gone, backend gone, other backend intact.
+	rec = doAPI(t, handleBackendByName, "DELETE", "/api/backends/gone-disk", `{"force":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("force delete: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "docker stop pool-agent") {
+		t.Fatalf("force-delete response must carry the node cleanup command: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "still on the node's disk") {
+		t.Fatalf("force-delete response must warn the objects stay on the node: %s", rec.Body.String())
+	}
+	for _, id := range []string{"d-f1", "d-f2", "d-f3"} {
+		if _, err := s.GetFile(id); err == nil {
+			t.Fatalf("discarded file %s still present", id)
+		}
+	}
+	if _, err := s.BackendByName("gone-disk"); err == nil {
+		t.Fatalf("backend row still present after force-delete")
+	}
+	if f, err := s.GetFile("d-f4"); err != nil || f.Backend != "keep-s3" {
+		t.Fatalf("other backend's file must survive: %+v %v", f, err)
+	}
+	entries, err := s.ListAudit(10, "backend-force-delete")
+	if err != nil || len(entries) != 1 || entries[0].Backend != "gone-disk" {
+		t.Fatalf("force-delete audit: %+v err %v", entries, err)
+	}
+	if !strings.Contains(entries[0].Detail, `"live":1`) || !strings.Contains(entries[0].Detail, `"trash":1`) {
+		t.Fatalf("force-delete audit detail must record the counts: %q", entries[0].Detail)
+	}
+}

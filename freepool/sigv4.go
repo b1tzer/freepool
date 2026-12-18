@@ -294,11 +294,17 @@ func signedPutStream(ctx context.Context, accessKey, secret, endpoint, uriPath, 
 // not, so callers can safely fall back to a relayed stream copy on
 // a non-200 (a backend without CopyObject, like pool-agent). Returns
 // the status and the response body (CopyObjectResult XML on 200).
-func signedCopyObject(accessKey, secret, endpoint, bucket, srcKey, dstKey, region string) (int, []byte, error) {
+// signedCopyObject issues a server-side PUT Object - Copy. The
+// copy runs entirely on the S3 endpoint (no bytes through this
+// server). srcBucket may differ from bucket: the migration engine
+// uses it for cross-bucket copies on the same endpoint with the
+// same credentials. The caller must have verified the two buckets
+// are on the same endpoint and access key; otherwise use relay.
+func signedCopyObject(accessKey, secret, endpoint, bucket, srcBucket, srcKey, dstKey, region string) (int, []byte, error) {
 	parsed, _ := url.Parse(endpoint)
 	hostStr := parsed.Host
 	payloadHash := hex.EncodeToString(sha256Sum(nil))
-	src := "/" + encodeSegment(bucket)
+	src := "/" + encodeSegment(srcBucket)
 	for _, seg := range strings.Split(srcKey, "/") {
 		src += "/" + encodeSegment(seg)
 	}
