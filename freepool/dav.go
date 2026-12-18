@@ -703,6 +703,17 @@ func handleDav(w http.ResponseWriter, r *http.Request) {
 		davError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
+	// WebDAV mutations are frozen while a migration runs (the same
+	// 503 as the JSON API, in DAV error form). UNLOCK stays allowed
+	// — releasing a lock never changes a file — and reads
+	// (OPTIONS/PROPFIND/GET/HEAD) are unaffected.
+	switch r.Method {
+	case "PUT", "DELETE", "MKCOL", "MOVE", "COPY", "LOCK", "PROPPATCH":
+		if id, ok := freezeActive(); ok {
+			davError(w, http.StatusServiceUnavailable, "migration in progress, read-only (job "+id+")")
+			return
+		}
+	}
 	switch r.Method {
 	case "OPTIONS":
 		davHandleOptions(w, r, parsed)
@@ -2110,7 +2121,7 @@ func davCopyFile(src *fileRecord, dstParentID, dstName string) (int, error) {
 	if ak == "" {
 		return http.StatusBadGateway, fmt.Errorf("no credentials for %s", src.Backend)
 	}
-	code, _, err := signedCopyObject(ak, sk, b.Endpoint, src.Bucket, src.ObjKey, fid, b.Region)
+	code, _, err := signedCopyObject(ak, sk, b.Endpoint, src.Bucket, src.Bucket, src.ObjKey, fid, b.Region)
 	if err == nil && code == 200 {
 		if n, ok := davBackendHeadSize(b, ak, sk, fid); ok && n == src.Size {
 			if _, ierr := completeUpload(fid); ierr != nil {

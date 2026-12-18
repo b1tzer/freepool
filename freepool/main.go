@@ -118,6 +118,16 @@ func openStore() (Store, error) {
 }
 
 func backendCreds(name string) (string, string) {
+	// UI-added backends keep their credentials encrypted in
+	// settings (see backends.go); check there first. Backends from
+	// backends.json have no stored credentials, so they fall through
+	// to the environment variables below and keep working unchanged.
+	// (The store guard is for unit tests that never open a store.)
+	if store != nil {
+		if ak, sk := backendCredsFromSettings(name); ak != "" {
+			return ak, sk
+		}
+	}
 	// Backend names are mapped to env vars by upper-casing and turning
 	// every non-alphanumeric character into "_": "gaia-disk" reads
 	// FREEPOOL_GAIA_DISK_KEY / FREEPOOL_GAIA_DISK_SECRET. (Dashes in
@@ -169,18 +179,40 @@ func main() {
 	if err := initSettings(store); err != nil {
 		log.Fatalf("load settings: %v", err)
 	}
-	cfgBackends, err := readBackendsConfig(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			fmt.Printf("WARNING: no %s found — running with zero backends (quota/intent will report empty). Copy backends.json.example first.\n", configPath)
-			cfgBackends = nil
-		} else {
-			log.Fatalf("load backends: %v", err)
-		}
-	} else if err := store.SaveBackends(cfgBackends); err != nil {
-		log.Fatalf("save backends: %v", err)
+	// Any migration that was running when the process stopped is
+	// interrupted: the freeze lifts and no backend is deleted.
+	// (See recoverMigrations in migrate.go.)
+	recoverMigrations()
+	// backends.json is seed-only (v0.8.0): the store is the source
+	// of truth after first boot, so backends added or deleted in
+	// the web UI survive restarts. Previously startup overwrote
+	// the store list from the file, which would have wiped UI
+	// changes on every restart.
+	cfgBackends, cfgErr := readBackendsConfig(configPath)
+	if cfgErr != nil && !os.IsNotExist(cfgErr) {
+		log.Fatalf("load backends: %v", cfgErr)
 	}
-	backends := cfgBackends
+	existing, err := store.ListBackends()
+	if err != nil {
+		log.Fatalf("list backends: %v", err)
+	}
+	var backends []Backend
+	switch {
+	case len(existing) > 0:
+		backends = existing
+		if cfgErr == nil && len(cfgBackends) > 0 {
+			fmt.Printf("backends.json ignored: store already has %d backend(s)\n", len(existing))
+		}
+	case cfgErr == nil:
+		if err := store.SaveBackends(cfgBackends); err != nil {
+			log.Fatalf("save backends: %v", err)
+		}
+		backends = cfgBackends
+		fmt.Printf("seeded %d backend(s) from %s\n", len(cfgBackends), configPath)
+	default:
+		fmt.Printf("WARNING: no %s found — running with zero backends (quota/intent will report empty). Copy backends.json.example first.\n", configPath)
+		backends = nil
+	}
 	port := os.Getenv("FREEPOOL_PORT")
 	if port == "" {
 		port = "8080"
@@ -223,6 +255,10 @@ func main() {
 	mux.HandleFunc("/api/multipart/start", handleMultipartStart)
 	mux.HandleFunc("/api/reconcile", handleReconcile)
 	mux.HandleFunc("/api/audit", handleAudit)
+	mux.HandleFunc("/api/backends", handleBackends)
+	mux.HandleFunc("/api/backends/", handleBackendByName)
+	mux.HandleFunc("/api/migrations", handleMigrations)
+	mux.HandleFunc("/api/migrations/", handleMigrationByID)
 	// /api/files/<id> (DELETE) and /api/files/<id>/restore (POST)
 	mux.HandleFunc("/api/files/", handleFileByID)
 	// WebDAV (v0.6.0): mounted at the fixed prefix /dav (v0.6.2:

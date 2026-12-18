@@ -246,6 +246,171 @@ func (s *redisStore) SaveBackends(backends []Backend) error {
 	return err
 }
 
+// DeleteBackend removes one backend from the list and deletes its
+// hash. Idempotent: a missing name is a no-op.
+func (s *redisStore) DeleteBackend(name string) error {
+	ctx := context.Background()
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.LRem(ctx, redisPrefix+"backends", 0, name)
+		pipe.Del(ctx, backendKey(name))
+		return nil
+	})
+	return err
+}
+
+// repointFileScript: 1 = repointed, 0 = not found, 2 = row is on a
+// different backend already, 3 = wrong status (only completed and
+// deleted rows may move; initiated/multipart intents are not
+// objects yet). A completed row moves its used counter from the old
+// backend to the new one; a deleted (trash) row carries no used
+// bytes, so no counter moves. DeletedAt is untouched.
+var repointFileScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+if backend ~= ARGV[1] then return 2 end
+if status ~= 'completed' and status ~= 'deleted' then return 3 end
+local size = redis.call('HGET', KEYS[1], 'size')
+redis.call('HSET', KEYS[1], 'backend', ARGV[2], 'bucket', ARGV[3], 'obj_key', ARGV[4])
+if status == 'completed' then
+  redis.call('INCRBY', 'fp:used:' .. ARGV[1], -tonumber(size))
+  redis.call('INCRBY', 'fp:used:' .. ARGV[2], tonumber(size))
+end
+return 1
+`)
+
+func (s *redisStore) RepointFile(id, fromBackend, toBackend, toBucket, toKey string) (bool, error) {
+	ctx := context.Background()
+	res, err := repointFileScript.Run(ctx, s.client,
+		[]string{fileKey(id)}, fromBackend, toBackend, toBucket, toKey).Int()
+	if err != nil {
+		return false, err
+	}
+	switch res {
+	case 1:
+		return true, nil
+	case 0:
+		return false, ErrNotFound
+	default: // 2 = already elsewhere, 3 = wrong status
+		return false, nil
+	}
+}
+
+// BackendFileCounts counts live / trash / unfinished-upload rows
+// for one backend. Expired rows are not counted.
+func (s *redisStore) BackendFileCounts(backend string) (live, trash, intents int, err error) {
+	rows, err := s.ListBackendFiles(backend)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, f := range rows {
+		switch f.Status {
+		case "completed":
+			live++
+		case "deleted":
+			trash++
+		case "initiated", "multipart":
+			intents++
+		}
+	}
+	return live, trash, intents, nil
+}
+
+// discardBackendFilesScript deletes one backend's file rows and
+// their index entries atomically. ARGV[1] is the backend; then per
+// file: id, status, size, sha. KEYS[1..3] are fp:files:all,
+// fp:files:trash, fp:intents. Counters move with the rows (used
+// for completed files, reserved for intents); the dedup index entry
+// is removed only when it still points at the discarded row, so a
+// surviving duplicate keeps its pointer.
+var discardBackendFilesScript = redis.NewScript(`
+local backend = ARGV[1]
+local n = math.floor((#ARGV - 1) / 4)
+for i = 0, n - 1 do
+  local id = ARGV[2 + i*4]
+  local status = ARGV[3 + i*4]
+  local size = tonumber(ARGV[4 + i*4])
+  local sha = ARGV[5 + i*4]
+  redis.call('DEL', 'fp:file:' .. id)
+  redis.call('ZREM', KEYS[1], id)
+  redis.call('ZREM', KEYS[2], id)
+  redis.call('ZREM', KEYS[3], id)
+  if status == 'completed' then
+    redis.call('INCRBY', 'fp:used:' .. backend, -size)
+    if sha ~= '' then
+      local hk = 'fp:hash:' .. sha .. ':' .. size
+      if redis.call('GET', hk) == id then redis.call('DEL', hk) end
+    end
+  elseif status == 'initiated' or status == 'multipart' then
+    redis.call('INCRBY', 'fp:reserved:' .. backend, -size)
+  end
+end
+return 1
+`)
+
+func (s *redisStore) DiscardBackendFiles(backend string) (live, trash, intents int, err error) {
+	ctx := context.Background()
+	all, err := s.ListAllFiles()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	type victim struct {
+		id, status string
+		size       int64
+		sha        string
+	}
+	var victims []victim
+	for _, f := range all {
+		if f.Backend != backend {
+			continue
+		}
+		switch f.Status {
+		case "completed":
+			live++
+		case "deleted", "purging":
+			trash++
+		case "initiated", "multipart", "expired":
+			intents++
+		default:
+			continue
+		}
+		victims = append(victims, victim{id: f.ID, status: f.Status, size: f.Size})
+	}
+	if len(victims) == 0 {
+		return live, trash, intents, nil
+	}
+	// sha for completed rows (dedup index cleanup).
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.StringCmd, len(victims))
+	for i, v := range victims {
+		if v.status == "completed" {
+			cmds[i] = pipe.HGet(ctx, fileKey(v.id), "sha256")
+		}
+	}
+	_, _ = pipe.Exec(ctx)
+	for i, v := range victims {
+		if v.status == "completed" && cmds[i] != nil {
+			if sha, _ := cmds[i].Result(); sha != "" {
+				victims[i].sha = sha
+			}
+		}
+	}
+	args := []any{backend}
+	for _, v := range victims {
+		args = append(args, v.id, v.status, v.size, v.sha)
+	}
+	if err := discardBackendFilesScript.Run(ctx, s.client,
+		[]string{redisPrefix + "files:all", redisPrefix + "files:trash", redisPrefix + "intents"},
+		args...).Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	for _, v := range victims {
+		// Best-effort: orphaned props are unreachable anyway.
+		_ = s.DeletePropsFor("file", v.id)
+	}
+	return live, trash, intents, nil
+}
+
 func (s *redisStore) BackendUsage(name string) (used, reserved int64, err error) {
 	ctx := context.Background()
 	vals, err := s.client.MGet(ctx, usedKey(name), reservedKey(name)).Result()

@@ -635,6 +635,142 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("ListBackends public endpoints: %+v err %v", all, err)
 		}
 	})
+
+	// RepointFile (v0.8.0, migration): one conditional move of a
+	// file row to another backend, guarded on the current backend
+	// and on status in (completed, deleted).
+	t.Run("RepointFile", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s,
+			Backend{Name: "c12-a", Endpoint: "https://a.example", Bucket: "b", Region: "auto", CapacityBytes: 10000},
+			Backend{Name: "c12-b", Endpoint: "https://b.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c12-f1", "c12-a", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile f1: %v", err)
+		}
+		if err := s.CreateFile(newFile("c12-f2", "c12-a", 50, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile f2: %v", err)
+		}
+		if err := s.SoftDelete("c12-f2", now); err != nil {
+			t.Fatalf("SoftDelete f2: %v", err)
+		}
+		if err := s.CreateFile(newFile("c12-f3", "c12-a", 25, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile f3: %v", err)
+		}
+		// Live file moves, and usage follows it.
+		applied, err := s.RepointFile("c12-f1", "c12-a", "c12-b", "b", "k/c12-f1")
+		if err != nil || !applied {
+			t.Fatalf("RepointFile f1: applied=%v err=%v", applied, err)
+		}
+		f, _ := s.GetFile("c12-f1")
+		if f.Backend != "c12-b" || f.Bucket != "b" || f.ObjKey != "k/c12-f1" || f.Status != "completed" {
+			t.Fatalf("repointed f1: %+v", f)
+		}
+		if used, _, _ := s.BackendUsage("c12-a"); used != 0 {
+			t.Fatalf("source usage after repoint: %d (want 0)", used)
+		}
+		if used, _, _ := s.BackendUsage("c12-b"); used != 100 {
+			t.Fatalf("dest usage after repoint: %d (want 100)", used)
+		}
+		// Second repoint from the old backend is a no-op, not an error.
+		applied, err = s.RepointFile("c12-f1", "c12-a", "c12-b", "b", "k/c12-f1")
+		if err != nil || applied {
+			t.Fatalf("second repoint: applied=%v err=%v (want false, nil)", applied, err)
+		}
+		// Trash file moves with its deleted_at intact and no usage move.
+		applied, err = s.RepointFile("c12-f2", "c12-a", "c12-b", "b", "k/c12-f2")
+		if err != nil || !applied {
+			t.Fatalf("RepointFile f2 (trash): applied=%v err=%v", applied, err)
+		}
+		f, _ = s.GetFile("c12-f2")
+		if f.Backend != "c12-b" || f.Status != "deleted" || f.DeletedAt == nil {
+			t.Fatalf("repointed f2: %+v (deleted_at must survive)", f)
+		}
+		if used, _, _ := s.BackendUsage("c12-b"); used != 100 {
+			t.Fatalf("dest usage after trash repoint: %d (want 100)", used)
+		}
+		// An intent is not an object yet: not repointable.
+		applied, err = s.RepointFile("c12-f3", "c12-a", "c12-b", "b", "k/c12-f3")
+		if err != nil || applied {
+			t.Fatalf("repoint intent: applied=%v err=%v (want false, nil)", applied, err)
+		}
+		// Missing row is ErrNotFound.
+		if _, err := s.RepointFile("c12-missing", "c12-a", "c12-b", "b", "k"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("repoint missing: got %v, want ErrNotFound", err)
+		}
+	})
+
+	// DeleteBackend (v0.8.0): removes one backend row, idempotent.
+	t.Run("DeleteBackend", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s,
+			Backend{Name: "c13-a", Endpoint: "https://a.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
+			Backend{Name: "c13-b", Endpoint: "https://b.example", Bucket: "b", Region: "auto", CapacityBytes: 100})
+		if err := s.DeleteBackend("c13-a"); err != nil {
+			t.Fatalf("DeleteBackend: %v", err)
+		}
+		if _, err := s.BackendByName("c13-a"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("deleted backend should be gone, got %v", err)
+		}
+		all, err := s.ListBackends()
+		if err != nil || len(all) != 1 || all[0].Name != "c13-b" {
+			t.Fatalf("list after delete: %+v err %v", all, err)
+		}
+		// Deleting a missing name is a no-op.
+		if err := s.DeleteBackend("c13-missing"); err != nil {
+			t.Fatalf("DeleteBackend missing: %v", err)
+		}
+	})
+
+	// BackendFileCounts + DiscardBackendFiles (v0.8.0, force-delete):
+	// counts by kind, then the whole backend's rows go away at once
+	// while other backends are untouched.
+	t.Run("DiscardBackendFiles", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s,
+			Backend{Name: "c14-a", Endpoint: "https://a.example", Bucket: "b", Region: "auto", CapacityBytes: 10000},
+			Backend{Name: "c14-b", Endpoint: "https://b.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		if err := s.CreateFile(newFile("c14-f1", "c14-a", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile f1: %v", err)
+		}
+		if err := s.CreateFile(newFile("c14-f2", "c14-a", 50, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile f2: %v", err)
+		}
+		if err := s.SoftDelete("c14-f2", now); err != nil {
+			t.Fatalf("SoftDelete f2: %v", err)
+		}
+		if err := s.CreateFile(newFile("c14-f3", "c14-a", 25, "initiated", now, ptrInt64(now+900))); err != nil {
+			t.Fatalf("CreateFile f3: %v", err)
+		}
+		if err := s.CreateFile(newFile("c14-f4", "c14-b", 70, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile f4: %v", err)
+		}
+		live, trash, intents, err := s.BackendFileCounts("c14-a")
+		if err != nil || live != 1 || trash != 1 || intents != 1 {
+			t.Fatalf("counts: live=%d trash=%d intents=%d err=%v (want 1, 1, 1)", live, trash, intents, err)
+		}
+		live, trash, intents, err = s.DiscardBackendFiles("c14-a")
+		if err != nil || live != 1 || trash != 1 || intents != 1 {
+			t.Fatalf("discard: live=%d trash=%d intents=%d err=%v (want 1, 1, 1)", live, trash, intents, err)
+		}
+		for _, id := range []string{"c14-f1", "c14-f2", "c14-f3"} {
+			if _, err := s.GetFile(id); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("discarded %s should be gone, got %v", id, err)
+			}
+		}
+		if f, err := s.GetFile("c14-f4"); err != nil || f.Backend != "c14-b" {
+			t.Fatalf("other backend's file must survive: %+v err %v", f, err)
+		}
+		if used, _, _ := s.BackendUsage("c14-a"); used != 0 {
+			t.Fatalf("usage after discard: %d (want 0)", used)
+		}
+		// Discarding again is a no-op.
+		live, trash, intents, err = s.DiscardBackendFiles("c14-a")
+		if err != nil || live != 0 || trash != 0 || intents != 0 {
+			t.Fatalf("second discard: live=%d trash=%d intents=%d err=%v (want 0, 0, 0)", live, trash, intents, err)
+		}
+	})
 }
 
 func TestConformanceSQLite(t *testing.T) {

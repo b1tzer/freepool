@@ -127,6 +127,62 @@ export function moveFile(id: string, folderId: string): Promise<unknown> {
   return postJSON(`/api/files/${encodeURIComponent(id)}/move`, { folder_id: folderId });
 }
 
+// ---- backends / devices (v0.8.0) ----
+
+export function fetchBackends(): Promise<{ backends: import("./types").BackendInfo[] }> {
+  return request("/api/backends");
+}
+
+export function createBackend(body: import("./types").CreateBackendBody): Promise<import("./types").CreateBackendResponse> {
+  return postJSON("/api/backends", body);
+}
+
+export function fetchDockerCommand(name: string): Promise<{ docker_command: string }> {
+  return request(`/api/backends/${encodeURIComponent(name)}/docker-command`);
+}
+
+export function checkBackend(name: string): Promise<import("./types").BackendCheckResult> {
+  return postJSON(`/api/backends/${encodeURIComponent(name)}/check`, {});
+}
+
+export function deleteBackend(
+  name: string,
+  body?: { force?: boolean; migrate?: { mode: "auto" | "fixed"; destination?: string } },
+): Promise<import("./types").DeleteBackendResponse> {
+  // Plain delete sends no body; force / migrate send a JSON body.
+  if (!body) return request(`/api/backends/${encodeURIComponent(name)}`, { method: "DELETE" });
+  return request(`/api/backends/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function migrateBackend(
+  name: string,
+  mode: "auto" | "fixed",
+  destination?: string,
+): Promise<{ job_id: string; state: string }> {
+  return postJSON(`/api/backends/${encodeURIComponent(name)}/migrate`, {
+    mode,
+    ...(destination ? { destination } : {}),
+  });
+}
+
+// ---- migrations ----
+
+export function fetchMigrations(): Promise<import("./types").MigrationListResponse> {
+  return request("/api/migrations");
+}
+
+export function fetchMigration(id: string): Promise<{ job: import("./types").MigrationJob }> {
+  return request(`/api/migrations/${encodeURIComponent(id)}`);
+}
+
+export function cancelMigration(id: string): Promise<{ job_id: string; state: string }> {
+  return postJSON(`/api/migrations/${encodeURIComponent(id)}/cancel`, {});
+}
+
 // ---- audit ----
 
 export function fetchAudit(action: string): Promise<{ entries: import("./types").AuditEntry[] }> {

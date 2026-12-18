@@ -580,6 +580,9 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, settingsResponse(cur))
 		return
 	case http.MethodPost:
+		if !requireNotFrozen(w) {
+			return
+		}
 		if !requireCSRF(w, r) {
 			return
 		}
