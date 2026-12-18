@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
+import { ErrorBoundary } from "@/components/error-boundary";
 import { AppShell, type View } from "@/components/layout";
 import { Login } from "@/components/Login";
 import { clearToken, fetchQuota, logout, UnauthorizedError } from "@/lib/api";
@@ -100,7 +101,9 @@ export default function App() {
 export function AppRoot() {
   return (
     <ThemeProvider>
-      <App />
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
     </ThemeProvider>
   );
 }
