@@ -1,6 +1,7 @@
 import {
   Database,
   FolderOpen,
+  HardDrive,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -20,10 +21,11 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/lib/theme";
 
-export type View = "dashboard" | "files" | "trash" | "audit" | "settings";
+export type View = "dashboard" | "devices" | "files" | "trash" | "audit" | "settings";
 
 export const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   dashboard: { title: "概览", subtitle: "存储容量与接入设备状态" },
+  devices: { title: "设备", subtitle: "后端节点与 S3 存储的管理、迁移" },
   files: { title: "文件", subtitle: "浏览、上传与管理文件" },
   trash: { title: "回收站", subtitle: "删除的文件在这里保留一段时间" },
   audit: { title: "审计日志", subtitle: "上传、删除、恢复与对账记录" },
@@ -38,6 +40,7 @@ interface NavItem {
 
 const STORAGE_NAV: NavItem[] = [
   { view: "dashboard", label: "概览", icon: LayoutDashboard },
+  { view: "devices", label: "设备", icon: HardDrive },
   { view: "files", label: "文件", icon: FolderOpen },
   { view: "trash", label: "回收站", icon: Trash2 },
 ];
@@ -118,6 +121,8 @@ export function AppShell({
   onRefresh,
   onLogout,
   lastUpdated,
+  readOnly,
+  migrationLabel,
   children,
 }: {
   view: View;
@@ -125,6 +130,8 @@ export function AppShell({
   onRefresh: () => void;
   onLogout: () => void;
   lastUpdated: Date | null;
+  readOnly?: boolean;
+  migrationLabel?: string;
   children: ReactNode;
 }) {
   const { resolved, setTheme } = useTheme();
@@ -190,6 +197,13 @@ export function AppShell({
             <span className="sr-only">退出登录</span>
           </Button>
         </header>
+        {/* v0.8.0: a migration is running — the whole UI is read-only
+            until it finishes. Shown on every page. */}
+        {readOnly && (
+          <div className="border-b bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200 sm:px-6">
+            迁移进行中{migrationLabel ? `（${migrationLabel}）` : ""}，当前为只读模式：上传、删除等写操作已暂停，迁移完成后自动恢复。
+          </div>
+        )}
         <main className="mx-auto w-full max-w-5xl px-3 py-6 sm:px-6">{children}</main>
       </div>
     </div>

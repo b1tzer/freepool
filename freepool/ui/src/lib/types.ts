@@ -131,3 +131,106 @@ export interface AuthConfig {
   github_enabled: boolean;
   google_enabled: boolean;
 }
+
+// ---- backends / devices (v0.8.0; see freepool/backends.go) ----
+
+export interface BackendInfo {
+  name: string;
+  kind: "disk" | "s3";
+  endpoint: string;
+  public_endpoint: string;
+  bucket: string;
+  region: string;
+  capacity_bytes: number;
+  effective_capacity_bytes: number;
+  used_bytes: number;
+  reserved_bytes: number;
+  effective_free_bytes: number;
+  write_allowed: boolean;
+  live_files: number;
+  trash_files: number;
+  intents: number;
+  is_up: boolean;
+  version?: string;
+  has_credentials: boolean;
+}
+
+export interface CreateBackendBody {
+  kind: "disk" | "s3";
+  name: string;
+  endpoint: string;
+  capacity_bytes?: number;
+  bucket?: string;
+  region?: string;
+  access_key?: string;
+  secret?: string;
+  public_endpoint?: string;
+}
+
+export interface CreateBackendResponse {
+  backend: BackendInfo;
+  docker_command?: string;
+  reachable?: boolean;
+  note?: string;
+}
+
+export interface BackendCheckResult {
+  reachable: boolean;
+  capacity_bytes?: number;
+  capacity_synced?: boolean;
+  version?: string;
+  hostname?: string;
+  disk_total_bytes?: number;
+  disk_available_bytes?: number;
+  error?: string;
+}
+
+export interface DeleteBackendResponse {
+  ok: boolean;
+  deleted: boolean;
+  backend?: string;
+  discarded?: { live: number; trash: number; intents: number };
+  cleanup_command?: string;
+  note?: string;
+  forced?: boolean;
+  // migrate-then-delete (202)
+  job_id?: string;
+  state?: string;
+  source?: string;
+}
+
+export type MigrationState =
+  | "running"
+  | "cancelling"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export interface MigrationJob {
+  id: string;
+  source: string;
+  mode: "auto" | "fixed";
+  destination?: string;
+  destinations: string[];
+  delete_after: boolean;
+  state: MigrationState;
+  total_files: number;
+  total_bytes: number;
+  done_files: number;
+  done_bytes: number;
+  current_file?: string;
+  current_bytes: number;
+  current_total: number;
+  errors?: string[];
+  orphans?: { id: string; name: string; size: number; reason: string }[];
+  unplaceable?: { backend: string; key: string }[];
+  started_at: number;
+  updated_at: number;
+  finished_at?: number;
+  note?: string;
+}
+
+export interface MigrationListResponse {
+  jobs: MigrationJob[];
+}

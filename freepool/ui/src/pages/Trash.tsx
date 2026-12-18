@@ -2,6 +2,7 @@ import { Folder as FolderIcon, RotateCcw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 
+import { RoButton } from "@/components/read-only";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -35,7 +36,15 @@ import { fetchFolder, fetchSettings, purgeAll, purgeFile, restoreFile } from "@/
 import type { FolderView } from "@/lib/types";
 import { fmtSize, fmtTime } from "@/lib/utils";
 
-export function TrashPage({ refreshTick, onLoaded }: { refreshTick: number; onLoaded: () => void }) {
+export function TrashPage({
+  refreshTick,
+  onLoaded,
+  readOnly,
+}: {
+  refreshTick: number;
+  onLoaded: () => void;
+  readOnly?: boolean;
+}) {
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -103,10 +112,12 @@ export function TrashPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="destructive" onClick={() => setPurgeAllOpen(true)}>
-          <Trash2 className="size-4" />
-          清空回收站
-        </Button>
+        <RoButton readOnly={readOnly}>
+          <Button variant="destructive" disabled={readOnly} onClick={() => setPurgeAllOpen(true)}>
+            <Trash2 className="size-4" />
+            清空回收站
+          </Button>
+        </RoButton>
         <span className="text-sm text-muted-foreground">彻底删除会删掉远端文件，无法恢复。</span>
       </div>
 
@@ -192,11 +203,16 @@ export function TrashPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                     <TableCell>{fmtTime(f.deleted_at)}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
-                        <Button variant="outline" size="sm" onClick={() => void doRestore(f.id)}>
+                        <Button variant="outline" size="sm" disabled={readOnly} onClick={() => void doRestore(f.id)}>
                           <RotateCcw className="size-4" />
                           恢复
                         </Button>
-                        <Button variant="destructive" size="sm" onClick={() => setPurgeTarget({ id: f.id, name: f.name })}>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={readOnly}
+                          onClick={() => setPurgeTarget({ id: f.id, name: f.name })}
+                        >
                           彻底删除
                         </Button>
                       </div>

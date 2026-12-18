@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { RoButton } from "@/components/read-only";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -92,7 +93,15 @@ interface MoveTarget {
   path?: string; // folder path, for excluding self + descendants
 }
 
-export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLoaded: () => void }) {
+export function FilesPage({
+  refreshTick,
+  onLoaded,
+  readOnly,
+}: {
+  refreshTick: number;
+  onLoaded: () => void;
+  readOnly?: boolean;
+}) {
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -286,14 +295,18 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
             if (f) void doUpload(f);
           }}
         />
-        <Button onClick={() => fileInputRef.current?.click()}>
-          <Upload className="size-4" />
-          选择文件上传
-        </Button>
-        <Button variant="outline" onClick={() => setCreateOpen(true)}>
-          <FolderPlus className="size-4" />
-          新建文件夹
-        </Button>
+        <RoButton readOnly={readOnly}>
+          <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
+            <Upload className="size-4" />
+            选择文件上传
+          </Button>
+        </RoButton>
+        <RoButton readOnly={readOnly}>
+          <Button variant="outline" disabled={readOnly} onClick={() => setCreateOpen(true)}>
+            <FolderPlus className="size-4" />
+            新建文件夹
+          </Button>
+        </RoButton>
         <div className="relative min-w-44 flex-1 sm:max-w-xs">
           <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
           <input
@@ -412,6 +425,7 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                           {
                             label: "重命名",
                             icon: Pencil,
+                            disabled: readOnly,
                             onClick: () => {
                               setRenameTarget({ id: f.id, name: f.name });
                               setRenameName(f.name);
@@ -420,6 +434,7 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                           {
                             label: "移动",
                             icon: Move,
+                            disabled: readOnly,
                             onClick: () =>
                               void openMove({
                                 kind: "folder",
@@ -432,6 +447,7 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                             label: "删除",
                             icon: Trash2,
                             destructive: true,
+                            disabled: readOnly,
                             onClick: () => setDeleteTarget({ kind: "folder", id: f.id, name: f.name }),
                           },
                         ]}
@@ -458,12 +474,14 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                           {
                             label: "移动",
                             icon: Move,
+                            disabled: readOnly,
                             onClick: () => void openMove({ kind: "file", id: f.id, name: f.name }),
                           },
                           {
                             label: "删除",
                             icon: Trash2,
                             destructive: true,
+                            disabled: readOnly,
                             onClick: () => setDeleteTarget({ kind: "file", id: f.id, name: f.name }),
                           },
                         ]}
@@ -631,7 +649,7 @@ export function FilesPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
 function RowMenu({
   items,
 }: {
-  items: { label: string; icon: typeof Download; destructive?: boolean; onClick: () => void }[];
+  items: { label: string; icon: typeof Download; destructive?: boolean; disabled?: boolean; onClick: () => void }[];
 }) {
   return (
     <DropdownMenu>
@@ -645,7 +663,12 @@ function RowMenu({
         {items.map((it) => {
           const Icon = it.icon;
           return (
-            <DropdownMenuItem key={it.label} variant={it.destructive ? "destructive" : "default"} onClick={it.onClick}>
+            <DropdownMenuItem
+              key={it.label}
+              variant={it.destructive ? "destructive" : "default"}
+              disabled={it.disabled}
+              onClick={it.onClick}
+            >
               <Icon className="size-4" />
               {it.label}
             </DropdownMenuItem>
