@@ -1,24 +1,25 @@
-# 打 tag 发版时自动构建并推送 Docker 镜像到 GHCR。
+# 发 release 时自动构建并推送 Docker 镜像到 GHCR。
 #
 # 触发：
-#   - 推送 v* 标签，或发布 release：构建多架构镜像并推送
+#   - 发布 release：构建多架构镜像并推送
 #     （ghcr.io/b1tzer/freepool 与 ghcr.io/b1tzer/pool-agent）
 #   - 手动 workflow_dispatch：同上（标签为短 SHA）
 #   - PR：只构建不推送（验证 Dockerfile 能编过）
+#
+# 注意：不要再加 push tags 触发。以前 tag + release 两个触发各构建一次，
+# 同一份代码产出两个不同摘要的镜像，后一次覆盖标签，导致镜像检查每次
+# 发版后都误报一次“新版本”。现在每次发版只构建一次。
 #
 # 标签规则（docker/metadata-action）：
 #   - v1.2.3 这样的正式 tag：1.2.3、1.2；release 发布时再加 latest
 #   - 预发布 tag（v1.2.3-rc.1）不打 latest
 #   - 手动触发：短 SHA 标签
 #
-# 发版流程从此变成：打 tag → 自动出镜像，release 页仍保留二进制资产。
+# 发版流程从此变成：发 release → 自动出镜像，release 页仍保留二进制资产。
 # 权限只用内置 GITHUB_TOKEN，不引入额外 secret。
 name: Docker
 
 on:
-  push:
-    tags:
-      - "v*"
   release:
     types: [published]
   workflow_dispatch:
