@@ -22,6 +22,16 @@ export default function App() {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [runningMigration, setRunningMigration] = useState<MigrationJob | null>(null);
   const [migrationTick, setMigrationTick] = useState(0);
+  // v0.8.1: Dashboard's 添加设备 button sets this, then navigates to
+  // the Devices page, which opens its add dialog once and consumes it.
+  const [devicesAddOpen, setDevicesAddOpen] = useState(false);
+
+  const requestAddDevice = useCallback(() => {
+    setDevicesAddOpen(true);
+    setView("devices");
+  }, []);
+
+  const onAddOpenConsumed = useCallback(() => setDevicesAddOpen(false), []);
 
   // Boot: probe the stored login (localStorage token or OAuth
   // session cookie). 401 is expected with a stale token — show the
@@ -123,13 +133,22 @@ export default function App() {
           : undefined
       }
     >
-      {view === "dashboard" && <Dashboard refreshTick={refreshTick} onLoaded={onLoaded} />}
+      {view === "dashboard" && (
+        <Dashboard
+          refreshTick={refreshTick}
+          onLoaded={onLoaded}
+          readOnly={!!runningMigration}
+          onAddDevice={requestAddDevice}
+        />
+      )}
       {view === "devices" && (
         <DevicesPage
           refreshTick={refreshTick}
           onLoaded={onLoaded}
           readOnly={!!runningMigration}
           onMigrationUpdate={onMigrationUpdate}
+          addOpenRequest={devicesAddOpen}
+          onAddOpenConsumed={onAddOpenConsumed}
         />
       )}
       {view === "files" && <FilesPage refreshTick={refreshTick} onLoaded={onLoaded} readOnly={!!runningMigration} />}

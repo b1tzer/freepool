@@ -116,11 +116,16 @@ export function DevicesPage({
   onLoaded,
   readOnly,
   onMigrationUpdate,
+  addOpenRequest,
+  onAddOpenConsumed,
 }: {
   refreshTick: number;
   onLoaded: () => void;
   readOnly?: boolean;
   onMigrationUpdate?: () => void;
+  // v0.8.1: set by the Dashboard's 添加设备 button — open the add dialog once, then consume.
+  addOpenRequest?: boolean;
+  onAddOpenConsumed?: () => void;
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
@@ -250,6 +255,16 @@ export function DevicesPage({
     setAddResult(null);
     setAddCheckResult("");
   };
+
+  // v0.8.1: the Dashboard's 添加设备 button navigates here with a
+  // request to open the add dialog. Open it once, then consume the
+  // request so later visits to this page do not reopen it.
+  useEffect(() => {
+    if (!addOpenRequest) return;
+    resetAddForm();
+    setAddOpen(true);
+    onAddOpenConsumed?.();
+  }, [addOpenRequest, onAddOpenConsumed]);
 
   const nameError = (): string => {
     const n = addName.trim();

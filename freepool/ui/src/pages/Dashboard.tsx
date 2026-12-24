@@ -1,7 +1,10 @@
+import { Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
+import { RoButton } from "@/components/read-only";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -30,9 +33,14 @@ function QuotaBar({ pct, stopPct }: { pct: number; stopPct: number }) {
 export function Dashboard({
   refreshTick,
   onLoaded,
+  onAddDevice,
+  readOnly,
 }: {
   refreshTick: number;
   onLoaded: () => void;
+  // v0.8.1: opens the add-device dialog (navigates to the Devices page).
+  onAddDevice?: () => void;
+  readOnly?: boolean;
 }) {
   const [quota, setQuota] = useState<QuotaResponse | null>(null);
   const [nodes, setNodes] = useState<DiskNode[]>([]);
@@ -135,8 +143,18 @@ export function Dashboard({
       {/* Nodes */}
       <Card>
         <CardHeader>
-          <CardTitle>接入设备</CardTitle>
-          <CardDescription>每台节点各存完整文件，不切分；一台机器坏了只丢它上面那份文件，重要文件请另外备份。</CardDescription>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-col gap-1.5">
+              <CardTitle>接入设备</CardTitle>
+              <CardDescription>每台节点各存完整文件，不切分；一台机器坏了只丢它上面那份文件，重要文件请另外备份。</CardDescription>
+            </div>
+            <RoButton readOnly={readOnly}>
+              <Button size="sm" disabled={readOnly} onClick={onAddDevice} className="shrink-0">
+                <Plus className="size-4" />
+                添加设备
+              </Button>
+            </RoButton>
+          </div>
         </CardHeader>
         <CardContent>
           {loading ? (
