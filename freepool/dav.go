@@ -34,7 +34,7 @@
 //     in a browser used to hit 405 "GET on a collection is not
 //     supported". Folder links open the sub-collection, file links
 //     download through the normal GET flow (302 to presigned URL,
-//     except small files under 1 MiB, which are relayed — see
+//     except files under 100 MiB, which are relayed — see
 //     davRelayDownloadThreshold — because floccus treats any 3xx
 //     as E033).
 //   - XML bodies are capped at 1 MiB and rejected when they
@@ -1513,10 +1513,12 @@ func davRelayFull(w http.ResponseWriter, r *http.Request, t *davTarget) {
 // this is relayed through FreePool instead of 302ing to the
 // presigned URL. Floccus sets fetch redirect:'manual' and treats ANY
 // 3xx as E033 (redirect detected), so a 302 on download breaks its
-// sync the same way a 307 on upload did (v0.9.1/v0.9.2). Small files
-// are cheap to proxy; large downloads still take the presigned URL,
-// keeping big files fast and off the server.
-const davRelayDownloadThreshold = 1 << 20
+// sync the same way a 307 on upload did (v0.9.1/v0.9.2). Files under
+// the threshold are cheap to proxy; larger downloads still take the
+// presigned URL, keeping big files fast and off the server. A var,
+// not a const, so tests can lower it to reach the 302 branch with
+// small files (see withSmallRelayThreshold in dav_test.go).
+var davRelayDownloadThreshold int64 = 100 << 20
 // are staged before the intent + backend PUT: <db-dir>/.dav-staging
 // (inside the /data volume live). FREEPOOL_DAV_STAGING overrides it
 // (tests, and operators who want it elsewhere).
