@@ -59,11 +59,13 @@ import {
 } from "@/components/ui/table";
 import {
   MAX_UPLOAD_BYTES,
+  MULTIPART_THRESHOLD_BYTES,
   downloadUrl,
   fetchBackendFiles,
   fetchFolderTree,
   moveFile,
   renameFile,
+  runMultipartUpload,
   softDeleteFile,
   uploadFileViaRelay,
 } from "@/lib/api";
@@ -136,6 +138,27 @@ export function DeviceFilesView({
     }
     setUploading({ name: file.name, pct: 0, status: "正在申请上传…" });
     try {
+      // v0.11.0: files over 100 MiB go multipart (resumable after
+      // a refresh), pinned to this backend; smaller files keep the
+      // single-stream relay.
+      if (file.size > MULTIPART_THRESHOLD_BYTES) {
+        const r = await runMultipartUpload(file, {
+          folderId: "",
+          backend: backend.name,
+          onProgress: (p) => {
+            setUploading({
+              name: file.name,
+              pct: p.pct,
+              status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
+            });
+          },
+        });
+        setUploading({ name: file.name, pct: 100, status: `上传完成，已存到 ${r.backend}。` });
+        toast.success("上传完成");
+        void load();
+        onFilesChanged?.();
+        return;
+      }
       // Relay upload: the browser cannot PUT directly to a disk
       // backend (plain-http Tailscale endpoint, cross-origin and
       // mixed content), so the bytes go through FreePool.

@@ -254,6 +254,18 @@ func signedRequestStream(ctx context.Context, accessKey, secret, method, endpoin
 // x-amz-content-sha256 and content-type. Content-Length is sent
 // unsigned, from size. Returns the status and response body.
 func signedPutStream(ctx context.Context, accessKey, secret, endpoint, uriPath, region, contentType string, body io.Reader, size int64) (int, []byte, error) {
+	code, _, respBody, err := signedPutStreamQuery(ctx, accessKey, secret, endpoint, uriPath, "", region, contentType, body, size)
+	return code, respBody, err
+}
+
+// signedPutStreamQuery is signedPutStream with a raw query string
+// (already in canonical sorted order, e.g.
+// "partNumber=2&uploadId=abc"): for the multipart relay part
+// upload, where the part number and upload id are part of both the
+// URL and the signature. query is "" for a plain object PUT.
+// It also returns the response headers: the part upload's ETag
+// lives in the header, not the body.
+func signedPutStreamQuery(ctx context.Context, accessKey, secret, endpoint, uriPath, query, region, contentType string, body io.Reader, size int64) (int, http.Header, []byte, error) {
 	parsed, _ := url.Parse(endpoint)
 	hostStr := parsed.Host
 	headers := map[string]string{
@@ -261,11 +273,14 @@ func signedPutStream(ctx context.Context, accessKey, secret, endpoint, uriPath, 
 		"x-amz-content-sha256": "UNSIGNED-PAYLOAD",
 		"content-type":         contentType,
 	}
-	auth, amzDate := buildS3Auth(accessKey, secret, "PUT", uriPath, "", region, headers, "UNSIGNED-PAYLOAD")
+	auth, amzDate := buildS3Auth(accessKey, secret, "PUT", uriPath, query, region, headers, "UNSIGNED-PAYLOAD")
 	fullURL := strings.TrimRight(endpoint, "/") + uriPath
+	if query != "" {
+		fullURL += "?" + query
+	}
 	req, err := http.NewRequestWithContext(ctx, "PUT", fullURL, body)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	req.ContentLength = size
 	req.Header.Set("Authorization", auth)
@@ -278,14 +293,14 @@ func signedPutStream(ctx context.Context, accessKey, secret, endpoint, uriPath, 
 	client := &http.Client{} // no Timeout: the caller's context cancels
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, resp.Header, nil, err
 	}
-	return resp.StatusCode, respBody, nil
+	return resp.StatusCode, resp.Header, respBody, nil
 }
 
 // signedCopyObject performs an S3 CopyObject: PUT the destination
