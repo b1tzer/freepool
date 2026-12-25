@@ -139,6 +139,17 @@ func (f *fakeS3) get(key string) ([]byte, bool) {
 // setupDavTest installs a SQLite store, one fake backend and DAV
 // settings (enabled, user dav / password secret) as the process
 // globals, and returns the store and the fake backend.
+// withSmallRelayThreshold lowers the download-relay threshold to
+// 1 MiB for the duration of the test, so the 302 branch stays
+// reachable with small files (the production threshold is 100 MiB;
+// a >100 MiB test file would be wasteful). Restored by cleanup.
+func withSmallRelayThreshold(t *testing.T) {
+	t.Helper()
+	old := davRelayDownloadThreshold
+	davRelayDownloadThreshold = 1 << 20
+	t.Cleanup(func() { davRelayDownloadThreshold = old })
+}
+
 func setupDavTest(t *testing.T) (Store, *fakeS3) {
 	t.Helper()
 	s := testStore(t)
@@ -302,6 +313,7 @@ func TestDavIfParsing(t *testing.T) {
 }
 
 func TestDavRoundTrip(t *testing.T) {
+	withSmallRelayThreshold(t)
 	s, fake := setupDavTest(t)
 	_ = s
 	// MKCOL, twice: 201 then 405.
@@ -364,7 +376,9 @@ func TestDavRoundTrip(t *testing.T) {
 		t.Fatalf("small GET must not redirect, got Location %q", loc)
 	}
 	// Large GET redirects to the presigned URL; following it serves
-	// the bytes.
+	// the bytes. (The threshold is lowered to 1 MiB for this test,
+	// so the 2 MiB file is above it; at the production 100 MiB
+	// threshold it would relay — see TestDavSmallGetRelays.)
 	big := strings.Repeat("x", 2<<20)
 	rec = davReq(t, "PUT", "/dav/docs/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
 	if rec.Code != http.StatusCreated {
@@ -738,11 +752,11 @@ func TestDavLargePutRelays(t *testing.T) {
 	}
 }
 
-// TestDavSmallGetRelays: a plain GET on a small file is relayed
-// (200 with the bytes, never a redirect) — floccus sets fetch
-// redirect:'manual' and treats ANY 3xx as E033, so a 302 on download
-// broke its sync the same way a 307 on upload did. A large GET still
-// 302s to the presigned URL.
+// TestDavSmallGetRelays: a plain GET on a file under the relay
+// threshold is relayed (200 with the bytes, never a redirect) —
+// floccus sets fetch redirect:'manual' and treats ANY 3xx as E033,
+// so a 302 on download broke its sync the same way a 307 on upload
+// did. A GET above the threshold still 302s to the presigned URL.
 func TestDavSmallGetRelays(t *testing.T) {
 	s, fake := setupDavTest(t)
 	_ = s
@@ -764,11 +778,23 @@ func TestDavSmallGetRelays(t *testing.T) {
 	if cl := rec.Header().Get("Content-Length"); cl != "11" {
 		t.Fatalf("small GET Content-Length %q, want \"11\"", cl)
 	}
+	// A 2 MiB file is under the production 100 MiB threshold, so it
+	// relays too.
 	big := strings.Repeat("x", 2<<20)
 	rec = davReq(t, "PUT", "/dav/g/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("PUT big: got %d, want 201: %s", rec.Code, rec.Body.String())
 	}
+	rec = davReq(t, "GET", "/dav/g/big.bin", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("2 MiB GET: got %d, want 200 (relayed, under 100 MiB): %s", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("2 MiB GET must not redirect, got Location %q", loc)
+	}
+	// With the threshold lowered to 1 MiB, the same file is above it
+	// and takes the presigned-URL redirect.
+	withSmallRelayThreshold(t)
 	rec = davReq(t, "GET", "/dav/g/big.bin", "", nil)
 	if rec.Code != http.StatusFound {
 		t.Fatalf("large GET: got %d, want 302", rec.Code)
@@ -783,6 +809,7 @@ func TestDavSmallGetRelays(t *testing.T) {
 // intents whose client PUT to the presigned URL but never called
 // /complete — the upload becomes visible on next DAV access.
 func TestDavLazyCompleteRestIntent(t *testing.T) {
+	withSmallRelayThreshold(t)
 	s, fake := setupDavTest(t)
 	big := strings.Repeat("y", 1<<20)
 	intent, ierr := createUploadIntent(uploadIntentRequest{
