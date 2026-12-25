@@ -3,6 +3,7 @@ import {
   Check,
   Cloud,
   Copy,
+  HardDrive,
   Plus,
   RefreshCw,
   Server,
@@ -500,7 +501,26 @@ export function DevicesPage({
               <Skeleton className="h-16 w-full" />
             </div>
           ) : backends.length === 0 ? (
-            <p className="text-sm text-muted-foreground">没有配置后端。先添加一台服务器或一个 S3 桶。</p>
+            <div className="flex flex-col items-center gap-2 py-12 text-center">
+              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
+                <HardDrive className="size-7 text-primary" />
+              </span>
+              <p className="font-medium tracking-tight">还没有添加设备</p>
+              <p className="text-sm text-muted-foreground">加一台服务器或一个 S3 桶，文件才有地方放。</p>
+              <RoButton readOnly={readOnly}>
+                <Button
+                  disabled={readOnly}
+                  className="mt-2"
+                  onClick={() => {
+                    resetAddForm();
+                    setAddOpen(true);
+                  }}
+                >
+                  <Plus className="size-4" />
+                  添加设备
+                </Button>
+              </RoButton>
+            </div>
           ) : (
             <Table>
               <TableHeader>
@@ -522,7 +542,15 @@ export function DevicesPage({
                     <TableRow key={b.name}>
                       <TableCell>
                         <span className="flex items-center gap-2 font-medium">
-                          <KindIcon className="size-4 shrink-0 text-muted-foreground" />
+                          <span
+                            className={`flex size-7 shrink-0 items-center justify-center rounded-md ${
+                              b.kind === "disk"
+                                ? "bg-primary/10 text-primary"
+                                : "bg-teal-500/10 text-teal-600 dark:text-teal-400"
+                            }`}
+                          >
+                            <KindIcon className="size-4" />
+                          </span>
                           {b.name}
                           <Badge variant="outline">{b.kind === "disk" ? "服务器" : "S3"}</Badge>
                         </span>
@@ -555,7 +583,7 @@ export function DevicesPage({
                       <TableCell>
                         <span className="flex items-center gap-1.5 text-sm">
                           <span
-                            className={`size-2 shrink-0 rounded-full ${b.is_up ? "bg-green-500" : "bg-destructive"}`}
+                            className={`size-2 shrink-0 rounded-full ${b.is_up ? "bg-emerald-500" : "bg-destructive"}`}
                           />
                           {b.is_up ? "在线" : "离线"}
                         </span>

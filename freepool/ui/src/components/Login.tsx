@@ -54,8 +54,12 @@ export function Login({ onAuthed }: { onAuthed: () => void }) {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center px-4 py-10">
-      <Card className="w-full max-w-md">
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4 py-10">
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -top-32 left-1/2 h-96 w-96 -translate-x-1/2 rounded-full bg-primary/10 blur-3xl"
+      />
+      <Card className="relative w-full max-w-md shadow-lg">
         <CardHeader className="items-center text-center">
           <span className="mb-1 flex size-12 items-center justify-center rounded-xl bg-primary text-primary-foreground">
             <Database className="size-6" />

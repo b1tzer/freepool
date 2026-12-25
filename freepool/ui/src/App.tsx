@@ -25,6 +25,9 @@ export default function App() {
   // v0.8.1: Dashboard's 添加设备 button sets this, then navigates to
   // the Devices page, which opens its add dialog once and consumes it.
   const [devicesAddOpen, setDevicesAddOpen] = useState(false);
+  // v0.9.0: same one-shot pattern for the palette's 上传文件 action —
+  // navigate to Files, which opens the file picker once and consumes it.
+  const [filesUploadOpen, setFilesUploadOpen] = useState(false);
 
   const requestAddDevice = useCallback(() => {
     setDevicesAddOpen(true);
@@ -32,6 +35,13 @@ export default function App() {
   }, []);
 
   const onAddOpenConsumed = useCallback(() => setDevicesAddOpen(false), []);
+
+  const requestUpload = useCallback(() => {
+    setFilesUploadOpen(true);
+    setView("files");
+  }, []);
+
+  const onUploadOpenConsumed = useCallback(() => setFilesUploadOpen(false), []);
 
   // Boot: probe the stored login (localStorage token or OAuth
   // session cookie). 401 is expected with a stale token — show the
@@ -125,6 +135,8 @@ export default function App() {
       onNavigate={setView}
       onRefresh={() => setRefreshTick((t) => t + 1)}
       onLogout={() => void onLogout()}
+      onAddDevice={requestAddDevice}
+      onUpload={requestUpload}
       lastUpdated={lastUpdated}
       readOnly={!!runningMigration}
       migrationLabel={
@@ -151,7 +163,15 @@ export default function App() {
           onAddOpenConsumed={onAddOpenConsumed}
         />
       )}
-      {view === "files" && <FilesPage refreshTick={refreshTick} onLoaded={onLoaded} readOnly={!!runningMigration} />}
+      {view === "files" && (
+        <FilesPage
+          refreshTick={refreshTick}
+          onLoaded={onLoaded}
+          readOnly={!!runningMigration}
+          uploadOpenRequest={filesUploadOpen}
+          onUploadOpenConsumed={onUploadOpenConsumed}
+        />
+      )}
       {view === "trash" && <TrashPage refreshTick={refreshTick} onLoaded={onLoaded} readOnly={!!runningMigration} />}
       {view === "audit" && <AuditPage refreshTick={refreshTick} onLoaded={onLoaded} />}
       {view === "settings" && <SettingsPage refreshTick={refreshTick} onLoaded={onLoaded} />}

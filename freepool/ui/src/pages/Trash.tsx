@@ -157,8 +157,10 @@ export function TrashPage({
             </div>
           ) : folders.length === 0 && files.length === 0 ? (
             <div className="flex flex-col items-center gap-2 px-4 py-16 text-center">
-              <Trash2 className="size-10 text-muted-foreground" />
-              <p className="font-medium">回收站是空的</p>
+              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
+                <Trash2 className="size-7 text-primary" />
+              </span>
+              <p className="font-medium tracking-tight">回收站是空的</p>
               <p className="text-sm text-muted-foreground">删除的文件会在这里保留 {retentionDays} 天，期间可以恢复。</p>
             </div>
           ) : (
