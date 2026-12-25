@@ -6,35 +6,48 @@ import { AppShell, type View } from "@/components/layout";
 import { Login } from "@/components/Login";
 import { clearToken, fetchMigrations, fetchQuota, logout, UnauthorizedError } from "@/lib/api";
 import type { MigrationJob } from "@/lib/types";
+import type { SearchResult } from "@/lib/types";
 import { ThemeProvider } from "@/lib/theme";
 import { AuditPage } from "@/pages/Audit";
-import { Dashboard } from "@/pages/Dashboard";
-import { DevicesPage } from "@/pages/Devices";
 import { FilesPage } from "@/pages/Files";
+import { RecentPage } from "@/pages/Recent";
+import { SearchResultsPage } from "@/pages/SearchResults";
 import { SettingsPage } from "@/pages/Settings";
+import { StarredPage } from "@/pages/Starred";
+import { StoragePage } from "@/pages/Storage";
 import { TrashPage } from "@/pages/Trash";
 
 export default function App() {
   const [booted, setBooted] = useState(false);
   const [authed, setAuthed] = useState(false);
-  const [view, setView] = useState<View>("dashboard");
+  // v0.14.0: Files is the landing page.
+  const [view, setView] = useState<View>("files");
   const [refreshTick, setRefreshTick] = useState(0);
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [runningMigration, setRunningMigration] = useState<MigrationJob | null>(null);
   const [migrationTick, setMigrationTick] = useState(0);
-  // v0.8.1: Dashboard's 添加设备 button sets this, then navigates to
-  // the Devices page, which opens its add dialog once and consumes it.
-  const [devicesAddOpen, setDevicesAddOpen] = useState(false);
+  // v0.8.1: the palette's 添加设备 action sets this, then navigates
+  // to the Storage page, which opens its add dialog once and
+  // consumes it.
+  const [storageAddOpen, setStorageAddOpen] = useState(false);
   // v0.9.0: same one-shot pattern for the palette's 上传文件 action —
   // navigate to Files, which opens the file picker once and consumes it.
   const [filesUploadOpen, setFilesUploadOpen] = useState(false);
+  // Backend scope on Files (toolbar dropdown; Storage 查看文件 and
+  // the palette's per-backend entries set it).
+  const [backendScope, setBackendScope] = useState("");
+  // Folder navigation requests (search results, Recent, Starred,
+  // Storage): Files navigates to the folder, optionally with an
+  // item selected.
+  const [filesNav, setFilesNav] = useState<{ folderId: string; selectId?: string; nonce: number } | undefined>(undefined);
+  // Global search query for the search results page.
+  const [searchQuery, setSearchQuery] = useState("");
 
   const requestAddDevice = useCallback(() => {
-    setDevicesAddOpen(true);
-    setView("devices");
+    setStorageAddOpen(true);
+    setView("storage");
   }, []);
 
-  const onAddOpenConsumed = useCallback(() => setDevicesAddOpen(false), []);
+  const onAddOpenConsumed = useCallback(() => setStorageAddOpen(false), []);
 
   const requestUpload = useCallback(() => {
     setFilesUploadOpen(true);
@@ -42,6 +55,30 @@ export default function App() {
   }, []);
 
   const onUploadOpenConsumed = useCallback(() => setFilesUploadOpen(false), []);
+
+  const viewFiles = useCallback((backend?: string) => {
+    if (backend !== undefined) setBackendScope(backend);
+    setFilesNav((prev) => ({ folderId: "", nonce: (prev?.nonce ?? 0) + 1 }));
+    setView("files");
+  }, []);
+
+  const openFolder = useCallback((folderId: string, selectId?: string) => {
+    setFilesNav((prev) => ({ folderId, selectId, nonce: (prev?.nonce ?? 0) + 1 }));
+    setView("files");
+  }, []);
+
+  const openSearchResult = useCallback(
+    (r: SearchResult) => {
+      if (r.type === "folder") openFolder(r.id);
+      else openFolder(r.folder_id || "", r.id);
+    },
+    [openFolder],
+  );
+
+  const submitSearch = useCallback((q: string) => {
+    setSearchQuery(q);
+    setView("search");
+  }, []);
 
   // Boot: probe the stored login (localStorage token or OAuth
   // session cookie). 401 is expected with a stale token — show the
@@ -70,9 +107,7 @@ export default function App() {
     };
   }, []);
 
-  const onLoaded = useCallback(() => {
-    setLastUpdated(new Date());
-  }, []);
+  const onLoaded = useCallback(() => {}, []);
 
   // v0.8.0: while any migration runs, all writes return 503 and the
   // UI goes read-only. Poll the migration list (cheap) so the banner
@@ -106,7 +141,6 @@ export default function App() {
     }
     clearToken();
     setAuthed(false);
-    setLastUpdated(null);
   }, []);
 
   if (!booted) {
@@ -122,7 +156,7 @@ export default function App() {
       <Login
         onAuthed={() => {
           setAuthed(true);
-          setView("dashboard");
+          setView("files");
           setRefreshTick((t) => t + 1);
         }}
       />
@@ -137,7 +171,9 @@ export default function App() {
       onLogout={() => void onLogout()}
       onAddDevice={requestAddDevice}
       onUpload={requestUpload}
-      lastUpdated={lastUpdated}
+      onViewFiles={viewFiles}
+      onSearchSubmit={submitSearch}
+      onOpenSearchResult={openSearchResult}
       readOnly={!!runningMigration}
       migrationLabel={
         runningMigration
@@ -145,23 +181,15 @@ export default function App() {
           : undefined
       }
     >
-      {view === "dashboard" && (
-        <Dashboard
-          refreshTick={refreshTick}
-          onLoaded={onLoaded}
-          readOnly={!!runningMigration}
-          onAddDevice={requestAddDevice}
-          onUpload={requestUpload}
-        />
-      )}
-      {view === "devices" && (
-        <DevicesPage
+      {view === "storage" && (
+        <StoragePage
           refreshTick={refreshTick}
           onLoaded={onLoaded}
           readOnly={!!runningMigration}
           onMigrationUpdate={onMigrationUpdate}
-          addOpenRequest={devicesAddOpen}
+          addOpenRequest={storageAddOpen}
           onAddOpenConsumed={onAddOpenConsumed}
+          onViewFiles={viewFiles}
         />
       )}
       {view === "files" && (
@@ -171,10 +199,40 @@ export default function App() {
           readOnly={!!runningMigration}
           uploadOpenRequest={filesUploadOpen}
           onUploadOpenConsumed={onUploadOpenConsumed}
+          backendScope={backendScope}
+          onBackendScopeChange={setBackendScope}
+          navigateTo={filesNav}
+        />
+      )}
+      {view === "recent" && (
+        <RecentPage
+          refreshTick={refreshTick}
+          onLoaded={onLoaded}
+          readOnly={!!runningMigration}
+          onOpenFolder={openFolder}
+        />
+      )}
+      {view === "starred" && (
+        <StarredPage
+          refreshTick={refreshTick}
+          onLoaded={onLoaded}
+          readOnly={!!runningMigration}
+          onOpenFolder={openFolder}
+        />
+      )}
+      {view === "search" && (
+        <SearchResultsPage
+          query={searchQuery}
+          refreshTick={refreshTick}
+          onLoaded={onLoaded}
+          readOnly={!!runningMigration}
+          onOpenFolder={openFolder}
         />
       )}
       {view === "trash" && <TrashPage refreshTick={refreshTick} onLoaded={onLoaded} readOnly={!!runningMigration} />}
-      {view === "audit" && <AuditPage refreshTick={refreshTick} onLoaded={onLoaded} />}
+      {view === "audit" && (
+        <AuditPage refreshTick={refreshTick} onLoaded={onLoaded} onBackToSettings={() => setView("settings")} />
+      )}
       {view === "settings" && <SettingsPage refreshTick={refreshTick} onLoaded={onLoaded} onNavigate={setView} />}
     </AppShell>
   );

@@ -146,6 +146,7 @@ func parseRedisFile(id string, m map[string]string) *fileRecord {
 	f.Bucket = m["bucket"]
 	f.ObjKey = m["obj_key"]
 	f.Status = m["status"]
+	f.Starred = m["starred"] == "1"
 	f.CreatedAt = parseRedisInt(m["created_at"])
 	f.Version = int(parseRedisInt(m["version"]))
 	if v, ok := m["expires_at"]; ok && v != "" {
@@ -870,6 +871,7 @@ func parseRedisFolder(id string, m map[string]string) *Folder {
 		ID:        id,
 		ParentID:  m["parent_id"],
 		Name:      m["name"],
+		Starred:   m["starred"] == "1",
 		CreatedAt: parseRedisInt(m["created_at"]),
 		UpdatedAt: parseRedisInt(m["updated_at"]),
 	}
@@ -1107,6 +1109,30 @@ func (s *redisStore) MoveFile(id, folderID string) (bool, error) {
 	}
 }
 
+func (s *redisStore) SetFileStarred(id string, starred bool) error {
+	ctx := context.Background()
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	val := "0"
+	if starred {
+		val = "1"
+	}
+	return s.client.HSet(ctx, fileKey(id), "starred", val).Err()
+}
+
+func (s *redisStore) SetFolderStarred(id string, starred bool) error {
+	ctx := context.Background()
+	if _, err := s.GetFolder(id); err != nil {
+		return err // ErrNotFound
+	}
+	val := "0"
+	if starred {
+		val = "1"
+	}
+	return s.client.HSet(ctx, folderKey(id), "starred", val).Err()
+}
+
 func (s *redisStore) SetFileFolderAndName(id, folderID, name string) error {
 	ctx := context.Background()
 	return s.client.HSet(ctx, fileKey(id),
@@ -1136,13 +1162,33 @@ func (s *redisStore) AppendAudit(e AuditEntry) error {
 	return err
 }
 
-func (s *redisStore) ListAudit(limit int, action string) ([]AuditEntry, error) {
+func (s *redisStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 	ctx := context.Background()
 	// Fetch generously, then filter in Go: the newest entries for a
-	// rare action may sit far down the list.
-	raw, err := s.client.LRange(ctx, redisPrefix+"audit", 0, 999).Result()
+	// rare action may sit far down the list. The list is trimmed
+	// to 10000, so fetching the whole list stays personal-scale.
+	raw, err := s.client.LRange(ctx, redisPrefix+"audit", 0, 9999).Result()
 	if err != nil {
 		return nil, err
+	}
+	q := strings.ToLower(f.Query)
+	match := func(e AuditEntry) bool {
+		if f.Action != "" && e.Action != f.Action {
+			return false
+		}
+		if f.Backend != "" && e.Backend != f.Backend {
+			return false
+		}
+		if f.Result != "" && e.Result != f.Result {
+			return false
+		}
+		if q != "" {
+			hay := strings.ToLower(e.Action + "\x00" + e.Name + "\x00" + e.Detail + "\x00" + e.Error)
+			if !strings.Contains(hay, q) {
+				return false
+			}
+		}
+		return true
 	}
 	var out []AuditEntry
 	for _, r := range raw {
@@ -1150,7 +1196,7 @@ func (s *redisStore) ListAudit(limit int, action string) ([]AuditEntry, error) {
 		if err := json.Unmarshal([]byte(r), &e); err != nil {
 			continue
 		}
-		if action != "" && e.Action != action {
+		if !match(e) {
 			continue
 		}
 		out = append(out, e)

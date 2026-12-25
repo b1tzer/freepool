@@ -43,10 +43,14 @@ func authed(r *http.Request) bool {
 	return token != "" && r.Header.Get("Authorization") == "Bearer "+token
 }
 
-// requireAuth accepts a Bearer token OR a valid OAuth session
+// requireAuth accepts a Bearer token (API token or a password
+// session token, see auth_password.go) OR a valid OAuth session
 // cookie (see auth.go). /api/health is public and does not call it.
 func requireAuth(w http.ResponseWriter, r *http.Request) bool {
 	if authed(r) {
+		return true
+	}
+	if _, ok := authedPasswordSession(r); ok {
 		return true
 	}
 	if _, _, ok := authedSession(r); ok {
@@ -137,13 +141,15 @@ func normalizePrefix(p string) string {
 }
 
 // folderEntry is one direct subfolder of a listed folder, with
-// recursive file counts (all live files in its subtree). The id is
-// what the UI navigates and acts on; name is the display name.
+// recursive file counts (all live files in its subtree) and the
+// recursive total size. The id is what the UI navigates and acts
+// on; name is the display name.
 type folderEntry struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Count int    `json:"count"`
-	Size  int64  `json:"size"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Count   int    `json:"count"`
+	Size    int64  `json:"size"`
+	Starred bool   `json:"starred"`
 }
 
 // folderView is the data behind GET /api/files and GET /api/folders:
@@ -182,7 +188,7 @@ func loadFolderView(folderID string, trash bool) (*folderView, error) {
 	// folder (recursive counts, matching the old prefix aggregation).
 	stats := map[string]*folderEntry{}
 	for _, f := range allFolders {
-		stats[f.ID] = &folderEntry{ID: f.ID, Name: f.Name}
+		stats[f.ID] = &folderEntry{ID: f.ID, Name: f.Name, Starred: f.Starred}
 	}
 	// isLive reports whether a row belongs in this view.
 	isLive := func(f FileRow) bool {
@@ -364,10 +370,31 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 				ParentID string `json:"parent_id"`
 				Name     string `json:"name"`
 				Path     string `json:"path"`
+				Size     int64  `json:"size"`
+				Starred  bool   `json:"starred"`
 			}
 			byID := map[string]Folder{}
 			for _, f := range all {
 				byID[f.ID] = f
+			}
+			// Recursive sizes: each live file adds its size to
+			// every ancestor folder (same aggregation as
+			// loadFolderView, one pass over the file table).
+			sizes := map[string]int64{}
+			if allFiles, err := store.ListAllFiles(); err == nil {
+				parentOf := map[string]string{}
+				for _, f := range all {
+					parentOf[f.ID] = f.ParentID
+				}
+				for _, f := range allFiles {
+					if f.Status != "completed" || f.DeletedAt != nil {
+						continue
+					}
+					for cur := f.FolderID; cur != ""; {
+						sizes[cur] += f.Size
+						cur = parentOf[cur]
+					}
+				}
 			}
 			out := []treeFolder{}
 			for _, f := range all {
@@ -384,7 +411,8 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 				}
 				out = append(out, treeFolder{
 					ID: f.ID, ParentID: f.ParentID, Name: f.Name,
-					Path: strings.Join(segs, "/")})
+					Path: strings.Join(segs, "/"),
+					Size: sizes[f.ID], Starred: f.Starred})
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"folders": out})
 			return
@@ -568,6 +596,28 @@ func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 			Name: f.Name, Result: "ok",
 			Detail: fmt.Sprintf(`{"old_parent_id":%q,"parent_id":%q}`, f.ParentID, parentID)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "folder_id": id, "parent_id": parentID})
+	case "star":
+		// POST /api/folders/<id>/star {"starred": true|false} —
+		// the folder-only spelling (POST /api/files/<id>/star
+		// accepts a folder id too). The body was already read
+		// above, before the switch — do not re-read it.
+		starred, ok := starredFromData(data)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "starred must be true or false")
+			return
+		}
+		if _, err := store.GetFolder(id); err != nil {
+			writeErr(w, http.StatusNotFound, "folder not found")
+			return
+		}
+		if err := store.SetFolderStarred(id, starred); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "star", FileID: id, Result: "ok",
+			Detail: fmt.Sprintf(`{"type":"folder","starred":%v}`, starred)})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "id": id, "type": "folder", "starred": starred})
 	default:
 		writeErr(w, http.StatusNotFound, "not found")
 	}
@@ -1709,7 +1759,12 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 
 // handleAudit serves GET /api/audit?limit=100&action=purge — the
 // newest audit entries first. limit defaults to 100, clamped to
-// 1..500.
+// 1..500. Filters (all optional, combined with AND):
+//   - action: exact action name (e.g. purge, login, star)
+//   - q: case-insensitive substring over action, name (virtual
+//     path), detail and error message
+//   - backend: exact backend name
+//   - result: ok | failed
 func handleAudit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || !requireAuth(w, r) {
 		return
@@ -1726,7 +1781,12 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 	if limit > 500 {
 		limit = 500
 	}
-	entries, err := store.ListAudit(limit, r.URL.Query().Get("action"))
+	entries, err := store.ListAudit(limit, AuditFilter{
+		Action:  r.URL.Query().Get("action"),
+		Query:   r.URL.Query().Get("q"),
+		Backend: r.URL.Query().Get("backend"),
+		Result:  r.URL.Query().Get("result"),
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1735,6 +1795,193 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 		entries = []AuditEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "limit": limit})
+}
+
+// searchResult is one hit of GET /api/files/search. Path is the
+// full virtual path ("照片/2026/a.jpg"); folder_id is the
+// containing folder ("" = root), so the UI can open the folder and
+// select the item. For files updated_at is the creation time (file
+// rows carry no updated_at); folders carry their own.
+type searchResult struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"` // "file" | "folder"
+	Backend   string `json:"backend,omitempty"`
+	Size      int64  `json:"size"`
+	FolderID  string `json:"folder_id"`
+	Path      string `json:"path"`
+	Starred   bool   `json:"starred"`
+	Status    string `json:"status,omitempty"` // files only: completed | deleted
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// handleFileSearch serves GET /api/files/search?q=<query>
+// (&backend=<name>&starred=true&limit=<n>): a case-insensitive
+// substring match on name across ALL files and folders on ALL
+// backends, from the metadata store (real data only — never the
+// backend buckets). Files in any status that has an object or a
+// trash row count (completed + deleted); unfinished intents and
+// expired rows do not. A ?backend= filter matches files on that
+// backend only and excludes folders (they are backend-independent).
+// A ?starred=true|false filter matches only starred / unstarred
+// items. An empty q is NOT an error: it returns the most recently
+// updated items first (the 最近使用 page, the 已加星标 page with
+// ?starred=true, and the search box's empty state all read from
+// this); with an empty q, deleted files are excluded. Limit
+// defaults to 50, clamped to 1..200.
+func handleFileSearch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || !requireAuth(w, r) {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	backend := r.URL.Query().Get("backend")
+	starredFilter, starredSet := false, false
+	if v := r.URL.Query().Get("starred"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			starredFilter, starredSet = b, true
+		}
+	}
+	limit := 50
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	needle := strings.ToLower(q)
+	allFolders, err := store.ListAllFolders()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	allFiles, err := store.ListAllFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// Folder paths and recursive sizes, in memory (one pass each).
+	parentOf := map[string]string{}
+	byID := map[string]Folder{}
+	for _, f := range allFolders {
+		parentOf[f.ID] = f.ParentID
+		byID[f.ID] = f
+	}
+	folderPathOf := func(id string) string {
+		var segs []string
+		for cur := id; cur != ""; {
+			f, ok := byID[cur]
+			if !ok {
+				break
+			}
+			segs = append([]string{f.Name}, segs...)
+			cur = f.ParentID
+		}
+		return strings.Join(segs, "/")
+	}
+	sizes := map[string]int64{}
+	for _, f := range allFiles {
+		if f.Status != "completed" || f.DeletedAt != nil {
+			continue
+		}
+		for cur := f.FolderID; cur != ""; {
+			sizes[cur] += f.Size
+			cur = parentOf[cur]
+		}
+	}
+	var out []searchResult
+	for _, f := range allFiles {
+		if f.Status != "completed" && f.Status != "deleted" {
+			continue
+		}
+		if q == "" && (f.Status == "deleted" || f.DeletedAt != nil) {
+			continue
+		}
+		if backend != "" && f.Backend != backend {
+			continue
+		}
+		if starredSet && f.Starred != starredFilter {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(f.Name), needle) {
+			continue
+		}
+		path := f.Name
+		if fp := folderPathOf(f.FolderID); fp != "" {
+			path = fp + "/" + f.Name
+		}
+		out = append(out, searchResult{
+			ID: f.ID, Name: f.Name, Type: "file", Backend: f.Backend,
+			Size: f.Size, FolderID: f.FolderID, Path: path,
+			Starred: f.Starred, Status: f.Status,
+			CreatedAt: f.CreatedAt, UpdatedAt: f.CreatedAt})
+	}
+	if backend == "" {
+		for _, f := range allFolders {
+			if starredSet && f.Starred != starredFilter {
+				continue
+			}
+			if q != "" && !strings.Contains(strings.ToLower(f.Name), needle) {
+				continue
+			}
+			out = append(out, searchResult{
+				ID: f.ID, Name: f.Name, Type: "folder",
+				Size: sizes[f.ID], FolderID: f.ParentID,
+				Path: folderPathOf(f.ID), Starred: f.Starred,
+				CreatedAt: f.CreatedAt, UpdatedAt: f.UpdatedAt})
+		}
+	}
+	if q == "" {
+		// Empty q: most recently updated first (the 最近使用 view).
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].UpdatedAt != out[j].UpdatedAt {
+				return out[i].UpdatedAt > out[j].UpdatedAt
+			}
+			li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return out[i].ID < out[j].ID
+		})
+	} else {
+		sort.Slice(out, func(i, j int) bool {
+			li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			return out[i].ID < out[j].ID
+		})
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	if out == nil {
+		out = []searchResult{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": out, "q": q, "limit": limit})
+}
+
+// readStarredBody parses a {"starred": bool} body for the star
+// endpoints. ok=false means the field is missing or not a boolean.
+func readStarredBody(r *http.Request) (bool, bool, error) {
+	data, err := readBody(r)
+	if err != nil {
+		return false, false, err
+	}
+	v, ok := starredFromData(data)
+	return v, ok, nil
+}
+
+// starredFromData reads the starred flag from an already-parsed
+// body (handleFolderByID reads the body once, before its switch).
+func starredFromData(data map[string]any) (bool, bool) {
+	v, ok := data["starred"].(bool)
+	return v, ok
 }
 
 // handleFileByID serves /api/files/<id> (DELETE = soft-delete),
@@ -1765,13 +2012,65 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
 		return
 	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/files/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	// GET /api/files/search is a read, not a file id: it must not
+	// be blocked by the migration freeze below (file ids are
+	// 16-hex, so "search" can never be one).
+	if len(parts) == 1 && parts[0] == "search" && r.Method == http.MethodGet {
+		handleFileSearch(w, r)
+		return
+	}
 	// Every branch below is a write (purge-all, purge, delete,
-	// restore, move); there is no GET on this route.
+	// restore, move, star); there is no GET on this route.
 	if !requireNotFrozen(w) {
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/api/files/")
-	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	// Star a file or a folder: POST /api/files/<id>/star
+	// {"starred": true|false}. File ids and folder ids live in
+	// different tables, so resolve by trying both.
+	if len(parts) == 2 && parts[1] == "star" && r.Method == http.MethodPost {
+		fid := parts[0]
+		starred, ok, err := readStarredBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "starred must be true or false")
+			return
+		}
+		if _, err := store.GetFile(fid); err == nil {
+			if err := store.SetFileStarred(fid, starred); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			recordAudit(AuditEntry{Action: "star", FileID: fid, Result: "ok",
+				Detail: fmt.Sprintf(`{"type":"file","starred":%v}`, starred)})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "id": fid, "type": "file", "starred": starred})
+			return
+		} else if !errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if _, err := store.GetFolder(fid); err == nil {
+			if err := store.SetFolderStarred(fid, starred); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			recordAudit(AuditEntry{Action: "star", FileID: fid, Result: "ok",
+				Detail: fmt.Sprintf(`{"type":"folder","starred":%v}`, starred)})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "id": fid, "type": "folder", "starred": starred})
+			return
+		} else if !errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, "file or folder not found")
+		return
+	}
 	// Empty the trash: purge every trashed file, report per-file
 	// outcomes. Serialized with reconcile by the same mutex.
 	if len(parts) == 1 && parts[0] == "purge-all" && r.Method == http.MethodPost {

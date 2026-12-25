@@ -1,7 +1,12 @@
-// Files page (v0.13.0): thin — state + API calls only. All
+// Files page (v0.14.0): thin — state + API calls only. All
 // rendering goes through the shared file-manager set:
-// FileToolbar, FileBreadcrumbs, FileList (rows/cards, multi-select,
-// bulk bar, context menu, drag-drop), UploadTaskList and FileDialogs.
+// FileToolbar (with the backend scope dropdown and the "?" help
+// popover), FileBreadcrumbs, FileList (rows/cards, multi-select,
+// floating bulk bar, context menu, drag-drop, drag-to-move,
+// rubber-band selection, star column), the 198px drop zone and
+// FileDialogs. Uploads go through the shared queue; the task
+// panel itself is global (AppShell) and only refreshes this list
+// on completion.
 import { Folder as FolderIcon, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -18,46 +23,34 @@ import {
   FolderDeletedDialog,
   MoveDialog,
   RenameDialog,
-  UploadTaskList,
   fileItemFromRow,
   folderItemFromEntry,
+  validateFolderName,
   type FileBulkAction,
   type FileItem,
   type FileMenuAction,
   type FileSortKey,
+  type ScopeBackend,
 } from "@/components/file-manager";
 import {
   MAX_UPLOAD_BYTES,
-  abortMultipart,
-  buildUploadTaskRows,
-  cancelUploadTask,
   createFolder,
   deleteFolder,
-  discardUpload,
-  discardUploadTaskRow,
   downloadUrl,
   enqueueUploads,
+  fetchBackends,
   fetchFolder,
   fetchFolderTree,
-  fetchPendingUploads,
-  getUploadTasks,
-  loadMultipartStates,
   moveFile,
   moveFolder,
-  reconcileTasksWithPending,
-  removeMultipartState,
   renameFile,
   renameFolder,
   softDeleteFile,
+  starItem,
   subscribeUploadTasks,
 } from "@/lib/api";
-import type {
-  MultipartState,
-  PendingUpload,
-  UploadTaskRow,
-  UploadTaskSnapshot,
-} from "@/lib/api";
 import type { FileRow, FolderView, TreeFolder } from "@/lib/types";
+import { validateMove } from "./fileActions";
 
 export function FilesPage({
   refreshTick,
@@ -65,6 +58,9 @@ export function FilesPage({
   readOnly,
   uploadOpenRequest,
   onUploadOpenConsumed,
+  backendScope,
+  onBackendScopeChange,
+  navigateTo,
 }: {
   refreshTick: number;
   onLoaded: () => void;
@@ -73,6 +69,11 @@ export function FilesPage({
   // picker once, then consume (same pattern as v0.8.1 add-device).
   uploadOpenRequest?: boolean;
   onUploadOpenConsumed?: () => void;
+  backendScope?: string;
+  onBackendScopeChange?: (scope: string) => void;
+  // Set by search results / Recent / Starred / Storage: navigate
+  // to a folder, optionally with an item selected.
+  navigateTo?: { folderId: string; selectId?: string; nonce: number };
 }) {
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
@@ -80,6 +81,8 @@ export function FilesPage({
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<FileSortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
+  const [scopeBackends, setScopeBackends] = useState<ScopeBackend[]>([]);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
     try {
       return localStorage.getItem("freepool-files-view") === "grid" ? "grid" : "list";
@@ -100,61 +103,22 @@ export function FilesPage({
   >(null);
   const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // v0.12.0: one unified upload task list. Task records live in the
-  // module-scope queue in lib/api.ts (localStorage, this browser
-  // only); server pending rows merge into the same list. Completed
-  // and failed tasks stay as history; unfinished ones sit on top
-  // with Resume / Discard.
-  const [taskSnap, setTaskSnap] = useState<UploadTaskSnapshot>(() => getUploadTasks());
-  const [pending, setPending] = useState<PendingUpload[]>([]);
-  const [mpStates, setMpStates] = useState<MultipartState[]>([]);
-  const [resumeTarget, setResumeTarget] = useState<{ state: MultipartState; taskId?: string } | null>(null);
-  const [retryTarget, setRetryTarget] = useState<{
-    taskId: string;
-    name: string;
-    size: number;
-    folderId: string;
-    backendPin?: string;
-    resumeState?: MultipartState;
-    fileId?: string;
-    kind: "single" | "multipart" | "relay";
-  } | null>(null);
-  const [discardTarget, setDiscardTarget] = useState<UploadTaskRow | null>(null);
-  const resumeInputRef = useRef<HTMLInputElement>(null);
-  const retryInputRef = useRef<HTMLInputElement>(null);
   const completedSeenRef = useRef<Set<string>>(new Set());
   const failedToastedRef = useRef<Set<string>>(new Set());
 
-  const taskRows = useMemo(
-    () => buildUploadTaskRows(taskSnap, pending, mpStates),
-    [taskSnap, pending, mpStates],
-  );
-
-  const loadPending = useCallback(async () => {
-    try {
-      const d = await fetchPendingUploads();
-      const rows = d.uploads || [];
-      setPending(rows);
-      // Drop saved progress whose server row is gone (completed or
-      // expired): it can never resume.
-      const live = new Set(rows.map((r) => r.id));
-      const states = loadMultipartStates();
-      const kept = states.filter((s) => live.has(s.file_id));
-      if (kept.length !== states.length) {
-        for (const s of states) if (!live.has(s.file_id)) removeMultipartState(s.file_id);
-      }
-      setMpStates(kept);
-      reconcileTasksWithPending(rows);
-    } catch {
-      // The pending list is advisory; a failed load must not block
-      // the file list. Local progress is still shown on retry.
-      setMpStates(loadMultipartStates());
-    }
-  }, []);
-
+  // Navigation requests from search / Recent / Starred / Storage.
   useEffect(() => {
-    void loadPending();
-  }, [loadPending]);
+    if (!navigateTo) return;
+    setFolderId(navigateTo.folderId);
+  }, [navigateTo?.nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const preselect = useMemo(
+    () =>
+      navigateTo?.selectId
+        ? { ids: [navigateTo.selectId], nonce: navigateTo.nonce }
+        : undefined,
+    [navigateTo],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -173,9 +137,27 @@ export function FilesPage({
     void load();
   }, [load, refreshTick]);
 
+  // Backend list for the scope dropdown (name, kind, used/total,
+  // read-only mark).
+  useEffect(() => {
+    fetchBackends()
+      .then((d) =>
+        setScopeBackends(
+          (d.backends || []).map((b) => ({
+            name: b.name,
+            kind: b.kind,
+            usedBytes: b.used_bytes,
+            capacityBytes: b.capacity_bytes,
+            writeAllowed: b.write_allowed,
+          })),
+        ),
+      )
+      .catch(() => setScopeBackends([]));
+  }, [refreshTick]);
+
   // Task store subscription: refresh the file list when an upload
-  // finishes, and surface failures once (the list itself shows the
-  // error; the toast is the nudge).
+  // finishes, and surface failures once (the floating panel shows
+  // the tasks themselves).
   useEffect(
     () =>
       subscribeUploadTasks((snap) => {
@@ -191,19 +173,9 @@ export function FilesPage({
             finished = true;
           }
         }
-        setTaskSnap(snap);
-        // Keep the saved multipart progress fresh on every task
-        // update (localStorage read, no fetch): the rows show live
-        // part counts, and a failed multipart task gets its 继续上传
-        // button the moment it fails instead of after the next
-        // pending-list fetch.
-        setMpStates(loadMultipartStates());
-        if (finished) {
-          void load();
-          void loadPending();
-        }
+        if (finished) void load();
       }),
-    [load, loadPending],
+    [load],
   );
 
   // v0.9.0: the ⌘K palette's 上传文件 action navigates here with a
@@ -237,6 +209,11 @@ export function FilesPage({
 
   const doMove = async () => {
     if (!moveTargets) return;
+    const reason = await validateMove(moveTargets, moveDest);
+    if (reason) {
+      toast.error(reason);
+      return;
+    }
     try {
       for (const t of moveTargets) {
         if (t.kind === "file") await moveFile(t.id, moveDest);
@@ -250,12 +227,34 @@ export function FilesPage({
     }
   };
 
-  const doCreateFolder = async () => {
-    const n = createName.trim();
-    if (!n) {
-      toast.error("文件夹名称不能为空");
+  // Drag-to-move (row/card drop or breadcrumb drop): same
+  // validation, no dialog.
+  const doMoveItems = async (targets: FileItem[], targetId: string) => {
+    setDropTargetId(null);
+    const reason = await validateMove(targets, targetId);
+    if (reason) {
+      toast.error(reason);
       return;
     }
+    try {
+      for (const t of targets) {
+        if (t.kind === "file") await moveFile(t.id, targetId);
+        else await moveFolder(t.id, targetId);
+      }
+      toast.success(targets.length > 1 ? `已移动 ${targets.length} 个项目` : "已移动");
+      void load();
+    } catch (e) {
+      toast.error(`移动失败：${(e as Error).message}`);
+    }
+  };
+
+  const doCreateFolder = async () => {
+    const err = validateFolderName(createName, (view?.folders || []).map((f) => f.name));
+    if (err) {
+      toast.error(err);
+      return;
+    }
+    const n = createName.trim();
     try {
       await createFolder(folderId, n);
       toast.success("已创建文件夹");
@@ -326,6 +325,15 @@ export function FilesPage({
     }
   };
 
+  const doStar = async (item: FileItem) => {
+    try {
+      await starItem(item.kind, item.id, !item.starred);
+      void load();
+    } catch (e) {
+      toast.error(`星标失败：${(e as Error).message}`);
+    }
+  };
+
   const doDownload = async (id: string) => {
     try {
       const d = await downloadUrl(id);
@@ -337,7 +345,9 @@ export function FilesPage({
 
   // v0.12.0: uploads go through the shared queue (3 at a time).
   // Invalid files are rejected here with a toast and never become
-  // tasks; valid ones enqueue and run in order.
+  // tasks; valid ones enqueue and run in order. A backend scope
+  // pins the upload to that backend (same relay path the old
+  // per-device view used).
   const enqueueFiles = (files: File[]) => {
     const valid: File[] = [];
     for (const f of files) {
@@ -349,77 +359,26 @@ export function FilesPage({
         valid.push(f);
       }
     }
-    if (valid.length > 0) enqueueUploads(valid, { folderId });
-  };
-
-  // v0.12.0: retry a failed task. The file bytes are gone after a
-  // refresh, so the user re-selects the same file (name + size must
-  // match). A retry reuses the task record; a stale server row from
-  // the failed attempt is discarded first (except for a multipart
-  // resume, which continues the same row).
-  const doRetry = async (file: File) => {
-    const target = retryTarget;
-    if (!target) return;
-    setRetryTarget(null);
-    if (file.name !== target.name || file.size !== target.size) {
-      toast.error("请选择与失败任务相同的文件（名称和大小一致）。");
-      return;
-    }
-    if (target.resumeState) {
-      enqueueUploads([file], {
-        folderId: target.resumeState.folder_id,
-        reuseTaskId: target.taskId,
-        resume: target.resumeState,
-      });
-      return;
-    }
-    if (target.fileId) {
-      try {
-        if (target.kind === "multipart") await abortMultipart(target.fileId);
-        else await discardUpload(target.fileId);
-      } catch {
-        // Row already expired or gone — the retry still starts over.
-      }
-    }
-    enqueueUploads([file], {
-      folderId: target.folderId,
-      backendPin: target.backendPin,
-      reuseTaskId: target.taskId,
-    });
-  };
-
-  const doDiscard = async () => {
-    if (!discardTarget) return;
-    const target = discardTarget;
-    setDiscardTarget(null);
-    try {
-      await discardUploadTaskRow(target);
-      toast.success("已放弃上传");
-      void loadPending();
-      void load();
-    } catch (e) {
-      toast.error(`放弃失败：${(e as Error).message}`);
-      void loadPending();
-    }
-  };
-
-  // History rows (completed / failed) are local records only:
-  // removing one needs no confirmation.
-  const removeHistoryRow = async (row: UploadTaskRow) => {
-    try {
-      await discardUploadTaskRow(row);
-    } catch (e) {
-      toast.error(`移除失败：${(e as Error).message}`);
+    if (valid.length > 0) {
+      enqueueUploads(valid, { folderId, ...(backendScope ? { backendPin: backendScope } : {}) });
     }
   };
 
   const q = search.trim().toLowerCase();
   const folders = useMemo(() => {
     const list = (view?.folders || []).filter((f) => !q || f.name.toLowerCase().includes(q));
-    return list.sort((a, b) => a.name.localeCompare(b.name, "zh"));
-  }, [view, q]);
+    const cmp =
+      sortKey === "size"
+        ? (a: (typeof list)[number], b: (typeof list)[number]) => a.size - b.size
+        : (a: (typeof list)[number], b: (typeof list)[number]) => a.name.localeCompare(b.name, "zh");
+    return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
+  }, [view, q, sortKey, sortDesc]);
   const files = useMemo(() => {
-    const list = (view?.files || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+    // A backend scope filters files client-side; folders stay
+    // navigable (their contents filter the same way once opened).
+    const list = (view?.files || []).filter(
+      (f) => (!q || f.name.toLowerCase().includes(q)) && (!backendScope || f.backend === backendScope),
+    );
     const cmp =
       sortKey === "name"
         ? (a: FileRow, b: FileRow) => a.name.localeCompare(b.name, "zh")
@@ -427,7 +386,7 @@ export function FilesPage({
           ? (a: FileRow, b: FileRow) => a.size - b.size
           : (a: FileRow, b: FileRow) => a.created_at - b.created_at;
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [view, q, sortKey, sortDesc]);
+  }, [view, q, sortKey, sortDesc, backendScope]);
 
   const items: FileItem[] = useMemo(
     () => [...folders.map(folderItemFromEntry), ...files.map(fileItemFromRow)],
@@ -450,9 +409,12 @@ export function FilesPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree, moveTargets]);
 
-  const handleOpen = (item: FileItem) => {
+  const handleDoubleClick = (item: FileItem) => {
     if (item.kind === "folder") setFolderId(item.id);
-    else void doDownload(item.id);
+    else {
+      setRenameTarget({ kind: "file", id: item.id, name: item.name });
+      setRenameName(item.name);
+    }
   };
 
   const handleAction = (item: FileItem, action: FileMenuAction) => {
@@ -474,6 +436,9 @@ export function FilesPage({
       case "delete":
         setDeleteTarget({ kind: item.kind, id: item.id, name: item.name });
         break;
+      case "star":
+        void doStar(item);
+        break;
       default:
         break;
     }
@@ -492,6 +457,19 @@ export function FilesPage({
     enqueueFiles(dropped);
   };
 
+  // Breadcrumb drop: the dragged ids travel on the drag event
+  // (FileList sets them on dragstart).
+  const handleBreadcrumbDrop = (id: string, e: React.DragEvent) => {
+    setDropTargetId(null);
+    try {
+      const ids = JSON.parse(e.dataTransfer.getData("text/freepool-items") || "[]") as string[];
+      const targets = items.filter((i) => ids.includes(i.id));
+      if (targets.length > 0) void doMoveItems(targets, id);
+    } catch {
+      // Not a file drag — ignore.
+    }
+  };
+
   return (
     <div className="flex flex-col gap-4">
       <input
@@ -505,43 +483,14 @@ export function FilesPage({
           if (fs.length > 0) enqueueFiles(fs);
         }}
       />
-      {/* v0.11.0: resume picker — re-select the same file to
-          continue an unfinished multipart upload. */}
-      <input
-        ref={resumeInputRef}
-        type="file"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          e.target.value = "";
-          const target = resumeTarget;
-          setResumeTarget(null);
-          if (f && target) {
-            enqueueUploads([f], {
-              folderId: target.state.folder_id,
-              reuseTaskId: target.taskId,
-              resume: target.state,
-            });
-          }
-        }}
-      />
-      {/* v0.12.0: retry picker — re-select the same file to retry
-          a failed task (name + size must match). */}
-      <input
-        ref={retryInputRef}
-        type="file"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          e.target.value = "";
-          if (f) void doRetry(f);
-        }}
-      />
 
       <FileToolbar
         readOnly={readOnly}
         onUploadClick={() => fileInputRef.current?.click()}
         onNewFolder={() => setCreateOpen(true)}
+        backends={scopeBackends}
+        scope={backendScope}
+        onScopeChange={onBackendScopeChange}
         search={search}
         onSearchChange={setSearch}
         sortKey={sortKey}
@@ -550,44 +499,45 @@ export function FilesPage({
         onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
-        hint="单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。"
+        showHelp
       />
 
-      <FileBreadcrumbs items={breadcrumb} onNavigate={setFolderId} />
+      <FileBreadcrumbs
+        items={breadcrumb}
+        onNavigate={setFolderId}
+        onDropFolder={handleBreadcrumbDrop}
+        dropTargetId={dropTargetId}
+      />
 
-      {/* v0.12.0: one unified upload task list — active and queued
-          tasks on top, failed and completed history below. */}
-      <UploadTaskList
-        rows={taskRows}
-        readOnly={readOnly}
-        onCancel={(row) => {
-          if (row.taskId) cancelUploadTask(row.taskId);
+      {/* Drop zone: full-width, ~198px tall on desktop, clickable
+          and keyboard-selectable; files can also be dropped
+          anywhere on the list below. */}
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="上传文件：拖放文件到此处，或按 Enter 选择文件"
+        onClick={() => {
+          if (!readOnly) fileInputRef.current?.click();
         }}
-        onResume={(row) => {
-          if (row.resumeState) {
-            setResumeTarget({ state: row.resumeState, taskId: row.taskId });
-            resumeInputRef.current?.click();
+        onKeyDown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && !readOnly) {
+            e.preventDefault();
+            fileInputRef.current?.click();
           }
         }}
-        onRetry={(row) => {
-          if (!row.taskId) return;
-          setRetryTarget({
-            taskId: row.taskId,
-            name: row.name,
-            size: row.size,
-            folderId: row.folderId,
-            backendPin: row.backendPin,
-            resumeState: row.resumeState,
-            fileId: row.fileId,
-            kind: row.kind,
-          });
-          retryInputRef.current?.click();
+        onDragOver={(e) => {
+          e.preventDefault();
         }}
-        onDiscard={(row) => {
-          if (row.status === "queued" || row.serverOnly) setDiscardTarget(row);
-          else void removeHistoryRow(row);
+        onDrop={(e) => {
+          e.preventDefault();
+          handleDropFiles(Array.from(e.dataTransfer.files || []));
         }}
-      />
+        className="flex h-32 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-muted-foreground/30 transition-colors hover:border-primary/50 hover:bg-primary/5 md:h-[198px]"
+      >
+        <Upload className="size-7 text-muted-foreground" />
+        <p className="text-sm font-medium">拖放文件到此处上传</p>
+        <p className="text-xs text-muted-foreground">或点击选择文件</p>
+      </div>
 
       <FileList
         items={items}
@@ -598,7 +548,7 @@ export function FilesPage({
           <EmptyState
             icon={FolderIcon}
             title={q ? "没有匹配的文件" : "这个目录是空的"}
-            description={q ? "换个关键词再试。" : "上传文件或新建文件夹，也可以直接把文件拖进来。"}
+            description={q ? "换个关键词再试。" : "暂无文件。"}
             action={
               !q ? (
                 <RoButton readOnly={readOnly}>
@@ -614,15 +564,21 @@ export function FilesPage({
         dragHint="松开以上传到当前目录"
         onDropFiles={handleDropFiles}
         readOnly={readOnly}
-        onOpen={handleOpen}
+        onDoubleClick={handleDoubleClick}
         onAction={handleAction}
+        onToggleStar={doStar}
         onBulkAction={handleBulkAction}
+        onMoveItems={doMoveItems}
+        onDragTargetChange={setDropTargetId}
+        dropTargetId={dropTargetId}
+        preselect={preselect}
       />
 
       <CreateFolderDialog
         open={createOpen}
         name={createName}
         onNameChange={setCreateName}
+        existingNames={(view?.folders || []).map((f) => f.name)}
         onCreate={() => void doCreateFolder()}
         onClose={() => setCreateOpen(false)}
       />
@@ -661,7 +617,7 @@ export function FilesPage({
         description={
           deleteTarget?.kind === "folder"
             ? "里面的文件会全部进回收站，文件夹本身消失。"
-            : "只是放进回收站，7 天内可以恢复。"
+            : "只是放进回收站，可以恢复。"
         }
         confirmLabel="删除"
         onConfirm={() => void doDelete()}
@@ -671,24 +627,10 @@ export function FilesPage({
       <ConfirmDialog
         open={bulkDeleteTargets !== null}
         title={`删除 ${bulkDeleteTargets?.length ?? 0} 个项目？`}
-        description="文件会进回收站，文件夹里面的文件会全部进回收站，7 天内可以恢复。"
+        description="文件会进回收站，文件夹里面的文件会全部进回收站，可以恢复。"
         confirmLabel="删除"
         onConfirm={() => void doBulkDelete()}
         onClose={() => setBulkDeleteTargets(null)}
-      />
-
-      {/* Discard unfinished upload confirm (v0.11.0) */}
-      <ConfirmDialog
-        open={!!discardTarget}
-        title={`放弃上传「${discardTarget?.name}」？`}
-        description={
-          discardTarget?.kind === "multipart"
-            ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
-            : "这个没传完的文件会被丢弃，预留的空间会释放。"
-        }
-        confirmLabel="放弃"
-        onConfirm={() => void doDiscard()}
-        onClose={() => setDiscardTarget(null)}
       />
 
       {/* Folder deleted notice (v0.5: files went to trash) */}

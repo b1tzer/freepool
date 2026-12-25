@@ -1,17 +1,19 @@
-// ⌘K command palette (v0.9.0): navigation + common actions, no new
-// dependency — a controlled Dialog, opened from the header button or
-// Cmd/Ctrl+K. The Dialog is controlled via `open`, never a Trigger.
+// ⌘K command palette (v0.9.0, v0.14.0): navigation + common
+// actions, no new dependency — a controlled Dialog. It opens
+// ONLY from the terminal-icon button in the top bar; ⌘K now
+// focuses the global search box instead.
 import {
   ArrowUpToLine,
+  Clock,
   FileSearch,
   FolderOpen,
   HardDrive,
-  LayoutDashboard,
   Moon,
   Plus,
   RefreshCw,
   ScrollText,
   Settings,
+  Star,
   Sun,
   Trash2,
   type LucideIcon,
@@ -20,6 +22,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { fetchBackends } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
 import type { View } from "@/components/layout";
 
@@ -39,6 +42,7 @@ export function CommandPalette({
   onAddDevice,
   onUpload,
   onRefresh,
+  onViewFiles,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -46,20 +50,24 @@ export function CommandPalette({
   onAddDevice: () => void;
   onUpload: () => void;
   onRefresh: () => void;
+  onViewFiles: (backend: string) => void;
 }) {
   const { resolved, setTheme } = useTheme();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const [backendNames, setBackendNames] = useState<string[]>([]);
+
+  // Per-backend entries need the backend list; load it when the
+  // palette opens.
+  useEffect(() => {
+    if (!open) return;
+    fetchBackends()
+      .then((d) => setBackendNames((d.backends || []).map((b) => b.name)))
+      .catch(() => setBackendNames([]));
+  }, [open ]);
 
   const items: PaletteItem[] = useMemo(
     () => [
-      {
-        id: "nav-dashboard",
-        label: "前往概览",
-        keywords: "概览 dashboard overview home",
-        icon: LayoutDashboard,
-        run: () => onNavigate("dashboard"),
-      },
       {
         id: "nav-files",
         label: "前往文件",
@@ -68,11 +76,18 @@ export function CommandPalette({
         run: () => onNavigate("files"),
       },
       {
-        id: "nav-devices",
-        label: "前往设备",
-        keywords: "设备 devices backend storage",
-        icon: HardDrive,
-        run: () => onNavigate("devices"),
+        id: "nav-recent",
+        label: "前往最近使用",
+        keywords: "最近使用 recent history",
+        icon: Clock,
+        run: () => onNavigate("recent"),
+      },
+      {
+        id: "nav-starred",
+        label: "前往已加星标",
+        keywords: "已加星标 starred favorite star",
+        icon: Star,
+        run: () => onNavigate("starred"),
       },
       {
         id: "nav-trash",
@@ -80,6 +95,13 @@ export function CommandPalette({
         keywords: "回收站 trash recycle deleted",
         icon: Trash2,
         run: () => onNavigate("trash"),
+      },
+      {
+        id: "nav-storage",
+        label: "前往存储",
+        keywords: "存储 storage backend capacity",
+        icon: HardDrive,
+        run: () => onNavigate("storage"),
       },
       {
         id: "nav-audit",
@@ -95,6 +117,13 @@ export function CommandPalette({
         icon: Settings,
         run: () => onNavigate("settings"),
       },
+      ...backendNames.map((name) => ({
+        id: `backend-${name}`,
+        label: `查看文件：${name}`,
+        keywords: `查看文件 ${name} backend`,
+        icon: HardDrive,
+        run: () => onViewFiles(name),
+      })),
       {
         id: "act-add-device",
         label: "添加设备",
@@ -126,7 +155,7 @@ export function CommandPalette({
         run: () => setTheme(resolved === "dark" ? "light" : "dark"),
       },
     ],
-    [onNavigate, onAddDevice, onUpload, onRefresh, resolved, setTheme],
+    [onNavigate, onAddDevice, onUpload, onRefresh, onViewFiles, backendNames, resolved, setTheme],
   );
 
   const q = query.trim().toLowerCase();
@@ -213,7 +242,7 @@ export function CommandPalette({
         <div className="flex items-center gap-3 border-t px-4 py-2 text-[11px] text-muted-foreground">
           <span>↑↓ 选择</span>
           <span>↵ 执行</span>
-          <span className="ml-auto">⌘K 随时打开</span>
+          <span className="ml-auto">⌘K 聚焦搜索</span>
         </div>
       </DialogContent>
     </Dialog>

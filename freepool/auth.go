@@ -393,6 +393,9 @@ func requireCSRF(w http.ResponseWriter, r *http.Request) bool {
 	if authed(r) {
 		return true
 	}
+	if _, ok := authedPasswordSession(r); ok {
+		return true
+	}
 	_, csrf, ok := authedSession(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
@@ -419,6 +422,11 @@ func handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
 	}
+	// A password-session Bearer token is revoked on logout; the
+	// API token is a static credential and cannot be revoked here.
+	if tok := bearerToken(r); tok != "" {
+		revokePasswordSession(tok)
+	}
 	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -434,6 +442,13 @@ func handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"github_enabled": st.GitHubEnabled,
 		"google_enabled": st.GoogleEnabled,
+		// Username/password login (v0.14.0): the login screen shows
+		// the current username and whether a password is set. The
+		// hash itself never leaves the server.
+		"password_login": map[string]any{
+			"username":     st.AuthUsername,
+			"password_set": st.AuthPasswordHash != "",
+		},
 	})
 }
 
@@ -453,6 +468,10 @@ func settingsResponse(st Settings) map[string]any {
 	return map[string]any{
 		"github": providerSettingsOut{Enabled: st.GitHubEnabled, ClientID: st.GitHubClientID, HasSecret: ghHas, SecretLast: ghLast},
 		"google": providerSettingsOut{Enabled: st.GoogleEnabled, ClientID: st.GoogleClientID, HasSecret: gHas, SecretLast: gLast},
+		"auth": map[string]any{
+			"username":     st.AuthUsername,
+			"password_set": st.AuthPasswordHash != "",
+		},
 		"allowlist": map[string]any{
 			"github": st.AllowGitHub,
 			"google": st.AllowGoogle,

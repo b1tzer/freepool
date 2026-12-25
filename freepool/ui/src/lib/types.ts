@@ -42,6 +42,7 @@ export interface FileRow {
   bucket: string;
   key: string;
   status: string;
+  starred?: boolean;
   created_at: number;
   version: number;
   deleted_at?: number | null;
@@ -52,6 +53,7 @@ export interface FolderEntry {
   name: string;
   count: number;
   size: number;
+  starred?: boolean;
 }
 
 export interface BreadcrumbItem {
@@ -72,6 +74,35 @@ export interface TreeFolder {
   parent_id: string;
   name: string;
   path: string;
+}
+
+// ---- global search (v0.14.0) ----
+//
+// GET /api/files/search?q= searches all backends and folders. An
+// empty q returns recent items (newest first) — Recent, Starred
+// and the search dropdown's empty state all read from this one
+// endpoint. Field names mirror the contract in the v0.14.0 brief;
+// folder_id is the containing folder ("" = root), path is the
+// display path when the backend provides one.
+export interface SearchResult {
+  id: string;
+  name: string;
+  type: "file" | "folder";
+  backend: string;
+  size: number;
+  folder_id: string;
+  path?: string;
+  starred?: boolean;
+  updated_at: number;
+}
+
+export interface SearchResponse {
+  results: SearchResult[];
+}
+
+export interface AuditListResponse {
+  entries: AuditEntry[];
+  total?: number;
 }
 
 export interface AuditEntry {

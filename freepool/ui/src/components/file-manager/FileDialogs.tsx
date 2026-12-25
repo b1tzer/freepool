@@ -24,19 +24,36 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { TreeFolder } from "@/lib/types";
 
+export function validateFolderName(name: string, existingNames: string[]): string {
+  const n = name.trim();
+  if (!n) return "文件夹名称不能为空。";
+  if (n === "." || n === "..") return "文件夹名称不能是 . 或 ..。";
+  if (n.includes("/")) return "文件夹名称不能包含 /。";
+  if (n.length > 255) return "文件夹名称不能超过 255 个字符。";
+  if (existingNames.some((e) => e === n)) return "同目录下已有同名文件夹。";
+  return "";
+}
+
 export function CreateFolderDialog({
   open,
   name,
   onNameChange,
+  existingNames = [],
   onCreate,
   onClose,
 }: {
   open: boolean;
   name: string;
   onNameChange: (v: string) => void;
+  existingNames?: string[];
   onCreate: () => void;
   onClose: () => void;
 }) {
+  const error = validateFolderName(name, existingNames);
+  // Only show the error once the user has typed something (or
+  // tried to submit with an empty name) — a pristine empty input
+  // is not an error state.
+  const showError = name.length > 0 ? error : "";
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent>
@@ -52,16 +69,18 @@ export function CreateFolderDialog({
             autoFocus
             onChange={(e) => onNameChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") onCreate();
+              if (e.key === "Enter" && !error) onCreate();
             }}
-            placeholder="例如：照片"
           />
+          {showError && <p className="text-sm text-destructive">{showError}</p>}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
-          <Button onClick={onCreate}>创建</Button>
+          <Button onClick={onCreate} disabled={!!error}>
+            创建
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -98,6 +117,8 @@ export function RenameDialog({
             id="fm-rename-name"
             value={name}
             autoFocus
+            // Double-click rename opens with the name preselected.
+            onFocus={(e) => e.target.select()}
             onChange={(e) => onNameChange(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") onSave();
@@ -144,20 +165,28 @@ export function MoveDialog({
             <input type="radio" name="fm-move-dest" checked={value === ""} onChange={() => onValueChange("")} />
             （根目录）
           </label>
-          {options.map((f) => (
-            <label
-              key={f.id}
-              className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent"
-            >
-              <input
-                type="radio"
-                name="fm-move-dest"
-                checked={value === f.id}
-                onChange={() => onValueChange(f.id)}
-              />
-              {f.path}
-            </label>
-          ))}
+          {options.map((f) => {
+            // Tree indent by depth, capped so deep trees stay
+            // readable; the list scrolls.
+            const depth = Math.min(f.path.split("/").filter(Boolean).length - 1, 4);
+            return (
+              <label
+                key={f.id}
+                className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent"
+                style={{ paddingLeft: `${8 + depth * 16}px` }}
+              >
+                <input
+                  type="radio"
+                  name="fm-move-dest"
+                  checked={value === f.id}
+                  onChange={() => onValueChange(f.id)}
+                />
+                <span className="truncate" title={f.path}>
+                  {f.name}
+                </span>
+              </label>
+            );
+          })}
           {options.length === 0 && (
             <p className="px-2 py-1.5 text-sm text-muted-foreground">没有可用的目标文件夹。</p>
           )}
