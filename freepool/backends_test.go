@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -490,6 +491,95 @@ func TestUploadIntentBackendParam(t *testing.T) {
 	}
 	if intent.Backend != "alpha" && intent.Backend != "beta" {
 		t.Fatalf("unpinned intent backend %q, want alpha or beta", intent.Backend)
+	}
+}
+
+func TestUploadRelayEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	fake, srv := newFakeS3(t)
+	saveBackends(t, s,
+		Backend{Name: "alpha", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "beta", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "tiny", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 5})
+	t.Setenv("FREEPOOL_ALPHA_KEY", "ak")
+	t.Setenv("FREEPOOL_ALPHA_SECRET", "sk")
+	t.Setenv("FREEPOOL_BETA_KEY", "ak")
+	t.Setenv("FREEPOOL_BETA_SECRET", "sk")
+	t.Setenv("FREEPOOL_TINY_KEY", "ak")
+	t.Setenv("FREEPOOL_TINY_SECRET", "sk")
+
+	// doAPI sends the test Bearer token; the relay reads the file
+	// bytes from the request body (Content-Type defaults to
+	// application/octet-stream when absent).
+	relay := func(backend, name, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		return doAPI(t, handleUploadRelay, "POST", "/api/upload-relay?backend="+backend+"&name="+url.QueryEscape(name), body)
+	}
+
+	// Pinned relay upload lands on alpha, bytes intact, completed.
+	payload := "hello relay world"
+	rec := relay("alpha", "relay.txt", payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("relay: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var d struct {
+		FileID  string `json:"file_id"`
+		Backend string `json:"backend"`
+		Name    string `json:"name"`
+		Size    int64  `json:"size"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+		t.Fatalf("relay JSON: %v", err)
+	}
+	if d.Backend != "alpha" || d.Name != "relay.txt" || d.Size != int64(len(payload)) {
+		t.Fatalf("relay result wrong: %+v", d)
+	}
+	f, err := s.GetFile(d.FileID)
+	if err != nil || f.Status != "completed" || f.Backend != "alpha" {
+		t.Fatalf("relay file must be completed on alpha: %+v %v", f, err)
+	}
+	if got := string(fake.objects[d.FileID]); got != payload {
+		t.Fatalf("relay bytes on backend wrong: %q, want %q", got, payload)
+	}
+	// A second relay to beta lands on beta (pin is per-request).
+	rec = relay("beta", "relay2.txt", "second")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("relay to beta: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil || d.Backend != "beta" {
+		t.Fatalf("relay to beta must land on beta: %v %+v", err, d)
+	}
+	// Unknown backend is a 500 (intent creation fails).
+	if rec := relay("nope", "x.txt", "x"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("relay unknown backend: got %d, want 500", rec.Code)
+	}
+	// Backend with no room is a 507.
+	if rec := relay("tiny", "x.txt", strings.Repeat("x", 1000)); rec.Code != 507 {
+		t.Fatalf("relay no-room backend: got %d, want 507", rec.Code)
+	}
+	// Missing backend is a 400.
+	if rec := relay("", "x.txt", "x"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("relay missing backend: got %d, want 400", rec.Code)
+	}
+	// Empty body is a 411 (Content-Length required).
+	if rec := relay("alpha", "x.txt", ""); rec.Code != http.StatusLengthRequired {
+		t.Fatalf("relay empty body: got %d, want 411", rec.Code)
+	}
+	// Bad name is a 400.
+	if rec := relay("alpha", "a/b.txt", "x"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("relay bad name: got %d, want 400", rec.Code)
+	}
+	// No auth is a 401.
+	req := httptest.NewRequest("POST", "/api/upload-relay?backend=alpha&name=x.txt", strings.NewReader("x"))
+	rec2 := httptest.NewRecorder()
+	handleUploadRelay(rec2, req)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("relay unauthenticated: got %d, want 401", rec2.Code)
 	}
 }
 

@@ -181,7 +181,52 @@ export interface BackendCheckResult {
   hostname?: string;
   disk_total_bytes?: number;
   disk_available_bytes?: number;
+  // S3 check also recomputes used space from a bucket listing.
+  used_bytes?: number;
+  object_count?: number;
+  truncated?: boolean;
   error?: string;
+}
+
+// POST /api/backends/test (v0.10.0): S3 connectivity pre-check for a
+// backend that is not saved yet.
+export interface BackendTestResult {
+  reachable: boolean;
+  used_bytes?: number;
+  object_count?: number;
+  truncated?: boolean;
+  capacity_preset_bytes?: number;
+  capacity_preset?: "r2" | "u3" | "oracle";
+  error?: string;
+}
+
+export interface BackendTestBody {
+  endpoint: string;
+  bucket: string;
+  region: string;
+  access_key: string;
+  secret: string;
+}
+
+// GET /api/backends/:name/files (v0.10.0): live files of one backend,
+// flat list with virtual paths, newest first.
+export interface BackendFileView {
+  id: string;
+  name: string;
+  path: string;
+  size: number;
+  content_type: string;
+  backend: string;
+  bucket: string;
+  created_at: number;
+  status: string;
+}
+
+export interface BackendFilesResponse {
+  backend: string;
+  files: BackendFileView[];
+  total_files: number;
+  total_bytes: number;
 }
 
 export interface DeleteBackendResponse {

@@ -251,6 +251,7 @@ func main() {
 	mux.HandleFunc("/api/download", handleDownload)
 	mux.HandleFunc("/api/download-url", handleDownloadURL)
 	mux.HandleFunc("/api/upload-intent", handleUploadIntent)
+	mux.HandleFunc("/api/upload-relay", handleUploadRelay)
 	mux.HandleFunc("/api/complete", handleComplete)
 	mux.HandleFunc("/api/multipart/start", handleMultipartStart)
 	mux.HandleFunc("/api/reconcile", handleReconcile)

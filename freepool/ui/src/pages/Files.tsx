@@ -301,10 +301,10 @@ export function FilesPage({
     setUploading({ name: file.name, pct: 0, status: "正在申请上传…" });
     try {
       const r = await uploadFile(file, folderId, (p) => {
-        setUploading({ name: file.name, pct: p.pct, status: `正在直传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）` });
+        setUploading({ name: file.name, pct: p.pct, status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）` });
       });
       setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
-      toast.success(r.dedup ? "去重：该文件已在库里" : "上传完成");
+      toast.success(r.dedup ? "文件已存在，未重复上传" : "上传完成");
       void load();
     } catch (e) {
       toast.error((e as Error).message);
@@ -501,7 +501,7 @@ export function FilesPage({
                 <FolderIcon className="size-7 text-primary" />
               </span>
               <p className="font-medium tracking-tight">这个目录是空的</p>
-              <p className="text-sm text-muted-foreground">传一个文件进来，或新建一个文件夹，也可以直接把文件拖进来。</p>
+              <p className="text-sm text-muted-foreground">上传文件或新建文件夹，也可以直接把文件拖进来。</p>
               <RoButton readOnly={readOnly}>
                 <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()} className="mt-2">
                   <Upload className="size-4" />
@@ -753,7 +753,7 @@ export function FilesPage({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>重命名文件夹</DialogTitle>
-            <DialogDescription>只改元数据里的名字，文件本身和存储位置都不动。</DialogDescription>
+            <DialogDescription>仅修改文件夹名称。</DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-2">
             <Label htmlFor="rename-folder-name">新名称</Label>
@@ -781,7 +781,7 @@ export function FilesPage({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>移动「{moveTarget?.name}」</DialogTitle>
-            <DialogDescription>选择目标文件夹。移动只改元数据，不动文件本身。</DialogDescription>
+            <DialogDescription>选择目标文件夹。</DialogDescription>
           </DialogHeader>
           <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
             <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent">

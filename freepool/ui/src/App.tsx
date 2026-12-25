@@ -151,6 +151,7 @@ export default function App() {
           onLoaded={onLoaded}
           readOnly={!!runningMigration}
           onAddDevice={requestAddDevice}
+          onUpload={requestUpload}
         />
       )}
       {view === "devices" && (
@@ -174,7 +175,7 @@ export default function App() {
       )}
       {view === "trash" && <TrashPage refreshTick={refreshTick} onLoaded={onLoaded} readOnly={!!runningMigration} />}
       {view === "audit" && <AuditPage refreshTick={refreshTick} onLoaded={onLoaded} />}
-      {view === "settings" && <SettingsPage refreshTick={refreshTick} onLoaded={onLoaded} />}
+      {view === "settings" && <SettingsPage refreshTick={refreshTick} onLoaded={onLoaded} onNavigate={setView} />}
     </AppShell>
   );
 }

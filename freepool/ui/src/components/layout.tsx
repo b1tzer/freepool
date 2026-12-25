@@ -19,7 +19,6 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { CommandPalette } from "@/components/command-palette";
 import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/lib/theme";
@@ -27,10 +26,10 @@ import { useTheme } from "@/lib/theme";
 export type View = "dashboard" | "devices" | "files" | "trash" | "audit" | "settings";
 
 export const VIEW_META: Record<View, { title: string; subtitle: string }> = {
-  dashboard: { title: "概览", subtitle: "存储容量与接入设备状态" },
+  dashboard: { title: "概览", subtitle: "存储容量与后端状态" },
   devices: { title: "设备", subtitle: "后端节点与 S3 存储的管理、迁移" },
   files: { title: "文件", subtitle: "浏览、上传与管理文件" },
-  trash: { title: "回收站", subtitle: "删除的文件在这里保留一段时间" },
+  trash: { title: "回收站", subtitle: "删除的文件保留一段时间，可恢复" },
   audit: { title: "审计日志", subtitle: "上传、删除、恢复与对账记录" },
   settings: { title: "设置", subtitle: "登录、存储策略与 WebDAV" },
 };
@@ -43,15 +42,12 @@ interface NavItem {
 
 const STORAGE_NAV: NavItem[] = [
   { view: "dashboard", label: "概览", icon: LayoutDashboard },
-  { view: "devices", label: "设备", icon: HardDrive },
   { view: "files", label: "文件", icon: FolderOpen },
+  { view: "devices", label: "设备", icon: HardDrive },
   { view: "trash", label: "回收站", icon: Trash2 },
 ];
 
-const SYSTEM_NAV: NavItem[] = [
-  { view: "audit", label: "审计日志", icon: ScrollText },
-  { view: "settings", label: "设置", icon: Settings },
-];
+const SYSTEM_NAV: NavItem[] = [{ view: "settings", label: "设置", icon: Settings }];
 
 // Mobile bottom tab bar: the three main sections plus a "More" tab
 // that opens a sheet with the rest. One tap away — the drawer this
@@ -125,12 +121,6 @@ function SidebarContent({ view, onNavigate }: { view: View; onNavigate: (v: View
       <div className="flex-1 overflow-y-auto px-2">
         <NavSection title="存储" items={STORAGE_NAV} view={view} onNavigate={onNavigate} />
         <NavSection title="系统" items={SYSTEM_NAV} view={view} onNavigate={onNavigate} />
-      </div>
-      <div className="px-4 py-3">
-        <Separator className="mb-3" />
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          文件直传到存储后端，不经过本站服务器 · 小文件先装 U3，大文件进本地盘
-        </p>
       </div>
     </div>
   );
@@ -236,7 +226,7 @@ export function AppShell({
           <div className="flex items-center gap-2 border-b bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200 sm:px-6">
             <AlertTriangle className="size-4 shrink-0" />
             <span>
-              迁移进行中{migrationLabel ? `（${migrationLabel}）` : ""}，当前为只读模式：上传、删除等写操作已暂停，迁移完成后自动恢复。
+              迁移进行中{migrationLabel ? `（${migrationLabel}）` : ""}，当前为只读模式，写操作已暂停。
             </span>
           </div>
         )}
