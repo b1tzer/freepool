@@ -5,7 +5,10 @@ package main
 // COPY semantics, redirect mode + lazy completion, auth.
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +28,10 @@ import (
 // the tests exercise the FreePool side (intent -> PUT -> complete),
 // not SigV4 verification (pool-agent has its own verify_test.go).
 // Range GET is honoured so the DAV range relay can be tested.
+// Multipart uploads (v0.11.0) are supported too: CreateMultipartUpload,
+// UploadPart (ETag = quoted md5 of the part), CompleteMultipartUpload
+// (parts must be in ascending order with matching ETags, like
+// pool-agent) and AbortMultipartUpload.
 type fakeS3 struct {
 	mu       sync.Mutex
 	objects  map[string][]byte
@@ -31,11 +39,19 @@ type fakeS3 struct {
 	// lieCopy mimics pool-agent: CopyObject answers 200 while
 	// storing an empty body, so the caller must verify the size.
 	lieCopy bool
+	uploads map[string]*fakeUpload
+	nextUp  int
+}
+
+type fakeUpload struct {
+	bucket string
+	key    string
+	parts  map[int][]byte
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 	t.Helper()
-	f := &fakeS3{objects: map[string][]byte{}}
+	f := &fakeS3{objects: map[string][]byte{}, uploads: map[string]*fakeUpload{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -76,6 +92,81 @@ func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 			w.Header().Set("Content-Type", "application/xml")
 			fmt.Fprint(w, sb.String())
 			return
+		}
+		// Multipart (v0.11.0): CreateMultipartUpload is POST
+		// ?uploads; UploadPart is PUT ?partNumber=N&uploadId=..;
+		// CompleteMultipartUpload is POST ?uploadId=.. with the
+		// parts XML; AbortMultipartUpload is DELETE ?uploadId=...
+		q := r.URL.Query()
+		if r.Method == "POST" && q.Has("uploads") {
+			f.nextUp++
+			upID := fmt.Sprintf("up-%d", f.nextUp)
+			f.uploads[upID] = &fakeUpload{bucket: parts[0], key: key, parts: map[int][]byte{}}
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`, xmlEscape(parts[0]), xmlEscape(key), upID)
+			return
+		}
+		if q.Has("uploadId") {
+			upID := q.Get("uploadId")
+			up, ok := f.uploads[upID]
+			if !ok {
+				http.Error(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchUpload</Code><Message>upload not found</Message></Error>`, http.StatusNotFound)
+				return
+			}
+			switch r.Method {
+			case "PUT":
+				partNo, err := strconv.Atoi(q.Get("partNumber"))
+				if err != nil || partNo < 1 || partNo > 10000 {
+					http.Error(w, "bad partNumber", http.StatusBadRequest)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				up.parts[partNo] = body
+				sum := md5.Sum(body)
+				w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			case "POST":
+				var req struct {
+					XMLName xml.Name `xml:"CompleteMultipartUpload"`
+					Parts   []struct {
+						PartNumber int    `xml:"PartNumber"`
+						ETag       string `xml:"ETag"`
+					} `xml:"Part"`
+				}
+				body, _ := io.ReadAll(r.Body)
+				if err := xml.Unmarshal(body, &req); err != nil || len(req.Parts) == 0 {
+					http.Error(w, "malformed complete", http.StatusBadRequest)
+					return
+				}
+				var out []byte
+				for i, p := range req.Parts {
+					if i > 0 && p.PartNumber < req.Parts[i-1].PartNumber {
+						http.Error(w, "parts out of order", http.StatusBadRequest)
+						return
+					}
+					part, ok := up.parts[p.PartNumber]
+					if !ok {
+						http.Error(w, fmt.Sprintf("part %d missing", p.PartNumber), http.StatusBadRequest)
+						return
+					}
+					sum := md5.Sum(part)
+					if !strings.EqualFold(hex.EncodeToString(sum[:]), strings.Trim(p.ETag, `"`)) {
+						http.Error(w, fmt.Sprintf("part %d etag mismatch", p.PartNumber), http.StatusBadRequest)
+						return
+					}
+					out = append(out, part...)
+				}
+				f.objects[key] = out
+				delete(f.uploads, upID)
+				w.Header().Set("Content-Type", "application/xml")
+				fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>/%s/%s</Location><Bucket>%s</Bucket><Key>%s</Key><ETag>"final"</ETag></CompleteMultipartUploadResult>`, xmlEscape(parts[0]), xmlEscape(key), xmlEscape(parts[0]), xmlEscape(key))
+				return
+			case "DELETE":
+				delete(f.uploads, upID)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		switch r.Method {
 		case "PUT":

@@ -78,16 +78,28 @@ import {
 } from "@/components/ui/table";
 import {
   MAX_UPLOAD_BYTES,
+  MULTIPART_PART_SIZE,
+  MULTIPART_THRESHOLD_BYTES,
+  abortMultipart,
   createFolder,
   deleteFolder,
+  discardUpload,
   downloadUrl,
   fetchFolder,
   fetchFolderTree,
+  fetchPendingUploads,
+  loadMultipartStates,
   moveFile,
   moveFolder,
+  removeMultipartState,
   renameFolder,
+  runMultipartUpload,
   softDeleteFile,
   uploadFile,
+} from "@/lib/api";
+import type {
+  MultipartState,
+  PendingUpload,
 } from "@/lib/api";
 import type { FileRow, FolderEntry, FolderView, TreeFolder } from "@/lib/types";
 import { fmtSize, fmtTime } from "@/lib/utils";
@@ -167,6 +179,40 @@ export function FilesPage({
   >(null);
   const [uploading, setUploading] = useState<{ name: string; pct: number; status: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // v0.11.0: unfinished uploads (unexpired initiated/multipart rows
+  // from the server, merged with the saved multipart progress in
+  // localStorage). A refresh or navigation leaves a large upload
+  // here with Resume / Discard instead of losing it silently.
+  const [pending, setPending] = useState<PendingUpload[]>([]);
+  const [mpStates, setMpStates] = useState<MultipartState[]>([]);
+  const [resumeTarget, setResumeTarget] = useState<MultipartState | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<PendingUpload | null>(null);
+  const resumeInputRef = useRef<HTMLInputElement>(null);
+
+  const loadPending = useCallback(async () => {
+    try {
+      const d = await fetchPendingUploads();
+      const rows = d.uploads || [];
+      setPending(rows);
+      // Drop saved progress whose server row is gone (completed or
+      // expired): it can never resume.
+      const live = new Set(rows.map((r) => r.id));
+      const states = loadMultipartStates();
+      const kept = states.filter((s) => live.has(s.file_id));
+      if (kept.length !== states.length) {
+        for (const s of states) if (!live.has(s.file_id)) removeMultipartState(s.file_id);
+      }
+      setMpStates(kept);
+    } catch {
+      // The pending list is advisory; a failed load must not block
+      // the file list. Local progress is still shown on retry.
+      setMpStates(loadMultipartStates());
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPending();
+  }, [loadPending]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -300,17 +346,90 @@ export function FilesPage({
     }
     setUploading({ name: file.name, pct: 0, status: "正在申请上传…" });
     try {
-      const r = await uploadFile(file, folderId, (p) => {
-        setUploading({ name: file.name, pct: p.pct, status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）` });
-      });
-      setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
-      toast.success(r.dedup ? "文件已存在，未重复上传" : "上传完成");
+      // v0.11.0: files over 100 MiB go multipart (resumable after
+      // a refresh); smaller files keep the direct single PUT.
+      if (file.size > MULTIPART_THRESHOLD_BYTES) {
+        const r = await runMultipartUpload(file, {
+          folderId,
+          onProgress: (p) => {
+            setUploading({
+              name: file.name,
+              pct: p.pct,
+              status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
+            });
+            void loadPending();
+          },
+        });
+        setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
+        toast.success("上传完成");
+      } else {
+        const r = await uploadFile(file, folderId, (p) => {
+          setUploading({ name: file.name, pct: p.pct, status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）` });
+        });
+        setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
+        toast.success(r.dedup ? "文件已存在，未重复上传" : "上传完成");
+      }
       void load();
+      void loadPending();
     } catch (e) {
       toast.error((e as Error).message);
       setUploading(null);
+      void loadPending();
     } finally {
       setTimeout(() => setUploading(null), 2500);
+    }
+  };
+
+  // v0.11.0: resume a multipart upload. The file bytes are gone
+  // after a refresh, so the user re-selects the same file; the
+  // runner checks name + size, then continues from the next
+  // missing part.
+  const doResume = async (file: File, state: MultipartState) => {
+    setUploading({ name: file.name, pct: 0, status: "正在继续上传…" });
+    try {
+      const r = await runMultipartUpload(file, {
+        folderId: state.folder_id,
+        resume: state,
+        onProgress: (p) => {
+          setUploading({
+            name: file.name,
+            pct: p.pct,
+            status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
+          });
+          void loadPending();
+        },
+      });
+      setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
+      toast.success("上传完成");
+      void load();
+      void loadPending();
+    } catch (e) {
+      toast.error((e as Error).message);
+      setUploading(null);
+      void loadPending();
+    } finally {
+      setTimeout(() => setUploading(null), 2500);
+    }
+  };
+
+  const doDiscard = async () => {
+    if (!discardTarget) return;
+    const target = discardTarget;
+    setDiscardTarget(null);
+    try {
+      if (target.status === "multipart") {
+        const state = mpStates.find((s) => s.file_id === target.id);
+        await abortMultipart(target.id, state?.upload_id);
+      } else {
+        await discardUpload(target.id);
+      }
+      removeMultipartState(target.id);
+      toast.success("已放弃上传");
+      void loadPending();
+      void load();
+    } catch (e) {
+      toast.error(`放弃失败：${(e as Error).message}`);
+      void loadPending();
     }
   };
 
@@ -371,6 +490,20 @@ export function FilesPage({
             const f = e.target.files?.[0];
             e.target.value = "";
             if (f) void doUpload(f);
+          }}
+        />
+        {/* v0.11.0: resume picker — re-select the same file to
+            continue an unfinished multipart upload. */}
+        <input
+          ref={resumeInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            const target = resumeTarget;
+            setResumeTarget(null);
+            if (f && target) void doResume(f, target);
           }}
         />
         <RoButton readOnly={readOnly}>
@@ -468,6 +601,61 @@ export function FilesPage({
             <p className="text-sm font-medium">{uploading.name}</p>
             <Progress value={uploading.pct} />
             <p className="text-xs text-muted-foreground">{uploading.status}</p>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* v0.11.0: unfinished uploads — a refresh or navigation leaves
+          a large upload here instead of losing it. Multipart rows
+          with saved progress resume from the next missing part (the
+          user re-selects the same file); rows without saved progress
+          can only be discarded. Expired rows disappear on their own
+          (2-hour window for multipart, 15 minutes for single-PUT). */}
+      {pending.length > 0 && (
+        <Card className="gap-2 py-4">
+          <CardContent className="flex flex-col gap-3 px-4">
+            <p className="text-sm font-medium">未完成的上传</p>
+            {pending.map((u) => {
+              const state = mpStates.find((s) => s.file_id === u.id);
+              const totalParts = Math.ceil(u.size / (state?.part_size || MULTIPART_PART_SIZE));
+              const doneParts = state ? state.done.length : 0;
+              const statusText =
+                u.status === "multipart"
+                  ? state
+                    ? `已上传 ${doneParts} / ${totalParts} 部分`
+                    : "此浏览器没有该上传的进度，只能放弃"
+                  : "上传未完成";
+              return (
+                <div key={u.id} className="flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium">{u.name}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {fmtSize(u.size)} · {u.backend} · {statusText} · 有效期至 {fmtTime(u.expires_at)}
+                    </p>
+                  </div>
+                  {u.status === "multipart" && state && (
+                    <Button
+                      size="sm"
+                      disabled={readOnly}
+                      onClick={() => {
+                        setResumeTarget(state);
+                        resumeInputRef.current?.click();
+                      }}
+                    >
+                      继续上传
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={readOnly}
+                    onClick={() => setDiscardTarget(u)}
+                  >
+                    放弃
+                  </Button>
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
       )}
@@ -843,6 +1031,29 @@ export function FilesPage({
               onClick={() => void doDelete()}
             >
               删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Discard unfinished upload confirm (v0.11.0) */}
+      <AlertDialog open={!!discardTarget} onOpenChange={(o) => !o && setDiscardTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>放弃上传「{discardTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {discardTarget?.status === "multipart"
+                ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
+                : "这个没传完的文件会被丢弃，预留的空间会释放。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={() => void doDiscard()}
+            >
+              放弃
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

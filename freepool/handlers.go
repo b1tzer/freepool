@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -997,14 +998,34 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "size, parts>=2 required")
 		return
 	}
-	b, err := pickBackend(store, size)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if b == nil {
-		writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
-		return
+	// v0.11.0: optional backend pin (device-view uploads), same
+	// room check as createUploadIntent; absent = best-fit.
+	var b *Backend
+	if backendName := strField(data, "backend"); backendName != "" {
+		var err error
+		b, err = store.BackendByName(backendName)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if free, err := effectiveFree(store, *b); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		} else if free < size {
+			writeErr(w, 507, fmt.Sprintf("backend %s has no room (%.0f%% write-stop)", b.Name, writeStopFraction()*100))
+			return
+		}
+	} else {
+		var err error
+		b, err = pickBackend(store, size)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if b == nil {
+			writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
+			return
+		}
 	}
 	ak, sk := backendCreds(b.Name)
 	if ak == "" {
@@ -1059,8 +1080,349 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		Backend: b.Name, ObjKey: key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"file_id": fid, "upload_id": result.UploadID, "part_urls": urls,
+		"file_id": fid, "upload_id": result.UploadID, "backend": b.Name, "part_urls": urls,
 		"howto": "PUT each part to its URL, collect ETags, then complete via the S3 CompleteMultipartUpload call (client-side; see MVP-DESIGN.md)"})
+}
+
+// --- resumable multipart relay (v0.11.0) ---
+//
+// The web UI uploads large files (>100 MiB) as a multipart upload
+// relayed through FreePool, one part at a time: a page refresh or
+// navigation only loses the part in flight, and the upload resumes
+// from the next missing part (progress lives in the browser's
+// localStorage; the row's 2-hour lease bounds the resume window).
+// Direct part PUTs only work for backends with CORS (U3, R2); disk
+// backends (plain-http Tailscale endpoints) and Oracle (no CORS
+// rule) cannot take them from the browser, so every part goes
+// through the server — one code path for all backends, and resume
+// never depends on presigned-URL expiry.
+//
+// The client holds the UploadID (returned by /api/multipart/start,
+// persisted in localStorage with the per-part ETags); the server
+// takes it from the request and never stores it. /api/multipart/
+// start is unchanged for API/CLI clients using its presigned
+// direct part URLs.
+
+// multipartPartRequest is the validated identity of one relayed part.
+type multipartPartRequest struct {
+	file  *fileRecord
+	part  int
+	upID  string
+	ak, sk string
+	b     *Backend
+}
+
+// loadMultipartRow resolves a multipart row for the relay endpoints:
+// the row must exist, be in multipart status and unexpired, and the
+// caller must supply the UploadID the start call returned. An
+// expired row is expired on the spot (reservation released) and
+// reports 410, like /api/complete.
+func loadMultipartRow(fid, upID string) (*multipartPartRequest, *intentError) {
+	if fid == "" || upID == "" {
+		return nil, &intentError{http.StatusBadRequest, "file_id, upload_id required"}
+	}
+	f, err := store.GetFile(fid)
+	if err != nil {
+		return nil, &intentError{http.StatusNotFound, "file not found"}
+	}
+	if f.Status != "multipart" {
+		return nil, &intentError{http.StatusConflict, "file is not a multipart upload"}
+	}
+	if f.ExpiresAt != nil && *f.ExpiresAt < time.Now().Unix() {
+		store.ExpireFile(fid)
+		return nil, &intentError{http.StatusGone, "multipart upload expired; start a new upload"}
+	}
+	b, err := store.BackendByName(f.Backend)
+	if err != nil {
+		return nil, &intentError{http.StatusInternalServerError, err.Error()}
+	}
+	ak, sk := backendCreds(f.Backend)
+	if ak == "" {
+		return nil, &intentError{http.StatusInternalServerError, "no credentials for " + f.Backend}
+	}
+	return &multipartPartRequest{file: f, upID: upID, ak: ak, sk: sk, b: b}, nil
+}
+
+// handleMultipartPart streams one part through FreePool to the
+// backend's multipart upload and returns the part ETag:
+// POST /api/multipart/part?file_id=<id>&part_number=<n>&upload_id=<uid>
+// with the raw part bytes in the body (Content-Length required).
+// S3 rejects parts under 5 MiB (except the last) at Complete, not
+// here — the web UI sends 32 MiB parts, so this stays a plain relay.
+func handleMultipartPart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
+		return
+	}
+	q := r.URL.Query()
+	part, err := strconv.Atoi(q.Get("part_number"))
+	if err != nil || part < 1 || part > 10000 {
+		writeErr(w, http.StatusBadRequest, "part_number 1..10000 required")
+		return
+	}
+	if r.ContentLength <= 0 {
+		writeErr(w, http.StatusLengthRequired, "multipart part requires Content-Length")
+		return
+	}
+	m, ierr := loadMultipartRow(q.Get("file_id"), q.Get("upload_id"))
+	if ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	m.part = part
+	// Canonical query order is partNumber < uploadId; the raw
+	// string is passed through to the signature unchanged.
+	qs := "partNumber=" + strconv.Itoa(part) + "&uploadId=" + url.QueryEscape(m.upID)
+	code, header, respBody, err := signedPutStreamQuery(r.Context(), m.ak, m.sk, m.b.Endpoint, s3URI(m.b.Bucket, m.file.ObjKey), qs, m.b.Region, "application/octet-stream", r.Body, r.ContentLength)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if code != 200 {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend UploadPart returned %d: %s", code, strings.TrimSpace(string(respBody))))
+		return
+	}
+	// The part ETag lives in the response header (S3 returns it
+	// quoted, e.g. "d41d8cd98f00b204e9800998ecf8427e"); the client
+	// stores it and sends it back at Complete, which normalises
+	// the quotes.
+	etag := header.Get("ETag")
+	if etag == "" {
+		writeErr(w, http.StatusBadGateway, "backend UploadPart returned 200 without an ETag")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": m.file.ID, "part_number": part, "etag": etag})
+}
+
+// handleMultipartComplete finishes a relayed multipart upload:
+// POST /api/multipart/complete {file_id, upload_id,
+// parts: [{part_number, etag}]}. The server calls S3
+// CompleteMultipartUpload against the backend, then publishes
+// through completeUpload (HEAD size-verify, same as /api/complete).
+// A failed complete (wrong ETag, missing part, backend error)
+// publishes nothing and leaves the row multipart for a retry.
+func handleMultipartComplete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
+		return
+	}
+	data, err := readBody(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	m, ierr := loadMultipartRow(strField(data, "file_id"), strField(data, "upload_id"))
+	if ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	rawParts, _ := data["parts"].([]any)
+	if len(rawParts) == 0 {
+		writeErr(w, http.StatusBadRequest, "parts required")
+		return
+	}
+	type partETag struct {
+		num  int
+		etag string
+	}
+	parts := make([]partETag, 0, len(rawParts))
+	seen := map[int]bool{}
+	for _, rp := range rawParts {
+		pm, _ := rp.(map[string]any)
+		if pm == nil {
+			writeErr(w, http.StatusBadRequest, "parts must be [{part_number, etag}]")
+			return
+		}
+		n := int(intField(pm, "part_number"))
+		etag := strings.Trim(strField(pm, "etag"), `"`)
+		if n < 1 || n > 10000 || etag == "" || seen[n] {
+			writeErr(w, http.StatusBadRequest, "parts must have unique part_number 1..10000 and a non-empty etag")
+			return
+		}
+		seen[n] = true
+		parts = append(parts, partETag{num: n, etag: etag})
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].num < parts[j].num })
+	for i, p := range parts {
+		if p.num != i+1 {
+			writeErr(w, http.StatusBadRequest, "parts must be contiguous from 1")
+			return
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString(`<CompleteMultipartUpload>`)
+	for _, p := range parts {
+		fmt.Fprintf(&sb, `<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>`, p.num, xmlEscape(p.etag))
+	}
+	sb.WriteString(`</CompleteMultipartUpload>`)
+	code, _, body, err := signedRequest(m.ak, m.sk, "POST", m.b.Endpoint, s3URI(m.b.Bucket, m.file.ObjKey), "uploadId="+url.QueryEscape(m.upID), m.b.Region, []byte(sb.String()), "application/xml")
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if code != 200 {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend CompleteMultipartUpload returned %d: %s", code, strings.TrimSpace(string(body))))
+		return
+	}
+	already, ierr2 := completeUpload(m.file.ID)
+	if ierr2 != nil {
+		writeErr(w, ierr2.status, ierr2.msg)
+		return
+	}
+	recordAudit(AuditEntry{Action: "multipart-complete", FileID: m.file.ID, Name: displayName(FileRow{ID: m.file.ID, Name: m.file.Name, FolderID: m.file.FolderID}),
+		Backend: m.file.Backend, ObjKey: m.file.ObjKey, Result: "ok",
+		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, m.file.Size, len(parts))})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": m.file.ID, "already_completed": already})
+}
+
+// handleMultipartAbort aborts a relayed multipart upload and expires
+// its row (reservation released): POST /api/multipart/abort
+// {file_id, upload_id?}. When upload_id is given, the backend
+// multipart upload is aborted first (a 404 there means it is
+// already gone and is not an error); without it, only the row is
+// expired and the backend parts linger until the backend's own
+// cleanup. The row must be multipart.
+func handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
+		return
+	}
+	data, err := readBody(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	fid := strField(data, "file_id")
+	upID := strField(data, "upload_id")
+	if fid == "" {
+		writeErr(w, http.StatusBadRequest, "file_id required")
+		return
+	}
+	f, err := store.GetFile(fid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if f.Status != "multipart" {
+		writeErr(w, http.StatusConflict, "file is not a multipart upload")
+		return
+	}
+	if upID != "" {
+		b, err := store.BackendByName(f.Backend)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		ak, sk := backendCreds(f.Backend)
+		if ak == "" {
+			writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
+			return
+		}
+		code, _, body, err := signedRequest(ak, sk, "DELETE", b.Endpoint, s3URI(b.Bucket, f.ObjKey), "uploadId="+url.QueryEscape(upID), b.Region, nil, "")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if code != 200 && code != 204 && code != 404 {
+			writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend AbortMultipartUpload returned %d: %s", code, strings.TrimSpace(string(body))))
+			return
+		}
+	}
+	if err := store.ExpireFile(fid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	recordAudit(AuditEntry{Action: "multipart-abort", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
+		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+}
+
+// handleUploadsPending lists the caller's unfinished uploads —
+// unexpired initiated (single-PUT) and multipart rows — so the web
+// UI can show them with Resume / Discard instead of leaving a
+// failed large upload invisible. Expired rows are dead (reconcile
+// sweeps them) and are not listed. Nothing is auto-expired or
+// auto-completed here.
+func handleUploadsPending(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || !requireAuth(w, r) {
+		return
+	}
+	now := time.Now().Unix()
+	rows, err := store.ListAllFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	type pendingUpload struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		Size      int64  `json:"size"`
+		Backend   string `json:"backend"`
+		Status    string `json:"status"`
+		FolderID  string `json:"folder_id"`
+		CreatedAt int64  `json:"created_at"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	out := make([]pendingUpload, 0)
+	for _, f := range rows {
+		if f.Status != "initiated" && f.Status != "multipart" {
+			continue
+		}
+		rec, err := store.GetFile(f.ID)
+		if err != nil || rec.ExpiresAt == nil || *rec.ExpiresAt <= now {
+			continue
+		}
+		out = append(out, pendingUpload{ID: f.ID, Name: f.Name, Size: f.Size, Backend: f.Backend,
+			Status: f.Status, FolderID: f.FolderID, CreatedAt: f.CreatedAt, ExpiresAt: *rec.ExpiresAt})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	writeJSON(w, http.StatusOK, map[string]any{"uploads": out})
+}
+
+// handleUploadDiscard expires one unfinished single-PUT intent,
+// releasing its reservation: POST /api/uploads/discard {file_id}.
+// Only initiated rows are discarded here — multipart rows go
+// through /api/multipart/abort, which also aborts the backend
+// upload. A completed or already-expired row reports 409.
+func handleUploadDiscard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
+		return
+	}
+	data, err := readBody(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	fid := strField(data, "file_id")
+	if fid == "" {
+		writeErr(w, http.StatusBadRequest, "file_id required")
+		return
+	}
+	f, err := store.GetFile(fid)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if f.Status != "initiated" {
+		writeErr(w, http.StatusConflict, "only an unfinished single upload can be discarded here; multipart uploads use /api/multipart/abort")
+		return
+	}
+	if err := store.ExpireFile(fid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	recordAudit(AuditEntry{Action: "upload-discard", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
+		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 }
 
 // purgeOne permanently deletes one trashed file, in the order that
