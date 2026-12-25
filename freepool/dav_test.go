@@ -351,10 +351,28 @@ func TestDavRoundTrip(t *testing.T) {
 	if rec.Code != 207 || strings.Count(rec.Body.String(), "<D:response>") != 1 {
 		t.Fatalf("PROPFIND depth 0: got %d, body:\n%s", rec.Code, rec.Body.String())
 	}
-	// GET redirects to the presigned URL; following it serves the bytes.
+	// Small GET is relayed (200 with the bytes, no redirect), so
+	// clients that reject any 3xx (floccus) keep working.
 	rec = davReq(t, "GET", "/dav/docs/hello.txt", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("small GET: got %d, want 200 (relayed)", rec.Code)
+	}
+	if rec.Body.String() != "hello dav" {
+		t.Fatalf("small GET body %q, want \"hello dav\"", rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("small GET must not redirect, got Location %q", loc)
+	}
+	// Large GET redirects to the presigned URL; following it serves
+	// the bytes.
+	big := strings.Repeat("x", 2<<20)
+	rec = davReq(t, "PUT", "/dav/docs/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT big: got %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	rec = davReq(t, "GET", "/dav/docs/big.bin", "", nil)
 	if rec.Code != http.StatusFound {
-		t.Fatalf("GET: got %d, want 302", rec.Code)
+		t.Fatalf("large GET: got %d, want 302", rec.Code)
 	}
 	// The redirect must advertise range support and never be cached:
 	// a CDN in front (Cloudflare) otherwise fetches the full object
@@ -376,8 +394,8 @@ func TestDavRoundTrip(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	got, _ := io.ReadAll(resp.Body)
-	if string(got) != "hello dav" {
-		t.Fatalf("presigned GET body %q, want \"hello dav\"", got)
+	if string(got) != big {
+		t.Fatalf("presigned GET body length %d, want %d", len(got), len(big))
 	}
 	// Range GET is relayed: 206 with the exact slice.
 	req := httptest.NewRequest("GET", "/dav/docs/hello.txt", nil)
@@ -405,12 +423,12 @@ func TestDavRoundTrip(t *testing.T) {
 	all, _ = s.ListAllFiles()
 	live := 0
 	for _, f := range all {
-		if f.Status == "completed" {
+		if f.Status == "completed" && f.Name == "hello.txt" {
 			live++
 		}
 	}
 	if live != 1 {
-		t.Fatalf("after overwrite: %d live files, want 1", live)
+		t.Fatalf("after overwrite: %d live hello.txt files, want 1", live)
 	}
 	// MOVE to a new name: 201, old path gone.
 	rec = davReq(t, "MOVE", "/dav/docs/hello.txt", "", map[string]string{"Destination": "http://example.com/dav/docs/renamed.txt"})
@@ -432,9 +450,9 @@ func TestDavRoundTrip(t *testing.T) {
 		t.Fatalf("folder after DELETE: got %d, want 404", rec.Code)
 	}
 	trash, _ := s.ListFiles(true)
-	// The overwritten original plus the renamed file.
-	if len(trash) != 2 {
-		t.Fatalf("trash has %d files, want 2", len(trash))
+	// The overwritten original plus the renamed file plus big.bin.
+	if len(trash) != 3 {
+		t.Fatalf("trash has %d files, want 3", len(trash))
 	}
 }
 
@@ -508,10 +526,11 @@ func TestDavGetCollectionListing(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("HEAD collection: got %d with %d body bytes", rec.Code, rec.Body.Len())
 	}
-	// GET on a file is still the download redirect, not a listing.
+	// GET on a file is a download (relayed 200 for this small file),
+	// not a listing.
 	rec = davReq(t, "GET", "/dav/docs/hello.txt", "", nil)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("GET file: got %d, want 302", rec.Code)
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello dav" {
+		t.Fatalf("GET file: got %d %q, want 200 \"hello dav\"", rec.Code, rec.Body.String())
 	}
 }
 
@@ -717,6 +736,47 @@ func TestDavLargePutRelays(t *testing.T) {
 	if got, ok := fake.get(all[0].ObjKey); !ok || string(got) != big {
 		t.Fatalf("relayed object %q (ok=%v), want 2 MiB of x", got[:min(16, len(got))], ok)
 	}
+}
+
+// TestDavSmallGetRelays: a plain GET on a small file is relayed
+// (200 with the bytes, never a redirect) — floccus sets fetch
+// redirect:'manual' and treats ANY 3xx as E033, so a 302 on download
+// broke its sync the same way a 307 on upload did. A large GET still
+// 302s to the presigned URL.
+func TestDavSmallGetRelays(t *testing.T) {
+	s, fake := setupDavTest(t)
+	_ = s
+	davReq(t, "MKCOL", "/dav/g", "", nil)
+	rec := davReq(t, "PUT", "/dav/g/small.txt", "small-bytes", map[string]string{"Content-Type": "text/plain"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT small: got %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	rec = davReq(t, "GET", "/dav/g/small.txt", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("small GET: got %d, want 200 (relayed): %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "small-bytes" {
+		t.Fatalf("small GET body %q, want \"small-bytes\"", rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("small GET must not redirect, got Location %q", loc)
+	}
+	if cl := rec.Header().Get("Content-Length"); cl != "11" {
+		t.Fatalf("small GET Content-Length %q, want \"11\"", cl)
+	}
+	big := strings.Repeat("x", 2<<20)
+	rec = davReq(t, "PUT", "/dav/g/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT big: got %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	rec = davReq(t, "GET", "/dav/g/big.bin", "", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("large GET: got %d, want 302", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc == "" {
+		t.Fatal("large GET has no Location")
+	}
+	_ = fake
 }
 
 // TestDavLazyCompleteRestIntent: davLazyComplete still serves REST

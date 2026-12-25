@@ -33,7 +33,10 @@
 //     (v0.6.3): browsers speak GET, not PROPFIND, so opening /dav/
 //     in a browser used to hit 405 "GET on a collection is not
 //     supported". Folder links open the sub-collection, file links
-//     download through the normal GET flow (302 to presigned URL).
+//     download through the normal GET flow (302 to presigned URL,
+//     except small files under 1 MiB, which are relayed — see
+//     davRelayDownloadThreshold — because floccus treats any 3xx
+//     as E033).
 //   - XML bodies are capped at 1 MiB and rejected when they
 //     contain <!DOCTYPE or <!ENTITY (XXE/entity-expansion guard;
 //     Go's encoding/xml never fetches external entities either).
@@ -1296,6 +1299,12 @@ func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		davRelayRange(w, r, t, rng)
 		return
 	}
+	if t.file.Size < davRelayDownloadThreshold {
+		// Small downloads are relayed, not redirected: some DAV
+		// clients (notably floccus) treat any 3xx as an error.
+		davRelayFull(w, r, t)
+		return
+	}
 	url, err := davPresignedDownloadURL(t.file)
 	if err != nil {
 		davError(w, http.StatusInternalServerError, err.Error())
@@ -1463,11 +1472,51 @@ func davRelayRange(w http.ResponseWriter, r *http.Request, t *davTarget, rng str
 	io.Copy(w, resp.Body)
 }
 
+// davRelayFull streams a whole small object through FreePool with a
+// 200, instead of 302ing to the presigned URL (see
+// davRelayDownloadThreshold). Used for plain GETs on small files.
+func davRelayFull(w http.ResponseWriter, r *http.Request, t *davTarget) {
+	size := t.file.Size
+	b, err := store.BackendByName(t.file.Backend)
+	if err != nil {
+		davError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ak, sk := backendCreds(t.file.Backend)
+	if ak == "" {
+		davError(w, http.StatusInternalServerError, "no credentials for "+t.file.Backend)
+		return
+	}
+	resp, err := signedRequestStream(r.Context(), ak, sk, "GET", b.Endpoint, s3URI(t.file.Bucket, t.file.ObjKey), "", b.Region, nil)
+	if err != nil {
+		davError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		davError(w, http.StatusBadGateway, fmt.Sprintf("backend GET returned %d", resp.StatusCode))
+		return
+	}
+	w.Header().Set("Content-Type", davGuessContentType(t.file.Name, t.file.ContentType))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("ETag", davEtag(t))
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.WriteHeader(http.StatusOK)
+	io.Copy(w, resp.Body)
+}
+
 // ---------------------------------------------------------------------------
 // PUT
 // ---------------------------------------------------------------------------
 
-// davStagingDir is where chunked (no Content-Length) relay uploads
+// davRelayDownloadThreshold: a plain DAV GET on a file smaller than
+// this is relayed through FreePool instead of 302ing to the
+// presigned URL. Floccus sets fetch redirect:'manual' and treats ANY
+// 3xx as E033 (redirect detected), so a 302 on download breaks its
+// sync the same way a 307 on upload did (v0.9.1/v0.9.2). Small files
+// are cheap to proxy; large downloads still take the presigned URL,
+// keeping big files fast and off the server.
+const davRelayDownloadThreshold = 1 << 20
 // are staged before the intent + backend PUT: <db-dir>/.dav-staging
 // (inside the /data volume live). FREEPOOL_DAV_STAGING overrides it
 // (tests, and operators who want it elsewhere).
