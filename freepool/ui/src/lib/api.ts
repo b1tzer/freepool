@@ -127,6 +127,11 @@ export function moveFile(id: string, folderId: string): Promise<unknown> {
   return postJSON(`/api/files/${encodeURIComponent(id)}/move`, { folder_id: folderId });
 }
 
+// v0.10.0: rename a completed file (metadata only).
+export function renameFile(id: string, name: string): Promise<{ ok: boolean; file_id: string; name: string }> {
+  return postJSON(`/api/files/${encodeURIComponent(id)}/rename`, { name });
+}
+
 // ---- backends / devices (v0.8.0) ----
 
 export function fetchBackends(): Promise<{ backends: import("./types").BackendInfo[] }> {
@@ -143,6 +148,21 @@ export function fetchDockerCommand(name: string): Promise<{ docker_command: stri
 
 export function checkBackend(name: string): Promise<import("./types").BackendCheckResult> {
   return postJSON(`/api/backends/${encodeURIComponent(name)}/check`, {});
+}
+
+// v0.10.0: S3 connectivity pre-check for a backend that is not saved
+// yet. Returns reachable + used space + an optional capacity preset.
+export function testBackend(
+  body: import("./types").BackendTestBody,
+): Promise<import("./types").BackendTestResult> {
+  return postJSON("/api/backends/test", body);
+}
+
+// v0.10.0: live files of one backend (flat list, virtual paths).
+export function fetchBackendFiles(
+  name: string,
+): Promise<import("./types").BackendFilesResponse> {
+  return request(`/api/backends/${encodeURIComponent(name)}/files`);
 }
 
 export function deleteBackend(
@@ -219,6 +239,9 @@ export function uploadFile(
   file: File,
   folderId: string,
   onProgress: (p: UploadProgress) => void,
+  // v0.10.0: when set, the file is placed on this backend; absent =
+  // best-fit (unchanged).
+  backend?: string,
 ): Promise<{ backend: string; dedup: boolean }> {
   return new Promise((resolve, reject) => {
     const ctype = file.type || "application/octet-stream";
@@ -230,6 +253,7 @@ export function uploadFile(
         folder_id: folderId,
         size: file.size,
         content_type: ctype,
+        ...(backend ? { backend } : {}),
       }),
     })
       .then((intent) => {
@@ -262,5 +286,50 @@ export function uploadFile(
         xhr.send(file);
       })
       .catch(reject);
+  });
+}
+
+// v0.10.0: relay upload for the device file view. The browser cannot
+// PUT directly to a disk backend (plain-http Tailscale endpoint:
+// cross-origin from the https UI, and mixed content), and some S3
+// buckets have no CORS rule. The bytes go through FreePool instead;
+// the global Files upload stays direct (see uploadFile above).
+export function uploadFileViaRelay(
+  file: File,
+  backend: string,
+  onProgress: (p: UploadProgress) => void,
+): Promise<{ file_id: string; backend: string; name: string; size: number }> {
+  return new Promise((resolve, reject) => {
+    const ctype = file.type || "application/octet-stream";
+    const q = new URLSearchParams({ backend, name: file.name });
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload-relay?${q.toString()}`);
+    xhr.setRequestHeader("Content-Type", ctype);
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        onProgress({ loaded: e.loaded, total: e.total, pct: Math.round((e.loaded / e.total) * 100) });
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let msg = `上传失败：HTTP ${xhr.status}`;
+        try {
+          const d = JSON.parse(xhr.responseText) as { error?: unknown };
+          if (typeof d.error === "string" && d.error) msg = d.error;
+        } catch {
+          // keep the HTTP fallback
+        }
+        reject(new Error(msg));
+        return;
+      }
+      try {
+        resolve(JSON.parse(xhr.responseText) as { file_id: string; backend: string; name: string; size: number });
+      } catch {
+        reject(new Error("上传失败：服务器返回异常"));
+      }
+    };
+    xhr.onerror = () => reject(new Error("上传失败：网络错误"));
+    xhr.send(file);
   });
 }

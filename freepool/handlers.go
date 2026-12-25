@@ -656,6 +656,80 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusFound)
 }
 
+// POST /api/upload-relay?backend=<name>&name=<file>&folder_id=<id>
+// (v0.10.0) Relay upload for the device file view. The browser cannot
+// PUT directly to a disk backend: its endpoint is a plain-http
+// Tailscale address, cross-origin from the https UI, and mixed
+// content on top. Some S3 buckets (Oracle) have no CORS rule either.
+// So the file bytes stream through FreePool to the pinned backend
+// instead — same intent -> PUT -> complete flow as the WebDAV relay,
+// same-origin for the browser. The global Files upload stays direct
+// (intent -> presigned PUT -> complete) and is unchanged.
+func handleUploadRelay(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	if !requireNotFrozen(w) {
+		return
+	}
+	backend := r.URL.Query().Get("backend")
+	name := r.URL.Query().Get("name")
+	folderID := r.URL.Query().Get("folder_id")
+	size := r.ContentLength
+	if size <= 0 {
+		writeErr(w, http.StatusLengthRequired, "upload-relay requires Content-Length (no empty files, no chunked uploads)")
+		return
+	}
+	if err := validateFileName(name); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if backend == "" {
+		writeErr(w, http.StatusBadRequest, "backend required")
+		return
+	}
+	ctype := r.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	intent, ierr := createUploadIntent(uploadIntentRequest{
+		Name: name, FolderID: folderID, Size: size, ContentType: ctype,
+		BackendName: backend, ServerEndpoint: true,
+		LeaseSeconds: int64(MultipartLeaseSeconds),
+	})
+	if ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	b, err := store.BackendByName(intent.Backend)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	ak, sk := backendCreds(b.Name)
+	if ak == "" {
+		writeErr(w, http.StatusBadGateway, "no credentials for "+b.Name)
+		return
+	}
+	// Server-side PUT, signed with UNSIGNED-PAYLOAD so the body
+	// streams without buffering (same as the WebDAV relay).
+	code, respBody, err := signedPutStream(r.Context(), ak, sk, b.Endpoint, s3URI(b.Bucket, intent.Key), b.Region, ctype, r.Body, size)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if code != 200 {
+		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend PUT returned %d: %s", code, strings.TrimSpace(string(respBody))))
+		return
+	}
+	if _, ierr := completeUpload(intent.FileID); ierr != nil {
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "file_id": intent.FileID, "backend": intent.Backend, "name": name, "size": size})
+}
+
 func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
@@ -675,6 +749,7 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	intent, ierr := createUploadIntent(uploadIntentRequest{
 		Name: strField(data, "name"), FolderID: strField(data, "folder_id"),
 		Size: intField(data, "size"), ContentType: ctype, SHA256: strField(data, "sha256"),
+		BackendName: strField(data, "backend"),
 	})
 	if ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
@@ -1305,6 +1380,25 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 // permanent delete, trash only), /api/files/<id>/move (POST = move
 // to another folder) and /api/files/purge-all (POST = empty the
 // trash).
+// validateFileName checks a file basename: non-empty, no "/", no
+// "." or "..", no NUL. Renaming a file changes only its metadata
+// name; the stored object key never changes.
+func validateFileName(name string) error {
+	if name == "" {
+		return errors.New("file name required")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("file name contains NUL")
+	}
+	if strings.Contains(name, "/") {
+		return errors.New("file name must not contain /")
+	}
+	if name == ".." || name == "." {
+		return errors.New("file name must not be . or ..")
+	}
+	return nil
+}
+
 func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
 		return
@@ -1413,6 +1507,38 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "rename" && r.Method == http.MethodPost {
+		fid := parts[0]
+		f, err := store.GetFile(fid)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if f.Status != "completed" {
+			writeErr(w, http.StatusConflict, "only completed files can be renamed")
+			return
+		}
+		data, err := readBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		name := strings.TrimSpace(strField(data, "name"))
+		if err := validateFileName(name); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		oldName := f.Name
+		if err := store.SetFileFolderAndName(fid, f.FolderID, name); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "file-rename", FileID: fid, Name: displayName(f.FileRow),
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok",
+			Detail: fmt.Sprintf(`{"old_name":%q,"name":%q}`, oldName, name)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "name": name})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "move" && r.Method == http.MethodPost {

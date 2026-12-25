@@ -65,7 +65,7 @@ export function Login({ onAuthed }: { onAuthed: () => void }) {
             <Database className="size-6" />
           </span>
           <CardTitle className="text-xl">FreePool 存储池</CardTitle>
-          <CardDescription>文件直传到存储后端，不经过本站服务器</CardDescription>
+          <CardDescription>文件整份存放，不切分</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           {(ghEnabled || ggEnabled) && (

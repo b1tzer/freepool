@@ -1,6 +1,8 @@
-import { Check, Copy, Github } from "lucide-react";
+import { Check, ChevronRight, Copy, Github, ScrollText } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
+
+import type { View } from "@/components/layout";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -24,7 +26,15 @@ function davMountURL() {
   return `${window.location.origin}/dav/`;
 }
 
-export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; onLoaded: () => void }) {
+export function SettingsPage({
+  refreshTick,
+  onLoaded,
+  onNavigate,
+}: {
+  refreshTick: number;
+  onLoaded: () => void;
+  onNavigate?: (v: View) => void;
+}) {
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [backends, setBackends] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -191,7 +201,7 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
       <Card>
         <CardHeader>
           <CardTitle>登录</CardTitle>
-          <CardDescription>OAuth 只验证“你是谁”，能不能进由本站的白名单判断。</CardDescription>
+          <CardDescription>OAuth 仅验证身份；白名单决定登录权限。</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-6">
           <div className="flex flex-col gap-3">
@@ -265,7 +275,7 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
       <Card>
         <CardHeader>
           <CardTitle>存储策略</CardTitle>
-          <CardDescription>写满到停写线就只读不写，不会自动扩容扣费。</CardDescription>
+          <CardDescription>达到停写线后只读不写。</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center gap-2">
@@ -293,7 +303,7 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
       <Card>
         <CardHeader>
           <CardTitle>WebDAV</CardTitle>
-          <CardDescription>用 rclone、Finder 或 Windows 资源管理器像本地磁盘一样访问文件。</CardDescription>
+          <CardDescription>通过 WebDAV 挂载访问文件。</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div className="flex items-center justify-between gap-2">
@@ -331,14 +341,14 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
                 ))}
               </SelectContent>
             </Select>
-            <span className="text-sm text-muted-foreground">（自动 = 与网页上传一样的最佳适配；指定后端则 WebDAV 上传只进该后端）</span>
+            <span className="text-sm text-muted-foreground">自动按最佳适配选择后端；指定后端后，WebDAV 上传只进该后端。</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Label htmlFor="dav-max" className="w-24 shrink-0">
               单次上传上限
             </Label>
             <Input id="dav-max" className="w-24" value={davMaxMB} onChange={(e) => setDavMaxMB(e.target.value)} inputMode="numeric" />
-            <span className="text-sm text-muted-foreground">MB（默认 5120，即 5 GiB；超过走分片上传的网页端）</span>
+            <span className="text-sm text-muted-foreground">MB（默认 5120，即 5 GiB）</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Label htmlFor="dav-lock" className="w-24 shrink-0">
@@ -370,6 +380,26 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
               {copied && <span className="ml-2 text-xs text-muted-foreground">已复制（pass 需自行填入，见注释）</span>}
             </div>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* 系统 */}
+      <Card>
+        <CardHeader>
+          <CardTitle>系统</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <button
+            onClick={() => onNavigate?.("audit")}
+            className="flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left text-sm transition-colors hover:bg-accent"
+          >
+            <ScrollText className="size-4 shrink-0 text-muted-foreground" />
+            <span className="flex-1">
+              <span className="block font-medium">审计日志</span>
+              <span className="block text-xs text-muted-foreground">查看操作记录</span>
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          </button>
         </CardContent>
       </Card>
 

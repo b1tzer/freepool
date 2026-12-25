@@ -228,8 +228,7 @@ export function TrashPage({
       </Card>
 
       <p className="text-sm text-muted-foreground">
-        删除只是软删除，远端文件保留 {retentionDays}{" "}
-        天，期间可以在这里恢复；到期后对账会自动彻底删除，也可以手动彻底删除或清空回收站。
+        回收站文件保留 {retentionDays} 天，到期后自动彻底删除。
       </p>
 
       <AlertDialog open={purgeTarget !== null} onOpenChange={(o) => !o && setPurgeTarget(null)}>

@@ -3,6 +3,7 @@ import {
   Check,
   Cloud,
   Copy,
+  FolderOpen,
   HardDrive,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { DeviceFilesView } from "@/pages/DeviceFiles";
 import { RoButton } from "@/components/read-only";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -54,15 +56,19 @@ import {
   fetchMigration,
   fetchMigrations,
   fetchQuota,
+  testBackend,
 } from "@/lib/api";
 import type {
   BackendInfo,
+  BackendTestResult,
   CreateBackendResponse,
   DeleteBackendResponse,
   MigrationJob,
   MigrationState,
 } from "@/lib/types";
 import { fmtSize, fmtTime } from "@/lib/utils";
+
+const PRESET_LABELS: Record<string, string> = { r2: "R2", u3: "U3", oracle: "Oracle" };
 
 const NAME_RE = /^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/;
 const GiB = 1024 * 1024 * 1024;
@@ -112,6 +118,15 @@ function UsageBar({ pct, stopPct }: { pct: number; stopPct: number }) {
   );
 }
 
+// S3 check result (v0.10.0): the check also recomputes used space
+// from a bucket listing — show it next to the reachability result.
+function usedSuffix(r: { used_bytes?: number; object_count?: number; truncated?: boolean }): string {
+  if (r.used_bytes == null || r.object_count == null) return "";
+  return ` · 已用 ${fmtSize(r.used_bytes)} · ${r.object_count} 个对象${
+    r.truncated ? "（对象过多，仅统计前 10 万个）" : ""
+  }`;
+}
+
 export function DevicesPage({
   refreshTick,
   onLoaded,
@@ -147,6 +162,16 @@ export function DevicesPage({
   const [addError, setAddError] = useState("");
   const [addResult, setAddResult] = useState<CreateBackendResponse | null>(null);
   const [addCheckResult, setAddCheckResult] = useState<string>("");
+  // S3 connectivity pre-check (v0.10.0): tests the form values
+  // before saving; a matched capacity preset prefills the capacity
+  // field (only when it is still empty — the user can change it).
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<BackendTestResult | null>(null);
+  const [testNote, setTestNote] = useState("");
+
+  // Per-device file browser (v0.10.0): which backend's files are
+  // shown; null = the backend list.
+  const [selectedBackend, setSelectedBackend] = useState<BackendInfo | null>(null);
 
   // Docker command dialog (secret-bearing: fetched on demand, never stored)
   const [dockerTarget, setDockerTarget] = useState<string | null>(null);
@@ -255,6 +280,9 @@ export function DevicesPage({
     setAddError("");
     setAddResult(null);
     setAddCheckResult("");
+    setTestResult(null);
+    setTestNote("");
+    setTestBusy(false);
   };
 
   // v0.8.1: the Dashboard's 添加设备 button navigates here with a
@@ -274,6 +302,45 @@ export function DevicesPage({
     if (addKind === "disk" && !n.endsWith("-disk")) return "服务器后端名称必须以 -disk 结尾。";
     if (addKind === "s3" && n.endsWith("-disk")) return "S3 后端名称不能以 -disk 结尾。";
     return "";
+  };
+
+  // v0.10.0: S3 connectivity pre-check with the current form
+  // values. A pre-check only — saving still probes as before.
+  const doTest = async () => {
+    if (!addEndpoint.trim() || !addBucket.trim() || !addAccessKey.trim() || !addSecret) {
+      setTestResult(null);
+      setTestNote("");
+      setAddError("测试连接前请先填写地址、桶名、Access Key 和 Secret。");
+      return;
+    }
+    setTestBusy(true);
+    setTestResult(null);
+    setTestNote("");
+    setAddError("");
+    try {
+      const r = await testBackend({
+        endpoint: addEndpoint.trim(),
+        bucket: addBucket.trim(),
+        region: addRegion.trim() || "auto",
+        access_key: addAccessKey.trim(),
+        secret: addSecret,
+      });
+      setTestResult(r);
+      if (r.reachable && r.capacity_preset && r.capacity_preset_bytes) {
+        const gib = Math.round(r.capacity_preset_bytes / GiB);
+        const label = PRESET_LABELS[r.capacity_preset] || r.capacity_preset;
+        if (addCapacityGiB.trim() === "") {
+          setAddCapacityGiB(String(gib));
+          setTestNote(`已按 ${label} 免费额度预填 ${gib} GiB，可修改。`);
+        } else {
+          setTestNote(`检测到 ${label} 免费额度 ${gib} GiB（容量已填，未覆盖）。`);
+        }
+      }
+    } catch (e) {
+      setTestResult({ reachable: false, error: (e as Error).message });
+    } finally {
+      setTestBusy(false);
+    }
   };
 
   const doAdd = async () => {
@@ -345,7 +412,7 @@ export function DevicesPage({
         setAddCheckResult(
           `连接正常${r.hostname ? `（${r.hostname}）` : ""}${r.version ? ` · ${r.version}` : ""}${
             r.capacity_synced ? " · 容量已按节点磁盘同步" : ""
-          }`,
+          }${usedSuffix(r)}`,
         );
       } else {
         setAddCheckResult(`连接失败：${r.error || "无响应"}`);
@@ -379,7 +446,7 @@ export function DevicesPage({
         toast.success(
           `连接正常${r.hostname ? `（${r.hostname}）` : ""}${r.version ? ` · ${r.version}` : ""}${
             r.capacity_synced ? " · 容量已按节点磁盘同步" : ""
-          }`,
+          }${usedSuffix(r)}`,
         );
       } else {
         toast.error(`连接失败：${r.error || "无响应"}`);
@@ -481,17 +548,23 @@ export function DevicesPage({
           <RefreshCw className="size-4" />
           刷新
         </Button>
-        <span className="text-xs text-muted-foreground">
-          服务器节点跑 pool-agent 容器；S3 兼容对象存储直接填桶和密钥。
-        </span>
       </div>
 
+      {selectedBackend ? (
+        <DeviceFilesView
+          backend={selectedBackend}
+          readOnly={readOnly}
+          onBack={() => setSelectedBackend(null)}
+          onFilesChanged={() => void loadBackends()}
+        />
+      ) : (
+        <>
       {/* Backend list */}
       <Card>
         <CardHeader>
           <CardTitle>后端</CardTitle>
           <CardDescription>
-            红色竖线是 {stopPct}% 停写线：用到这里就只读不写。文件永远整份存在一个后端，不切分。
+            {stopPct}% 停写线。文件整份存放，不切分。
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -541,7 +614,11 @@ export function DevicesPage({
                   return (
                     <TableRow key={b.name}>
                       <TableCell>
-                        <span className="flex items-center gap-2 font-medium">
+                        <button
+                          className="flex items-center gap-2 font-medium hover:underline"
+                          onClick={() => setSelectedBackend(b)}
+                          title="查看该设备的文件"
+                        >
                           <span
                             className={`flex size-7 shrink-0 items-center justify-center rounded-md ${
                               b.kind === "disk"
@@ -553,7 +630,7 @@ export function DevicesPage({
                           </span>
                           {b.name}
                           <Badge variant="outline">{b.kind === "disk" ? "服务器" : "S3"}</Badge>
-                        </span>
+                        </button>
                         <span className="mt-0.5 block text-xs text-muted-foreground">
                           {b.endpoint}
                           {b.kind === "s3" ? ` · 桶 ${b.bucket} · ${b.region}` : ""}
@@ -591,6 +668,10 @@ export function DevicesPage({
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-wrap justify-end gap-1">
+                          <Button variant="outline" size="sm" onClick={() => setSelectedBackend(b)}>
+                            <FolderOpen className="size-3.5" />
+                            文件
+                          </Button>
                           <Button
                             variant="outline"
                             size="sm"
@@ -632,7 +713,7 @@ export function DevicesPage({
         <CardHeader>
           <CardTitle>迁移任务</CardTitle>
           <CardDescription>
-            文件整份搬到别的后端；迁移进行时全站只读，上传和删除都会暂停。
+            迁移进行时全站只读，上传和删除暂停。
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -722,6 +803,8 @@ export function DevicesPage({
           )}
         </CardContent>
       </Card>
+        </>
+      )}
 
       {/* Add backend dialog */}
       <Dialog
@@ -735,7 +818,7 @@ export function DevicesPage({
           <DialogHeader>
             <DialogTitle>添加设备</DialogTitle>
             <DialogDescription>
-              服务器节点先在这里登记，再去那台机器上跑 Docker 命令；S3 保存前会先探测桶，探测失败不会保存。
+              添加一个存储后端。
             </DialogDescription>
           </DialogHeader>
           {addResult ? (
@@ -869,10 +952,19 @@ export function DevicesPage({
                 />
                 <p className="text-xs text-muted-foreground">
                   {addKind === "disk"
-                    ? "留空表示用整块磁盘；填了就是配额，首次检查连接时会自动按节点磁盘同步。"
-                    : "S3 无法自动知道你的配额，必须填；超了就停写。"}
+                    ? "留空为整块磁盘；首次检查连接时按节点磁盘同步。"
+                    : "容量为配额；测试连接后按服务商免费额度预填，可修改。"}
                 </p>
               </div>
+              {addKind === "s3" && testResult && (
+                <p className={testResult.reachable ? "text-sm text-muted-foreground" : "text-sm text-destructive"}>
+                  {testResult.reachable
+                    ? `连接正常 · 已用 ${fmtSize(testResult.used_bytes ?? 0)} · ${testResult.object_count ?? 0} 个对象${
+                        testResult.truncated ? "（对象过多，仅统计前 10 万个）" : ""
+                      }${testNote ? ` ${testNote}` : ""}`
+                    : `连接失败：${testResult.error || "无响应"}`}
+                </p>
+              )}
               {addError && <p className="text-sm text-destructive">{addError}</p>}
             </div>
           )}
@@ -886,6 +978,11 @@ export function DevicesPage({
             >
               {addResult ? "完成" : "取消"}
             </Button>
+            {!addResult && addKind === "s3" && (
+              <Button variant="outline" onClick={() => void doTest()} disabled={testBusy}>
+                {testBusy ? "测试中…" : "测试连接"}
+              </Button>
+            )}
             {!addResult && (
               <Button onClick={() => void doAdd()} disabled={addSaving}>
                 {addSaving ? "保存中…" : "保存"}
@@ -936,7 +1033,7 @@ export function DevicesPage({
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>删除后端「{deleteTarget?.name}」</DialogTitle>
-            <DialogDescription>三种方式互不相同，请按实际需要选一种。</DialogDescription>
+            <DialogDescription>选择一种删除方式。</DialogDescription>
           </DialogHeader>
           {deleteResult ? (
             <div className="flex flex-col gap-3">

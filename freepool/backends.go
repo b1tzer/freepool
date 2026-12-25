@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -497,13 +498,72 @@ func handleBackendAdd(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"backend": b})
 }
 
+// handleBackendTest serves POST /api/backends/test: a connectivity
+// pre-check for an S3 backend that is not saved yet. The request
+// carries endpoint/bucket/region/key/secret; the secret is used
+// only to sign the listing and is never logged or echoed back.
+// The response reports reachability, the bucket's used bytes and
+// object count (from a paginated ListObjectsV2 sum — S3 has no
+// capacity API, so used space is the only number a listing can
+// produce), and a capacity preset matched by endpoint hostname
+// (r2 10 GiB, u3 10 GiB, Oracle Always Free 20 GiB) for prefilling
+// the capacity field. A failure returns reachable:false with the
+// precise S3 error, not a bare status code.
+func handleBackendTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !requireAuth(w, r) {
+		return
+	}
+	data, err := readBody(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json")
+		return
+	}
+	endpoint, err := normalizeEndpoint(strField(data, "endpoint"), "s3")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bucket := strings.TrimSpace(strField(data, "bucket"))
+	if err := validateBucketName(bucket); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	region := strings.TrimSpace(strField(data, "region"))
+	if region == "" {
+		region = "auto"
+	}
+	ak := strings.TrimSpace(strField(data, "access_key"))
+	sk := strField(data, "secret")
+	if ak == "" || sk == "" {
+		writeErr(w, http.StatusBadRequest, "access_key and secret are required")
+		return
+	}
+	used, count, truncated, lerr := s3ListStats(endpoint, bucket, region, ak, sk)
+	if lerr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reachable": false, "error": lerr.Error()})
+		return
+	}
+	out := map[string]any{
+		"reachable": true, "used_bytes": used, "object_count": count,
+		"truncated": truncated}
+	if capBytes, provider, ok := s3CapacityPreset(endpoint); ok {
+		out["capacity_preset_bytes"] = capBytes
+		out["capacity_preset"] = provider
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // handleBackendByName serves, under /api/backends/<name>/:
 //   - DELETE /api/backends/<name>: delete the backend (plain /
 //     migrate-then-delete / force-delete — see handleBackendDelete).
 //   - GET docker-command: the docker run command for a disk backend
 //     (rebuilt from the stored credentials; S3 backends get a 400).
 //   - POST check: probe the backend and sync a disk node's detected
-//     capacity into the stored row.
+//     capacity into the stored row; for S3 it also recomputes used
+//     space from a bucket listing.
+//   - GET files: the backend's live files (flat list with virtual
+//     paths) for the per-device file browser.
 //   - POST migrate: start a migration job (see migrate.go).
 func handleBackendByName(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
@@ -551,6 +611,8 @@ func handleBackendByName(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"docker_command": dockerRunCommand(*b, ak, sk)})
+	case action == "files" && r.Method == http.MethodGet:
+		handleBackendFiles(w, r, *b)
 	case action == "check" && r.Method == http.MethodPost:
 		handleBackendCheck(w, r, *b)
 	case action == "migrate" && r.Method == http.MethodPost:
@@ -558,6 +620,48 @@ func handleBackendByName(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusNotFound, "not found")
 	}
+}
+
+// backendFileView is one live file in a backend's file list: the
+// flat row plus its virtual path (folder chain), so the device view
+// can show where the file lives without a folder tree.
+type backendFileView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	Size        int64  `json:"size"`
+	ContentType string `json:"content_type"`
+	Backend     string `json:"backend"`
+	Bucket      string `json:"bucket"`
+	CreatedAt   int64  `json:"created_at"`
+	Status      string `json:"status"`
+}
+
+// handleBackendFiles serves GET /api/backends/<name>/files: the
+// backend's live files only (trash and unexpired intents stay in
+// their own views), with virtual paths, newest first.
+func handleBackendFiles(w http.ResponseWriter, r *http.Request, b Backend) {
+	rows, err := store.ListBackendFiles(b.Name)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	files := make([]backendFileView, 0, len(rows))
+	var totalBytes int64
+	for _, f := range rows {
+		if f.Status != "completed" {
+			continue
+		}
+		totalBytes += f.Size
+		files = append(files, backendFileView{
+			ID: f.ID, Name: f.Name, Path: displayName(f), Size: f.Size,
+			ContentType: f.ContentType, Backend: f.Backend, Bucket: f.Bucket,
+			CreatedAt: f.CreatedAt, Status: f.Status})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].CreatedAt > files[j].CreatedAt })
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend": b.Name, "files": files,
+		"total_files": len(files), "total_bytes": totalBytes})
 }
 
 // handleBackendCheck probes a backend and, for a disk node that
@@ -601,7 +705,17 @@ func handleBackendCheck(w http.ResponseWriter, r *http.Request, b Backend) {
 			"reachable": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reachable": true})
+	// Reachable: recompute used space from a bucket listing, so the
+	// check doubles as a used-space refresh for S3 backends.
+	used, count, truncated, lerr := s3ListStats(b.Endpoint, b.Bucket, b.Region, ak, sk)
+	if lerr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reachable": true, "error": "used-space listing failed: " + lerr.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reachable": true, "used_bytes": used, "object_count": count,
+		"truncated": truncated})
 }
 
 // handleBackendDelete deletes a backend. Three ways, chosen by the

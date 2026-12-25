@@ -47,7 +47,7 @@ export function AuditPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
         <CardHeader>
           <CardTitle>审计日志</CardTitle>
           <CardDescription>
-            记录上传、删除、彻底删除、恢复、对账和文件夹操作（创建、改名、移动、删除）；同一份日志还写在服务器的审计文件里。
+            记录上传、删除、恢复、对账和文件夹操作；同一份日志也写在服务器的审计文件里。
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
@@ -79,7 +79,7 @@ export function AuditPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
                 <ScrollText className="size-7 text-primary" />
               </span>
               <p className="font-medium tracking-tight">没有审计记录</p>
-              <p className="text-sm text-muted-foreground">换个过滤条件，或等有操作之后再来看。</p>
+              <p className="text-sm text-muted-foreground">换个过滤条件再试。</p>
             </div>
           ) : (
             <Table>

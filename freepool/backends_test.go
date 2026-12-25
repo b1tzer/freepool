@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -308,5 +309,314 @@ func TestBackendDeleteForceAndCounts(t *testing.T) {
 	}
 	if !strings.Contains(entries[0].Detail, `"live":1`) || !strings.Contains(entries[0].Detail, `"trash":1`) {
 		t.Fatalf("force-delete audit detail must record the counts: %q", entries[0].Detail)
+	}
+}
+
+func TestS3CapacityPreset(t *testing.T) {
+	GiB := int64(1024 * 1024 * 1024)
+	cases := []struct {
+		endpoint string
+		bytes    int64
+		provider string
+		ok       bool
+	}{
+		{"https://6a47dc6235bf637749feae97c3f1af95.r2.cloudflarestorage.com", 10 * GiB, "r2", true},
+		{"https://r2.cloudflarestorage.com", 10 * GiB, "r2", true},
+		{"https://u3.altare.global", 10 * GiB, "u3", true},
+		{"https://u3-asia.altare.global", 10 * GiB, "u3", true},
+		{"https://idguhhg4ckvg.compat.objectstorage.us-ashburn-1.oraclecloud.com", 20 * GiB, "oracle", true},
+		{"https://example.compat.objectstorage.eu-frankfurt-1.oraclecloud.com", 20 * GiB, "oracle", true},
+		{"https://s3.us-east-1.amazonaws.com", 0, "", false},
+		{"https://minio.example.com", 0, "", false},
+		{"not a url", 0, "", false},
+		{"", 0, "", false},
+	}
+	for _, c := range cases {
+		b, p, ok := s3CapacityPreset(c.endpoint)
+		if b != c.bytes || p != c.provider || ok != c.ok {
+			t.Fatalf("preset(%q) = (%d, %q, %v), want (%d, %q, %v)", c.endpoint, b, p, ok, c.bytes, c.provider, c.ok)
+		}
+	}
+}
+
+func TestBackendTestEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	// Fake S3 with two objects (9 + 7 bytes).
+	fake, srv := newFakeS3(t)
+	fake.objects["a.txt"] = []byte("123456789")
+	fake.objects["b.bin"] = []byte("1234567")
+	body := fmt.Sprintf(`{"endpoint":%q,"bucket":"test-bucket","region":"auto","access_key":"ak","secret":"sk"}`, srv.URL)
+	rec := doAPI(t, handleBackendTest, "POST", "/api/backends/test", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var d map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+		t.Fatalf("test JSON: %v", err)
+	}
+	if d["reachable"] != true || d["used_bytes"] != float64(16) || d["object_count"] != float64(2) {
+		t.Fatalf("test result wrong: %v", d)
+	}
+	if _, ok := d["capacity_preset_bytes"]; ok {
+		t.Fatalf("127.0.0.1 must not match a capacity preset: %v", d)
+	}
+	if d["truncated"] != false {
+		t.Fatalf("truncated must be false: %v", d)
+	}
+	// Nothing listens here: reachable:false with a precise error,
+	// and the secret is never echoed back.
+	rec = doAPI(t, handleBackendTest, "POST", "/api/backends/test",
+		`{"endpoint":"http://127.0.0.1:9","bucket":"test-bucket","region":"auto","access_key":"ak","secret":"s3cr3t-value"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dead endpoint: got %d, want 200 with reachable:false", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+		t.Fatalf("dead JSON: %v", err)
+	}
+	if d["reachable"] != false || d["error"] == nil || d["error"] == "" {
+		t.Fatalf("dead endpoint must report reachable:false with an error: %v", d)
+	}
+	if strings.Contains(rec.Body.String(), "s3cr3t-value") {
+		t.Fatal("test response must never echo the secret")
+	}
+	// Missing secret is a 400.
+	rec = doAPI(t, handleBackendTest, "POST", "/api/backends/test",
+		fmt.Sprintf(`{"endpoint":%q,"bucket":"test-bucket","access_key":"ak"}`, srv.URL))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing secret: got %d, want 400", rec.Code)
+	}
+}
+
+func TestBackendFilesEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	saveBackends(t, s,
+		Backend{Name: "alpha", Endpoint: "http://127.0.0.1:9", Bucket: "b", Region: "auto", CapacityBytes: 10000},
+		Backend{Name: "beta", Endpoint: "http://127.0.0.1:9", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+	now := int64(1790000000)
+	_ = s.CreateFile(newFile("f-a1", "alpha", 100, "completed", now, nil))
+	_ = s.CreateFile(newFile("f-a2", "alpha", 50, "completed", now+10, nil))
+	_ = s.CreateFile(newFile("f-a3", "alpha", 25, "initiated", now, ptrInt64(now+900)))
+	_ = s.CreateFile(newFile("f-b1", "beta", 70, "completed", now, nil))
+	rec := doAPI(t, handleBackendByName, "GET", "/api/backends/alpha/files", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("files: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var d struct {
+		Backend    string `json:"backend"`
+		Files      []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+		} `json:"files"`
+		TotalFiles int   `json:"total_files"`
+		TotalBytes int64 `json:"total_bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+		t.Fatalf("files JSON: %v", err)
+	}
+	if d.Backend != "alpha" || d.TotalFiles != 2 || d.TotalBytes != 150 {
+		t.Fatalf("files summary wrong: %+v", d)
+	}
+	if len(d.Files) != 2 || d.Files[0].ID != "f-a2" || d.Files[1].ID != "f-a1" {
+		t.Fatalf("files must be alpha's completed files, newest first: %+v", d.Files)
+	}
+	if d.Files[0].Path != "f-a2" && !strings.Contains(d.Files[0].Path, "f-a2") {
+		t.Fatalf("file path wrong: %q", d.Files[0].Path)
+	}
+	// Unknown backend is a 404.
+	rec = doAPI(t, handleBackendByName, "GET", "/api/backends/nope/files", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown backend files: got %d, want 404", rec.Code)
+	}
+}
+
+func TestUploadIntentBackendParam(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	fake, srv := newFakeS3(t)
+	_ = fake
+	saveBackends(t, s,
+		Backend{Name: "alpha", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "beta", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "tiny", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 5})
+	t.Setenv("FREEPOOL_ALPHA_KEY", "ak")
+	t.Setenv("FREEPOOL_ALPHA_SECRET", "sk")
+	t.Setenv("FREEPOOL_BETA_KEY", "ak")
+	t.Setenv("FREEPOOL_BETA_SECRET", "sk")
+	t.Setenv("FREEPOOL_TINY_KEY", "ak")
+	t.Setenv("FREEPOOL_TINY_SECRET", "sk")
+	// Pinned to beta: the intent lands there, not on best-fit alpha.
+	intent, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "pinned.txt", Size: 10, ContentType: "text/plain", BackendName: "beta",
+	})
+	if ierr != nil {
+		t.Fatalf("pinned intent: %v", ierr)
+	}
+	if intent.Backend != "beta" {
+		t.Fatalf("pinned intent backend %q, want beta", intent.Backend)
+	}
+	// Unknown backend errors.
+	if _, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "x.txt", Size: 10, ContentType: "text/plain", BackendName: "nope",
+	}); ierr == nil {
+		t.Fatal("unknown backend must error")
+	}
+	// Backend with no room is a 507.
+	if _, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "x.txt", Size: 1000, ContentType: "text/plain", BackendName: "tiny",
+	}); ierr == nil || ierr.status != 507 {
+		t.Fatalf("no-room backend must be 507, got %+v", ierr)
+	}
+	// No backend param: best-fit placement is unchanged.
+	intent, ierr = createUploadIntent(uploadIntentRequest{
+		Name: "free.txt", Size: 10, ContentType: "text/plain",
+	})
+	if ierr != nil {
+		t.Fatalf("unpinned intent: %v", ierr)
+	}
+	if intent.Backend != "alpha" && intent.Backend != "beta" {
+		t.Fatalf("unpinned intent backend %q, want alpha or beta", intent.Backend)
+	}
+}
+
+func TestUploadRelayEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	fake, srv := newFakeS3(t)
+	saveBackends(t, s,
+		Backend{Name: "alpha", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "beta", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20},
+		Backend{Name: "tiny", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 5})
+	t.Setenv("FREEPOOL_ALPHA_KEY", "ak")
+	t.Setenv("FREEPOOL_ALPHA_SECRET", "sk")
+	t.Setenv("FREEPOOL_BETA_KEY", "ak")
+	t.Setenv("FREEPOOL_BETA_SECRET", "sk")
+	t.Setenv("FREEPOOL_TINY_KEY", "ak")
+	t.Setenv("FREEPOOL_TINY_SECRET", "sk")
+
+	// doAPI sends the test Bearer token; the relay reads the file
+	// bytes from the request body (Content-Type defaults to
+	// application/octet-stream when absent).
+	relay := func(backend, name, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		return doAPI(t, handleUploadRelay, "POST", "/api/upload-relay?backend="+backend+"&name="+url.QueryEscape(name), body)
+	}
+
+	// Pinned relay upload lands on alpha, bytes intact, completed.
+	payload := "hello relay world"
+	rec := relay("alpha", "relay.txt", payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("relay: got %d: %s", rec.Code, rec.Body.String())
+	}
+	var d struct {
+		FileID  string `json:"file_id"`
+		Backend string `json:"backend"`
+		Name    string `json:"name"`
+		Size    int64  `json:"size"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
+		t.Fatalf("relay JSON: %v", err)
+	}
+	if d.Backend != "alpha" || d.Name != "relay.txt" || d.Size != int64(len(payload)) {
+		t.Fatalf("relay result wrong: %+v", d)
+	}
+	f, err := s.GetFile(d.FileID)
+	if err != nil || f.Status != "completed" || f.Backend != "alpha" {
+		t.Fatalf("relay file must be completed on alpha: %+v %v", f, err)
+	}
+	if got := string(fake.objects[d.FileID]); got != payload {
+		t.Fatalf("relay bytes on backend wrong: %q, want %q", got, payload)
+	}
+	// A second relay to beta lands on beta (pin is per-request).
+	rec = relay("beta", "relay2.txt", "second")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("relay to beta: got %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil || d.Backend != "beta" {
+		t.Fatalf("relay to beta must land on beta: %v %+v", err, d)
+	}
+	// Unknown backend is a 500 (intent creation fails).
+	if rec := relay("nope", "x.txt", "x"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("relay unknown backend: got %d, want 500", rec.Code)
+	}
+	// Backend with no room is a 507.
+	if rec := relay("tiny", "x.txt", strings.Repeat("x", 1000)); rec.Code != 507 {
+		t.Fatalf("relay no-room backend: got %d, want 507", rec.Code)
+	}
+	// Missing backend is a 400.
+	if rec := relay("", "x.txt", "x"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("relay missing backend: got %d, want 400", rec.Code)
+	}
+	// Empty body is a 411 (Content-Length required).
+	if rec := relay("alpha", "x.txt", ""); rec.Code != http.StatusLengthRequired {
+		t.Fatalf("relay empty body: got %d, want 411", rec.Code)
+	}
+	// Bad name is a 400.
+	if rec := relay("alpha", "a/b.txt", "x"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("relay bad name: got %d, want 400", rec.Code)
+	}
+	// No auth is a 401.
+	req := httptest.NewRequest("POST", "/api/upload-relay?backend=alpha&name=x.txt", strings.NewReader("x"))
+	rec2 := httptest.NewRecorder()
+	handleUploadRelay(rec2, req)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("relay unauthenticated: got %d, want 401", rec2.Code)
+	}
+}
+
+func TestFileRenameEndpoint(t *testing.T) {
+	testSecretKey(t)
+	testTokenAuth(t)
+	s := testStore(t)
+	old := store
+	store = s
+	t.Cleanup(func() { store = old })
+	now := int64(1790000000)
+	_ = s.CreateFile(newFile("r-f1", "alpha", 100, "completed", now, nil))
+	_ = s.CreateFile(newFile("r-f2", "alpha", 50, "initiated", now, ptrInt64(now+900)))
+	// Rename a completed file: 200, name changed, key untouched.
+	rec := doAPI(t, handleFileByID, "POST", "/api/files/r-f1/rename", `{"name":"renamed.txt"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename: got %d: %s", rec.Code, rec.Body.String())
+	}
+	f, err := s.GetFile("r-f1")
+	if err != nil || f.Name != "renamed.txt" || f.ObjKey != "k/r-f1" {
+		t.Fatalf("rename did not apply cleanly: %+v %v", f, err)
+	}
+	// Bad names are 400.
+	for _, bad := range []string{``, "a/b.txt", "..", "."} {
+		rec = doAPI(t, handleFileByID, "POST", "/api/files/r-f1/rename", fmt.Sprintf(`{"name":%q}`, bad))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("rename %q: got %d, want 400", bad, rec.Code)
+		}
+	}
+	// An initiated file cannot be renamed.
+	rec = doAPI(t, handleFileByID, "POST", "/api/files/r-f2/rename", `{"name":"x.txt"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rename initiated: got %d, want 409", rec.Code)
+	}
+	// Unknown file is a 404.
+	rec = doAPI(t, handleFileByID, "POST", "/api/files/nope/rename", `{"name":"x.txt"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("rename unknown: got %d, want 404", rec.Code)
 	}
 }
