@@ -1,62 +1,28 @@
-// Per-device file browser (v0.10.0): the live files of one backend,
-// flat list with virtual paths. Uploads here are pinned to this
-// backend and relayed through FreePool (the browser cannot PUT
-// directly to a disk backend); rename / move / delete work the same
-// as in Files.
-import {
-  ArrowLeft,
-  Download,
-  File as FileIcon,
-  MoreHorizontal,
-  Move,
-  Pencil,
-  RefreshCw,
-  Search,
-  Trash2,
-  Upload,
-} from "lucide-react";
+// Per-device file browser (v0.10.0, unified in v0.13.0): the live
+// files of one backend, flat list with virtual paths. Uploads here
+// are pinned to this backend and relayed through FreePool (the
+// browser cannot PUT directly to a disk backend); rename / move /
+// delete work the same as in Files. Rendering goes through the
+// shared file-manager set.
+import { ArrowLeft, File as FileIcon, RefreshCw, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { RoButton } from "@/components/read-only";
-import { UploadTaskList } from "@/components/upload-tasks";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+  ConfirmDialog,
+  EmptyState,
+  FileList,
+  FileToolbar,
+  MoveDialog,
+  RenameDialog,
+  UploadTaskList,
+  fileItemFromBackend,
+  type FileBulkAction,
+  type FileItem,
+  type FileMenuAction,
+} from "@/components/file-manager";
 import {
   MAX_UPLOAD_BYTES,
   abortMultipart,
@@ -85,7 +51,7 @@ import type {
   UploadTaskSnapshot,
 } from "@/lib/api";
 import type { BackendFileView, BackendInfo, TreeFolder } from "@/lib/types";
-import { fmtSize, fmtTime } from "@/lib/utils";
+import { fmtSize } from "@/lib/utils";
 
 export function DeviceFilesView({
   backend,
@@ -104,7 +70,6 @@ export function DeviceFilesView({
   const [totalBytes, setTotalBytes] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // v0.12.0: uploads go through the shared queue (see lib/api.ts);
   // this view shows its own tasks (pinned to this backend) from
@@ -154,12 +119,13 @@ export function DeviceFilesView({
     void loadPending();
   }, [loadPending]);
 
-  const [renameTarget, setRenameTarget] = useState<BackendFileView | null>(null);
+  const [renameTarget, setRenameTarget] = useState<FileItem | null>(null);
   const [renameName, setRenameName] = useState("");
-  const [moveTarget, setMoveTarget] = useState<BackendFileView | null>(null);
+  const [moveTargets, setMoveTargets] = useState<FileItem[] | null>(null);
   const [tree, setTree] = useState<TreeFolder[]>([]);
   const [moveDest, setMoveDest] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<BackendFileView | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<FileItem | null>(null);
+  const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -213,9 +179,9 @@ export function DeviceFilesView({
     [load, loadPending, onFilesChanged, backend.name],
   );
 
-  const doDownload = async (f: BackendFileView) => {
+  const doDownload = async (id: string) => {
     try {
-      const d = await downloadUrl(f.id);
+      const d = await downloadUrl(id);
       window.open(d.url, "_blank");
     } catch (e) {
       toast.error(`下载失败：${(e as Error).message}`);
@@ -300,20 +266,8 @@ export function DeviceFilesView({
     }
   };
 
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    if (readOnly) {
-      toast.error("迁移进行中，当前为只读模式，写操作已暂停。");
-      return;
-    }
-    const dropped = Array.from(e.dataTransfer.files || []);
-    if (!dropped.length) return;
-    enqueueFiles(dropped);
-  };
-
-  const openMove = async (f: BackendFileView) => {
-    setMoveTarget(f);
+  const openMove = async (targets: FileItem[]) => {
+    setMoveTargets(targets);
     setMoveDest("");
     try {
       const d = await fetchFolderTree();
@@ -325,11 +279,11 @@ export function DeviceFilesView({
   };
 
   const doMove = async () => {
-    if (!moveTarget) return;
+    if (!moveTargets) return;
     try {
-      await moveFile(moveTarget.id, moveDest);
-      toast.success("已移动");
-      setMoveTarget(null);
+      for (const t of moveTargets) await moveFile(t.id, moveDest);
+      toast.success(moveTargets.length > 1 ? `已移动 ${moveTargets.length} 个项目` : "已移动");
+      setMoveTargets(null);
       void load();
     } catch (e) {
       toast.error(`移动失败：${(e as Error).message}`);
@@ -363,14 +317,113 @@ export function DeviceFilesView({
     }
   };
 
+  const doBulkDelete = async () => {
+    if (!bulkDeleteTargets) return;
+    const targets = bulkDeleteTargets;
+    setBulkDeleteTargets(null);
+    try {
+      for (const t of targets) await softDeleteFile(t.id);
+      toast.success(`已删除 ${targets.length} 个文件，7 天内可以恢复`);
+      void load();
+      onFilesChanged?.();
+    } catch (e) {
+      toast.error(`删除失败：${(e as Error).message}`);
+      void load();
+    }
+  };
+
   const q = search.trim().toLowerCase();
-  const shown = useMemo(
-    () => files.filter((f) => !q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)),
+  const items = useMemo(
+    () =>
+      files
+        .filter((f) => !q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q))
+        .map(fileItemFromBackend),
     [files, q],
   );
 
+  const handleOpen = (item: FileItem) => {
+    void doDownload(item.id);
+  };
+
+  const handleAction = (item: FileItem, action: FileMenuAction) => {
+    switch (action) {
+      case "open":
+      case "download":
+        void doDownload(item.id);
+        break;
+      case "rename":
+        setRenameTarget(item);
+        setRenameName(item.name);
+        break;
+      case "move":
+        void openMove([item]);
+        break;
+      case "delete":
+        setDeleteTarget(item);
+        break;
+      default:
+        break;
+    }
+  };
+
+  const handleBulkAction = (action: FileBulkAction, selected: FileItem[]) => {
+    if (action === "move") void openMove(selected);
+    else if (action === "delete") setBulkDeleteTargets(selected);
+  };
+
+  const handleDropFiles = (dropped: File[]) => {
+    if (readOnly) {
+      toast.error("迁移进行中，当前为只读模式，写操作已暂停。");
+      return;
+    }
+    enqueueFiles(dropped);
+  };
+
   return (
     <div className="flex flex-col gap-4">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const fs = Array.from(e.target.files || []);
+          e.target.value = "";
+          if (fs.length > 0) enqueueFiles(fs);
+        }}
+      />
+      {/* v0.12.0: resume / retry pickers — re-select the same file
+          to continue or retry a task (name + size must match). */}
+      <input
+        ref={resumeInputRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          const target = resumeTarget;
+          setResumeTarget(null);
+          if (f && target) {
+            enqueueUploads([f], {
+              folderId: target.state.folder_id,
+              backendPin: backend.name,
+              reuseTaskId: target.taskId,
+              resume: target.state,
+            });
+          }
+        }}
+      />
+      <input
+        ref={retryInputRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) void doRetry(f);
+        }}
+      />
+
       {/* Header: back + totals */}
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onClick={onBack}>
@@ -391,67 +444,15 @@ export function DeviceFilesView({
         </span>
       </div>
 
-      {/* Toolbar: upload + search */}
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            const fs = Array.from(e.target.files || []);
-            e.target.value = "";
-            if (fs.length > 0) enqueueFiles(fs);
-          }}
-        />
-        {/* v0.12.0: resume / retry pickers — re-select the same file
-            to continue or retry a task (name + size must match). */}
-        <input
-          ref={resumeInputRef}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            e.target.value = "";
-            const target = resumeTarget;
-            setResumeTarget(null);
-            if (f && target) {
-              enqueueUploads([f], {
-                folderId: target.state.folder_id,
-                backendPin: backend.name,
-                reuseTaskId: target.taskId,
-                resume: target.state,
-              });
-            }
-          }}
-        />
-        <input
-          ref={retryInputRef}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            e.target.value = "";
-            if (f) void doRetry(f);
-          }}
-        />
-        <RoButton readOnly={readOnly}>
-          <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
-            <Upload className="size-4" />
-            上传到该设备
-          </Button>
-        </RoButton>
-        <div className="relative min-w-44 flex-1 sm:max-w-xs">
-          <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索该设备的文件名或路径…"
-            className="border-input flex h-9 w-full rounded-md border bg-transparent pl-8 pr-3 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
-          />
-        </div>
-        <span className="text-xs text-muted-foreground">单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。</span>
-      </div>
+      <FileToolbar
+        readOnly={readOnly}
+        uploadLabel="上传到该设备"
+        onUploadClick={() => fileInputRef.current?.click()}
+        search={search}
+        onSearchChange={setSearch}
+        searchPlaceholder="搜索该设备的文件名或路径…"
+        hint="单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。"
+      />
 
       {/* v0.12.0: this backend's upload tasks (shared queue). */}
       <UploadTaskList
@@ -484,236 +485,91 @@ export function DeviceFilesView({
         }}
       />
 
-      {/* Listing — drag files here to upload into this backend. */}
-      <Card
-        className="relative py-0"
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (!readOnly) setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-      >
-        {dragOver && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/5">
-            <Upload className="size-8 text-primary" />
-            <p className="text-sm font-medium text-primary">松开以上传到 {backend.name}</p>
-          </div>
-        )}
-        <CardContent className="px-0">
-          {loading ? (
-            <div className="flex flex-col gap-3 p-4">
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-            </div>
-          ) : shown.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 px-4 py-16 text-center">
-              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
-                <FileIcon className="size-7 text-primary" />
-              </span>
-              <p className="font-medium tracking-tight">{q ? "没有匹配的文件" : "该设备上没有文件"}</p>
-              <p className="text-sm text-muted-foreground">
-                {q ? "换个关键词再试。" : "选择文件上传到该设备，也可以直接把文件拖进来。"}
-              </p>
-              {!q && (
+      <FileList
+        items={items}
+        variant="device"
+        viewMode="list"
+        loading={loading}
+        empty={
+          <EmptyState
+            icon={FileIcon}
+            title={q ? "没有匹配的文件" : "该设备上没有文件"}
+            description={q ? "换个关键词再试。" : "选择文件上传到该设备，也可以直接把文件拖进来。"}
+            action={
+              !q ? (
                 <RoButton readOnly={readOnly}>
-                  <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()} className="mt-2">
+                  <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
                     <Upload className="size-4" />
                     上传到该设备
                   </Button>
                 </RoButton>
-              )}
-            </div>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>文件名</TableHead>
-                  <TableHead>大小</TableHead>
-                  <TableHead>创建时间</TableHead>
-                  <TableHead className="w-12">
-                    <span className="sr-only">操作</span>
-                  </TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {shown.map((f) => (
-                  <TableRow key={f.id}>
-                    <TableCell>
-                      <span className="flex items-center gap-2">
-                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-zinc-500/10 text-zinc-500 dark:text-zinc-400">
-                          <FileIcon className="size-4" />
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block truncate font-medium">{f.name}</span>
-                          <span className="block truncate text-xs text-muted-foreground" title={f.path}>
-                            {f.path}
-                          </span>
-                        </span>
-                      </span>
-                    </TableCell>
-                    <TableCell className="tabular-nums">{fmtSize(f.size)}</TableCell>
-                    <TableCell>{fmtTime(f.created_at)}</TableCell>
-                    <TableCell>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8">
-                            <MoreHorizontal className="size-4" />
-                            <span className="sr-only">操作</span>
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem onClick={() => void doDownload(f)}>
-                            <Download className="size-4" />
-                            下载
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            disabled={readOnly}
-                            onClick={() => {
-                              setRenameTarget(f);
-                              setRenameName(f.name);
-                            }}
-                          >
-                            <Pencil className="size-4" />
-                            重命名
-                          </DropdownMenuItem>
-                          <DropdownMenuItem disabled={readOnly} onClick={() => void openMove(f)}>
-                            <Move className="size-4" />
-                            移动
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            variant="destructive"
-                            disabled={readOnly}
-                            onClick={() => setDeleteTarget(f)}
-                          >
-                            <Trash2 className="size-4" />
-                            删除
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
+              ) : undefined
+            }
+          />
+        }
+        dragHint={`松开以上传到 ${backend.name}`}
+        onDropFiles={handleDropFiles}
+        readOnly={readOnly}
+        onOpen={handleOpen}
+        onAction={handleAction}
+        onBulkAction={handleBulkAction}
+      />
 
-      {/* Rename dialog */}
-      <Dialog open={renameTarget !== null} onOpenChange={(o) => !o && setRenameTarget(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>重命名文件</DialogTitle>
-            <DialogDescription>仅修改文件名。</DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="rename-device-file-name">新名称</Label>
-            <Input
-              id="rename-device-file-name"
-              value={renameName}
-              autoFocus
-              onChange={(e) => setRenameName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void doRename();
-              }}
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameTarget(null)}>
-              取消
-            </Button>
-            <Button onClick={() => void doRename()}>保存</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RenameDialog
+        open={renameTarget !== null}
+        title="重命名文件"
+        description="仅修改文件名。"
+        name={renameName}
+        onNameChange={setRenameName}
+        onSave={() => void doRename()}
+        onClose={() => setRenameTarget(null)}
+      />
 
-      {/* Move dialog */}
-      <Dialog open={moveTarget !== null} onOpenChange={(o) => !o && setMoveTarget(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>移动「{moveTarget?.name}」</DialogTitle>
-            <DialogDescription>选择目标文件夹。</DialogDescription>
-          </DialogHeader>
-          <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
-            <label className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent">
-              <input
-                type="radio"
-                name="device-move-dest"
-                checked={moveDest === ""}
-                onChange={() => setMoveDest("")}
-              />
-              （根目录）
-            </label>
-            {tree.map((f) => (
-              <label
-                key={f.id}
-                className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent"
-              >
-                <input
-                  type="radio"
-                  name="device-move-dest"
-                  checked={moveDest === f.id}
-                  onChange={() => setMoveDest(f.id)}
-                />
-                {f.path}
-              </label>
-            ))}
-            {tree.length === 0 && (
-              <p className="px-2 py-1.5 text-sm text-muted-foreground">没有可用的目标文件夹。</p>
-            )}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setMoveTarget(null)}>
-              取消
-            </Button>
-            <Button onClick={() => void doMove()}>移动</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <MoveDialog
+        open={moveTargets !== null}
+        title={
+          moveTargets && moveTargets.length > 1
+            ? `移动 ${moveTargets.length} 个项目`
+            : `移动「${moveTargets?.[0]?.name ?? ""}」`
+        }
+        options={tree}
+        value={moveDest}
+        onValueChange={setMoveDest}
+        onMove={() => void doMove()}
+        onClose={() => setMoveTargets(null)}
+      />
 
-      {/* Delete confirm */}
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>删除「{deleteTarget?.name}」？</AlertDialogTitle>
-            <AlertDialogDescription>只是放进回收站，7 天内可以恢复。</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-white hover:bg-destructive/90"
-              onClick={() => void doDelete()}
-            >
-              删除
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={`删除「${deleteTarget?.name}」？`}
+        description="只是放进回收站，7 天内可以恢复。"
+        confirmLabel="删除"
+        onConfirm={() => void doDelete()}
+        onClose={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={bulkDeleteTargets !== null}
+        title={`删除 ${bulkDeleteTargets?.length ?? 0} 个文件？`}
+        description="只是放进回收站，7 天内可以恢复。"
+        confirmLabel="删除"
+        onConfirm={() => void doBulkDelete()}
+        onClose={() => setBulkDeleteTargets(null)}
+      />
 
       {/* Discard unfinished upload confirm */}
-      <AlertDialog open={!!discardTarget} onOpenChange={(o) => !o && setDiscardTarget(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>放弃上传「{discardTarget?.name}」？</AlertDialogTitle>
-            <AlertDialogDescription>
-              {discardTarget?.kind === "multipart"
-                ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
-                : "这个没传完的文件会被丢弃，预留的空间会释放。"}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-white hover:bg-destructive/90"
-              onClick={() => void doDiscard()}
-            >
-              放弃
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={!!discardTarget}
+        title={`放弃上传「${discardTarget?.name}」？`}
+        description={
+          discardTarget?.kind === "multipart"
+            ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
+            : "这个没传完的文件会被丢弃，预留的空间会释放。"
+        }
+        confirmLabel="放弃"
+        onConfirm={() => void doDiscard()}
+        onClose={() => setDiscardTarget(null)}
+      />
     </div>
   );
 }
