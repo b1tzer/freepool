@@ -75,8 +75,10 @@ export function AuditPage({ refreshTick, onLoaded }: { refreshTick: number; onLo
             </div>
           ) : entries.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-12 text-center">
-              <ScrollText className="size-10 text-muted-foreground" />
-              <p className="font-medium">没有审计记录</p>
+              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
+                <ScrollText className="size-7 text-primary" />
+              </span>
+              <p className="font-medium tracking-tight">没有审计记录</p>
               <p className="text-sm text-muted-foreground">换个过滤条件，或等有操作之后再来看。</p>
             </div>
           ) : (

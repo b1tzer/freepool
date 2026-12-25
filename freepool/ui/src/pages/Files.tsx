@@ -1,11 +1,19 @@
 import {
+  Archive,
   ArrowDownWideNarrow,
   Download,
   File as FileIcon,
+  FileCode2,
+  FileText,
+  Film,
   Folder as FolderIcon,
   FolderPlus,
+  Image as ImageIcon,
+  LayoutGrid,
+  List,
   MoreHorizontal,
   Move,
+  Music,
   Pencil,
   Search,
   Trash2,
@@ -86,6 +94,30 @@ import { fmtSize, fmtTime } from "@/lib/utils";
 
 type SortKey = "name" | "size" | "time";
 
+// File-type icon + tint (v0.9.0 grid view). Colours are semantic by
+// type, not by backend: images violet, video rose, audio amber,
+// documents blue, archives orange, code emerald, everything else zinc.
+function fileType(name: string, contentType: string): { icon: typeof FileIcon; cls: string } {
+  const ext = name.split(".").pop()?.toLowerCase() || "";
+  const ct = contentType || "";
+  if (
+    ["jpg", "jpeg", "png", "gif", "webp", "svg", "heic", "avif", "bmp"].includes(ext) ||
+    ct.startsWith("image/")
+  )
+    return { icon: ImageIcon, cls: "bg-violet-500/10 text-violet-600 dark:text-violet-400" };
+  if (["mp4", "mov", "mkv", "webm", "avi"].includes(ext) || ct.startsWith("video/"))
+    return { icon: Film, cls: "bg-rose-500/10 text-rose-600 dark:text-rose-400" };
+  if (["mp3", "wav", "flac", "aac", "ogg"].includes(ext) || ct.startsWith("audio/"))
+    return { icon: Music, cls: "bg-amber-500/10 text-amber-600 dark:text-amber-400" };
+  if (["pdf", "doc", "docx", "txt", "md", "xls", "xlsx", "ppt", "pptx"].includes(ext))
+    return { icon: FileText, cls: "bg-blue-500/10 text-blue-600 dark:text-blue-400" };
+  if (["zip", "rar", "7z", "tar", "gz", "xz"].includes(ext))
+    return { icon: Archive, cls: "bg-orange-500/10 text-orange-600 dark:text-orange-400" };
+  if (["js", "ts", "jsx", "tsx", "py", "go", "rs", "json", "html", "css", "sh", "java", "c", "cpp"].includes(ext))
+    return { icon: FileCode2, cls: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" };
+  return { icon: FileIcon, cls: "bg-zinc-500/10 text-zinc-500 dark:text-zinc-400" };
+}
+
 interface MoveTarget {
   kind: "file" | "folder";
   id: string;
@@ -97,10 +129,16 @@ export function FilesPage({
   refreshTick,
   onLoaded,
   readOnly,
+  uploadOpenRequest,
+  onUploadOpenConsumed,
 }: {
   refreshTick: number;
   onLoaded: () => void;
   readOnly?: boolean;
+  // v0.9.0: set by the ⌘K palette's 上传文件 action — open the file
+  // picker once, then consume (same pattern as v0.8.1 add-device).
+  uploadOpenRequest?: boolean;
+  onUploadOpenConsumed?: () => void;
 }) {
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
@@ -108,6 +146,14 @@ export function FilesPage({
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    try {
+      return localStorage.getItem("freepool-files-view") === "grid" ? "grid" : "list";
+    } catch {
+      return "list";
+    }
+  });
+  const [dragOver, setDragOver] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createName, setCreateName] = useState("");
@@ -138,6 +184,23 @@ export function FilesPage({
   useEffect(() => {
     void load();
   }, [load, refreshTick]);
+
+  // v0.9.0: the ⌘K palette's 上传文件 action navigates here with a
+  // request to open the file picker. Open it once, then consume.
+  useEffect(() => {
+    if (!uploadOpenRequest) return;
+    fileInputRef.current?.click();
+    onUploadOpenConsumed?.();
+  }, [uploadOpenRequest, onUploadOpenConsumed]);
+
+  const setViewModePersist = (m: "list" | "grid") => {
+    setViewMode(m);
+    try {
+      localStorage.setItem("freepool-files-view", m);
+    } catch {
+      // Storage unavailable — view mode just doesn't persist.
+    }
+  };
 
   const openMove = async (t: MoveTarget) => {
     setMoveTarget(t);
@@ -251,6 +314,21 @@ export function FilesPage({
     }
   };
 
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    if (readOnly) {
+      toast.error("迁移进行中，当前为只读模式，写操作已暂停。");
+      return;
+    }
+    const dropped = Array.from(e.dataTransfer.files || []);
+    if (!dropped.length) return;
+    // Upload one by one, in order; each shows its own progress.
+    void (async () => {
+      for (const f of dropped) await doUpload(f);
+    })();
+  };
+
   const q = search.trim().toLowerCase();
   const folders = useMemo(() => {
     const list = (view?.folders || []).filter((f) => !q || f.name.toLowerCase().includes(q));
@@ -330,6 +408,28 @@ export function FilesPage({
         <Button variant="outline" size="sm" onClick={() => setSortDesc(!sortDesc)}>
           {sortDesc ? "降序" : "升序"}
         </Button>
+        <div className="flex rounded-lg border p-0.5">
+          <Button
+            variant={viewMode === "list" ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() => setViewModePersist("list")}
+            className="h-7 px-2"
+            title="列表视图"
+          >
+            <List className="size-4" />
+            <span className="sr-only">列表视图</span>
+          </Button>
+          <Button
+            variant={viewMode === "grid" ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() => setViewModePersist("grid")}
+            className="h-7 px-2"
+            title="网格视图"
+          >
+            <LayoutGrid className="size-4" />
+            <span className="sr-only">网格视图</span>
+          </Button>
+        </div>
         <span className="text-xs text-muted-foreground">单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。</span>
       </div>
 
@@ -372,8 +472,22 @@ export function FilesPage({
         </Card>
       )}
 
-      {/* Listing */}
-      <Card className="py-0">
+      {/* Listing — drag files here to upload into the current folder. */}
+      <Card
+        className="relative py-0"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!readOnly) setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {dragOver && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/5">
+            <Upload className="size-8 text-primary" />
+            <p className="text-sm font-medium text-primary">松开以上传到当前目录</p>
+          </div>
+        )}
         <CardContent className="px-0">
           {loading ? (
             <div className="flex flex-col gap-3 p-4">
@@ -383,9 +497,113 @@ export function FilesPage({
             </div>
           ) : folders.length === 0 && files.length === 0 ? (
             <div className="flex flex-col items-center gap-2 px-4 py-16 text-center">
-              <FolderIcon className="size-10 text-muted-foreground" />
-              <p className="font-medium">这个目录是空的</p>
-              <p className="text-sm text-muted-foreground">用「选择文件上传」传一个文件，或新建一个文件夹。</p>
+              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
+                <FolderIcon className="size-7 text-primary" />
+              </span>
+              <p className="font-medium tracking-tight">这个目录是空的</p>
+              <p className="text-sm text-muted-foreground">传一个文件进来，或新建一个文件夹，也可以直接把文件拖进来。</p>
+              <RoButton readOnly={readOnly}>
+                <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()} className="mt-2">
+                  <Upload className="size-4" />
+                  选择文件上传
+                </Button>
+              </RoButton>
+            </div>
+          ) : viewMode === "grid" ? (
+            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
+              {folders.map((f: FolderEntry) => (
+                <div
+                  key={`f-${f.id}`}
+                  className="group relative flex flex-col gap-2 rounded-xl border p-3 transition-colors hover:border-primary/40 hover:bg-accent/40"
+                >
+                  <button onClick={() => setFolderId(f.id)} className="flex flex-col items-start gap-2 text-left">
+                    <span className="flex size-10 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                      <FolderIcon className="size-5" />
+                    </span>
+                    <span className="w-full truncate text-sm font-medium" title={f.name}>
+                      {f.name}
+                    </span>
+                    <span className="text-xs text-muted-foreground">文件夹 · {f.count} 个文件</span>
+                  </button>
+                  <span className="absolute top-2 right-2">
+                    <RowMenu
+                      items={[
+                        { label: "打开", icon: FolderIcon, onClick: () => setFolderId(f.id) },
+                        {
+                          label: "重命名",
+                          icon: Pencil,
+                          disabled: readOnly,
+                          onClick: () => {
+                            setRenameTarget({ id: f.id, name: f.name });
+                            setRenameName(f.name);
+                          },
+                        },
+                        {
+                          label: "移动",
+                          icon: Move,
+                          disabled: readOnly,
+                          onClick: () =>
+                            void openMove({
+                              kind: "folder",
+                              id: f.id,
+                              name: f.name,
+                              path: currentPath ? `${currentPath}/${f.name}` : f.name,
+                            }),
+                        },
+                        {
+                          label: "删除",
+                          icon: Trash2,
+                          destructive: true,
+                          disabled: readOnly,
+                          onClick: () => setDeleteTarget({ kind: "folder", id: f.id, name: f.name }),
+                        },
+                      ]}
+                    />
+                  </span>
+                </div>
+              ))}
+              {files.map((f) => {
+                const t = fileType(f.name, f.content_type);
+                const TIcon = t.icon;
+                return (
+                  <div
+                    key={f.id}
+                    className="group relative flex flex-col gap-2 rounded-xl border p-3 transition-colors hover:border-primary/40 hover:bg-accent/40"
+                  >
+                    <button onClick={() => void doDownload(f)} className="flex flex-col items-start gap-2 text-left">
+                      <span className={`flex size-10 items-center justify-center rounded-lg ${t.cls}`}>
+                        <TIcon className="size-5" />
+                      </span>
+                      <span className="w-full truncate text-sm font-medium" title={f.name}>
+                        {f.name}
+                      </span>
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        {fmtSize(f.size)} · {f.backend}
+                      </span>
+                    </button>
+                    <span className="absolute top-2 right-2">
+                      <RowMenu
+                        items={[
+                          { label: "下载", icon: Download, onClick: () => void doDownload(f) },
+                          {
+                            label: "移动",
+                            icon: Move,
+                            disabled: readOnly,
+                            onClick: () => void openMove({ kind: "file", id: f.id, name: f.name }),
+                          },
+                          {
+                            label: "删除",
+                            icon: Trash2,
+                            destructive: true,
+                            disabled: readOnly,
+                            onClick: () => setDeleteTarget({ kind: "file", id: f.id, name: f.name }),
+                          },
+                        ]}
+                      />
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <Table>
@@ -409,7 +627,7 @@ export function FilesPage({
                         className="flex items-center gap-2 font-medium hover:underline"
                         onClick={() => setFolderId(f.id)}
                       >
-                        <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+                        <FolderIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
                         {f.name}
                       </button>
                       <span className="ml-6 text-xs text-muted-foreground">文件夹 · {f.count} 个文件</span>
@@ -455,40 +673,46 @@ export function FilesPage({
                     </TableCell>
                   </TableRow>
                 ))}
-                {files.map((f) => (
-                  <TableRow key={f.id}>
-                    <TableCell>
-                      <span className="flex items-center gap-2">
-                        <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                        {f.name}
-                      </span>
-                    </TableCell>
-                    <TableCell>{fmtSize(f.size)}</TableCell>
-                    <TableCell>{f.backend}</TableCell>
-                    <TableCell>{f.status === "completed" ? "已完成" : f.status}</TableCell>
-                    <TableCell>{fmtTime(f.created_at)}</TableCell>
-                    <TableCell>
-                      <RowMenu
-                        items={[
-                          { label: "下载", icon: Download, onClick: () => void doDownload(f) },
-                          {
-                            label: "移动",
-                            icon: Move,
-                            disabled: readOnly,
-                            onClick: () => void openMove({ kind: "file", id: f.id, name: f.name }),
-                          },
-                          {
-                            label: "删除",
-                            icon: Trash2,
-                            destructive: true,
-                            disabled: readOnly,
-                            onClick: () => setDeleteTarget({ kind: "file", id: f.id, name: f.name }),
-                          },
-                        ]}
-                      />
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {files.map((f) => {
+                  const t = fileType(f.name, f.content_type);
+                  const TIcon = t.icon;
+                  return (
+                    <TableRow key={f.id}>
+                      <TableCell>
+                        <span className="flex items-center gap-2">
+                          <span className={`flex size-7 shrink-0 items-center justify-center rounded-md ${t.cls}`}>
+                            <TIcon className="size-4" />
+                          </span>
+                          {f.name}
+                        </span>
+                      </TableCell>
+                      <TableCell>{fmtSize(f.size)}</TableCell>
+                      <TableCell>{f.backend}</TableCell>
+                      <TableCell>{f.status === "completed" ? "已完成" : f.status}</TableCell>
+                      <TableCell>{fmtTime(f.created_at)}</TableCell>
+                      <TableCell>
+                        <RowMenu
+                          items={[
+                            { label: "下载", icon: Download, onClick: () => void doDownload(f) },
+                            {
+                              label: "移动",
+                              icon: Move,
+                              disabled: readOnly,
+                              onClick: () => void openMove({ kind: "file", id: f.id, name: f.name }),
+                            },
+                            {
+                              label: "删除",
+                              icon: Trash2,
+                              destructive: true,
+                              disabled: readOnly,
+                              onClick: () => setDeleteTarget({ kind: "file", id: f.id, name: f.name }),
+                            },
+                          ]}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}
