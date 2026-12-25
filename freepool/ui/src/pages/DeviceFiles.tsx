@@ -19,6 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { RoButton } from "@/components/read-only";
+import { UploadTaskList } from "@/components/upload-tasks";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -47,7 +48,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -59,15 +59,30 @@ import {
 } from "@/components/ui/table";
 import {
   MAX_UPLOAD_BYTES,
-  MULTIPART_THRESHOLD_BYTES,
+  abortMultipart,
+  buildUploadTaskRows,
+  cancelUploadTask,
+  discardUpload,
+  discardUploadTaskRow,
   downloadUrl,
+  enqueueUploads,
   fetchBackendFiles,
   fetchFolderTree,
+  fetchPendingUploads,
+  getUploadTasks,
+  loadMultipartStates,
   moveFile,
+  reconcileTasksWithPending,
+  removeMultipartState,
   renameFile,
-  runMultipartUpload,
   softDeleteFile,
-  uploadFileViaRelay,
+  subscribeUploadTasks,
+} from "@/lib/api";
+import type {
+  MultipartState,
+  PendingUpload,
+  UploadTaskRow,
+  UploadTaskSnapshot,
 } from "@/lib/api";
 import type { BackendFileView, BackendInfo, TreeFolder } from "@/lib/types";
 import { fmtSize, fmtTime } from "@/lib/utils";
@@ -90,8 +105,54 @@ export function DeviceFilesView({
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [dragOver, setDragOver] = useState(false);
-  const [uploading, setUploading] = useState<{ name: string; pct: number; status: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // v0.12.0: uploads go through the shared queue (see lib/api.ts);
+  // this view shows its own tasks (pinned to this backend) from
+  // the same unified task list as the Files view.
+  const [taskSnap, setTaskSnap] = useState<UploadTaskSnapshot>(() => getUploadTasks());
+  const [pending, setPending] = useState<PendingUpload[]>([]);
+  const [mpStates, setMpStates] = useState<MultipartState[]>([]);
+  const [resumeTarget, setResumeTarget] = useState<{ state: MultipartState; taskId?: string } | null>(null);
+  const [retryTarget, setRetryTarget] = useState<{
+    taskId: string;
+    name: string;
+    size: number;
+    resumeState?: MultipartState;
+    fileId?: string;
+    kind: "single" | "multipart" | "relay";
+  } | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<UploadTaskRow | null>(null);
+  const resumeInputRef = useRef<HTMLInputElement>(null);
+  const retryInputRef = useRef<HTMLInputElement>(null);
+  const completedSeenRef = useRef<Set<string>>(new Set());
+  const failedToastedRef = useRef<Set<string>>(new Set());
+
+  const taskRows = useMemo(() => {
+    const all = buildUploadTaskRows(taskSnap, pending, mpStates);
+    return all.filter((r) => r.backendPin === backend.name || (r.serverOnly && r.backend === backend.name));
+  }, [taskSnap, pending, mpStates, backend.name]);
+
+  const loadPending = useCallback(async () => {
+    try {
+      const d = await fetchPendingUploads();
+      const rows = d.uploads || [];
+      setPending(rows);
+      const live = new Set(rows.map((r) => r.id));
+      const states = loadMultipartStates();
+      const kept = states.filter((s) => live.has(s.file_id));
+      if (kept.length !== states.length) {
+        for (const s of states) if (!live.has(s.file_id)) removeMultipartState(s.file_id);
+      }
+      setMpStates(kept);
+      reconcileTasksWithPending(rows);
+    } catch {
+      setMpStates(loadMultipartStates());
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadPending();
+  }, [loadPending]);
 
   const [renameTarget, setRenameTarget] = useState<BackendFileView | null>(null);
   const [renameName, setRenameName] = useState("");
@@ -118,6 +179,40 @@ export function DeviceFilesView({
     void load();
   }, [load]);
 
+  // Task store subscription: refresh this backend's file list when
+  // one of its uploads finishes, and surface failures once.
+  useEffect(
+    () =>
+      subscribeUploadTasks((snap) => {
+        let finished = false;
+        for (const t of snap.tasks) {
+          if (t.backendPin !== backend.name) continue;
+          if (t.status === "completed" && !completedSeenRef.current.has(t.id)) {
+            completedSeenRef.current.add(t.id);
+            finished = true;
+          }
+          if (t.status === "failed" && !failedToastedRef.current.has(t.id)) {
+            failedToastedRef.current.add(t.id);
+            toast.error(`${t.name} 上传失败：${t.error || "未知错误"}`);
+            finished = true;
+          }
+        }
+        setTaskSnap(snap);
+        // Keep the saved multipart progress fresh on every task
+        // update (localStorage read, no fetch): the rows show live
+        // part counts, and a failed multipart task gets its 继续上传
+        // button the moment it fails instead of after the next
+        // pending-list fetch.
+        setMpStates(loadMultipartStates());
+        if (finished) {
+          void load();
+          void loadPending();
+          onFilesChanged?.();
+        }
+      }),
+    [load, loadPending, onFilesChanged, backend.name],
+  );
+
   const doDownload = async (f: BackendFileView) => {
     try {
       const d = await downloadUrl(f.id);
@@ -127,61 +222,81 @@ export function DeviceFilesView({
     }
   };
 
-  const doUpload = async (file: File) => {
-    if (file.size > MAX_UPLOAD_BYTES) {
-      toast.error("文件超过 5 GiB，网页暂不支持，请用 rclone 或 API 分片上传。");
-      return;
-    }
-    if (file.size <= 0) {
-      toast.error("空文件无法上传。");
-      return;
-    }
-    setUploading({ name: file.name, pct: 0, status: "正在申请上传…" });
-    try {
-      // v0.11.0: files over 100 MiB go multipart (resumable after
-      // a refresh), pinned to this backend; smaller files keep the
-      // single-stream relay.
-      if (file.size > MULTIPART_THRESHOLD_BYTES) {
-        const r = await runMultipartUpload(file, {
-          folderId: "",
-          backend: backend.name,
-          onProgress: (p) => {
-            setUploading({
-              name: file.name,
-              pct: p.pct,
-              status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
-            });
-          },
-        });
-        setUploading({ name: file.name, pct: 100, status: `上传完成，已存到 ${r.backend}。` });
-        toast.success("上传完成");
-        void load();
-        onFilesChanged?.();
-        return;
+  // v0.12.0: uploads go through the shared queue (3 at a time),
+  // pinned to this backend. Invalid files are rejected here with a
+  // toast and never become tasks.
+  const enqueueFiles = (files: File[]) => {
+    const valid: File[] = [];
+    for (const f of files) {
+      if (f.size > MAX_UPLOAD_BYTES) {
+        toast.error(`「${f.name}」超过 5 GiB，网页暂不支持，请用 rclone 或 API 分片上传。`);
+      } else if (f.size <= 0) {
+        toast.error(`「${f.name}」是空文件，无法上传。`);
+      } else {
+        valid.push(f);
       }
-      // Relay upload: the browser cannot PUT directly to a disk
-      // backend (plain-http Tailscale endpoint, cross-origin and
-      // mixed content), so the bytes go through FreePool.
-      const r = await uploadFileViaRelay(
-        file,
-        backend.name,
-        (p) => {
-          setUploading({
-            name: file.name,
-            pct: p.pct,
-            status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
-          });
-        },
-      );
-      setUploading({ name: file.name, pct: 100, status: `上传完成，已存到 ${r.backend}。` });
-      toast.success("上传完成");
+    }
+    if (valid.length > 0) enqueueUploads(valid, { folderId: "", backendPin: backend.name });
+  };
+
+  // v0.12.0: retry a failed task (re-select the same file; name +
+  // size must match). A stale server row from the failed attempt is
+  // discarded first, except for a multipart resume, which continues
+  // the same row.
+  const doRetry = async (file: File) => {
+    const target = retryTarget;
+    if (!target) return;
+    setRetryTarget(null);
+    if (file.name !== target.name || file.size !== target.size) {
+      toast.error("请选择与失败任务相同的文件（名称和大小一致）。");
+      return;
+    }
+    if (target.resumeState) {
+      enqueueUploads([file], {
+        folderId: target.resumeState.folder_id,
+        backendPin: backend.name,
+        reuseTaskId: target.taskId,
+        resume: target.resumeState,
+      });
+      return;
+    }
+    if (target.fileId) {
+      try {
+        if (target.kind === "multipart") await abortMultipart(target.fileId);
+        else await discardUpload(target.fileId);
+      } catch {
+        // Row already expired or gone — the retry still starts over.
+      }
+    }
+    enqueueUploads([file], {
+      folderId: "",
+      backendPin: backend.name,
+      reuseTaskId: target.taskId,
+    });
+  };
+
+  const doDiscard = async () => {
+    if (!discardTarget) return;
+    const target = discardTarget;
+    setDiscardTarget(null);
+    try {
+      await discardUploadTaskRow(target);
+      toast.success("已放弃上传");
+      void loadPending();
       void load();
-      onFilesChanged?.();
     } catch (e) {
-      toast.error((e as Error).message);
-      setUploading(null);
-    } finally {
-      setTimeout(() => setUploading(null), 2500);
+      toast.error(`放弃失败：${(e as Error).message}`);
+      void loadPending();
+    }
+  };
+
+  // History rows (completed / failed) are local records only:
+  // removing one needs no confirmation.
+  const removeHistoryRow = async (row: UploadTaskRow) => {
+    try {
+      await discardUploadTaskRow(row);
+    } catch (e) {
+      toast.error(`移除失败：${(e as Error).message}`);
     }
   };
 
@@ -194,9 +309,7 @@ export function DeviceFilesView({
     }
     const dropped = Array.from(e.dataTransfer.files || []);
     if (!dropped.length) return;
-    void (async () => {
-      for (const f of dropped) await doUpload(f);
-    })();
+    enqueueFiles(dropped);
   };
 
   const openMove = async (f: BackendFileView) => {
@@ -283,11 +396,43 @@ export function DeviceFilesView({
         <input
           ref={fileInputRef}
           type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const fs = Array.from(e.target.files || []);
+            e.target.value = "";
+            if (fs.length > 0) enqueueFiles(fs);
+          }}
+        />
+        {/* v0.12.0: resume / retry pickers — re-select the same file
+            to continue or retry a task (name + size must match). */}
+        <input
+          ref={resumeInputRef}
+          type="file"
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
             e.target.value = "";
-            if (f) void doUpload(f);
+            const target = resumeTarget;
+            setResumeTarget(null);
+            if (f && target) {
+              enqueueUploads([f], {
+                folderId: target.state.folder_id,
+                backendPin: backend.name,
+                reuseTaskId: target.taskId,
+                resume: target.state,
+              });
+            }
+          }}
+        />
+        <input
+          ref={retryInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) void doRetry(f);
           }}
         />
         <RoButton readOnly={readOnly}>
@@ -308,16 +453,36 @@ export function DeviceFilesView({
         <span className="text-xs text-muted-foreground">单文件最大 5 GiB；更大文件请用 rclone 或 API 分片上传。</span>
       </div>
 
-      {/* Upload progress */}
-      {uploading && (
-        <Card className="gap-2 py-4">
-          <CardContent className="flex flex-col gap-2 px-4">
-            <p className="text-sm font-medium">{uploading.name}</p>
-            <Progress value={uploading.pct} />
-            <p className="text-xs text-muted-foreground">{uploading.status}</p>
-          </CardContent>
-        </Card>
-      )}
+      {/* v0.12.0: this backend's upload tasks (shared queue). */}
+      <UploadTaskList
+        rows={taskRows}
+        readOnly={readOnly}
+        onCancel={(row) => {
+          if (row.taskId) cancelUploadTask(row.taskId);
+        }}
+        onResume={(row) => {
+          if (row.resumeState) {
+            setResumeTarget({ state: row.resumeState, taskId: row.taskId });
+            resumeInputRef.current?.click();
+          }
+        }}
+        onRetry={(row) => {
+          if (!row.taskId) return;
+          setRetryTarget({
+            taskId: row.taskId,
+            name: row.name,
+            size: row.size,
+            resumeState: row.resumeState,
+            fileId: row.fileId,
+            kind: row.kind,
+          });
+          retryInputRef.current?.click();
+        }}
+        onDiscard={(row) => {
+          if (row.status === "queued" || row.serverOnly) setDiscardTarget(row);
+          else void removeHistoryRow(row);
+        }}
+      />
 
       {/* Listing — drag files here to upload into this backend. */}
       <Card
@@ -522,6 +687,29 @@ export function DeviceFilesView({
               onClick={() => void doDelete()}
             >
               删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Discard unfinished upload confirm */}
+      <AlertDialog open={!!discardTarget} onOpenChange={(o) => !o && setDiscardTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>放弃上传「{discardTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {discardTarget?.kind === "multipart"
+                ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
+                : "这个没传完的文件会被丢弃，预留的空间会释放。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={() => void doDiscard()}
+            >
+              放弃
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

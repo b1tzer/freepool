@@ -239,19 +239,29 @@ export interface UploadProgress {
 // multipart), navigating away or refreshing kills it — or, for
 // multipart, loses only the part in flight. Register the standard
 // "leave site?" prompt while uploading so a refresh or navigation
-// is a choice, not a surprise. One listener for all uploads,
-// added on the first and removed on the last.
-let inflightUploads = 0;
+// is a choice, not a surprise.
+// v0.12.0: one guard counter for everything that must survive the
+// page: in-flight uploads (trackUploadStart/End) and queued tasks
+// (the queue adds one per enqueued task and removes it when the
+// task settles). The prompt stays up while the counter is above
+// zero, so queued work is guarded too.
+let guardCount = 0;
 function beforeUnloadHandler(e: BeforeUnloadEvent) {
   e.preventDefault();
 }
+function guardAdd() {
+  if (guardCount === 0) window.addEventListener("beforeunload", beforeUnloadHandler);
+  guardCount++;
+}
+function guardRemove() {
+  guardCount = Math.max(0, guardCount - 1);
+  if (guardCount === 0) window.removeEventListener("beforeunload", beforeUnloadHandler);
+}
 function trackUploadStart() {
-  if (inflightUploads === 0) window.addEventListener("beforeunload", beforeUnloadHandler);
-  inflightUploads++;
+  guardAdd();
 }
 function trackUploadEnd() {
-  inflightUploads = Math.max(0, inflightUploads - 1);
-  if (inflightUploads === 0) window.removeEventListener("beforeunload", beforeUnloadHandler);
+  guardRemove();
 }
 
 export function uploadFile(
@@ -261,6 +271,12 @@ export function uploadFile(
   // v0.10.0: when set, the file is placed on this backend; absent =
   // best-fit (unchanged).
   backend?: string,
+  // v0.12.0: reports the server row as soon as the intent exists,
+  // so the upload queue can link the task record to it.
+  onStarted?: (info: { fileId: string; backend: string }) => void,
+  // v0.12.0: hands the queue an abort handle so an active upload
+  // can be cancelled mid-way (the task then fails with 上传已取消).
+  onAbortHandle?: (abort: () => void) => void,
 ): Promise<{ backend: string; dedup: boolean }> {
   trackUploadStart();
   const p = new Promise<{ backend: string; dedup: boolean }>((resolve, reject) => {
@@ -281,9 +297,11 @@ export function uploadFile(
           resolve({ backend: intent.backend, dedup: true });
           return;
         }
+        onStarted?.({ fileId: intent.file_id, backend: intent.backend });
         const xhr = new XMLHttpRequest();
         xhr.open("PUT", intent.upload_url!);
         xhr.setRequestHeader("Content-Type", ctype);
+        onAbortHandle?.(() => xhr.abort());
         xhr.upload.onprogress = (e) => {
           if (e.lengthComputable) {
             onProgress({ loaded: e.loaded, total: e.total, pct: Math.round((e.loaded / e.total) * 100) });
@@ -303,6 +321,7 @@ export function uploadFile(
             .catch(reject);
         };
         xhr.onerror = () => reject(new Error("上传失败：网络错误"));
+        xhr.onabort = () => reject(new Error("上传已取消"));
         xhr.send(file);
       })
       .catch(reject);
@@ -320,6 +339,8 @@ export function uploadFileViaRelay(
   file: File,
   backend: string,
   onProgress: (p: UploadProgress) => void,
+  // v0.12.0: hands the queue an abort handle (see uploadFile).
+  onAbortHandle?: (abort: () => void) => void,
 ): Promise<{ file_id: string; backend: string; name: string; size: number }> {
   trackUploadStart();
   const p = new Promise<{ file_id: string; backend: string; name: string; size: number }>((resolve, reject) => {
@@ -329,6 +350,7 @@ export function uploadFileViaRelay(
     xhr.open("POST", `/api/upload-relay?${q.toString()}`);
     xhr.setRequestHeader("Content-Type", ctype);
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    onAbortHandle?.(() => xhr.abort());
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
         onProgress({ loaded: e.loaded, total: e.total, pct: Math.round((e.loaded / e.total) * 100) });
@@ -353,6 +375,7 @@ export function uploadFileViaRelay(
       }
     };
     xhr.onerror = () => reject(new Error("上传失败：网络错误"));
+    xhr.onabort = () => reject(new Error("上传已取消"));
     xhr.send(file);
   });
   p.then(trackUploadEnd, trackUploadEnd);
@@ -457,6 +480,8 @@ function uploadMultipartPart(
   partNumber: number,
   blob: Blob,
   onPartProgress: (loaded: number) => void,
+  // v0.12.0: hands the queue an abort handle (see uploadFile).
+  onAbortHandle?: (abort: () => void) => void,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const q = new URLSearchParams({
@@ -468,6 +493,7 @@ function uploadMultipartPart(
     xhr.open("POST", `/api/multipart/part?${q.toString()}`);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    onAbortHandle?.(() => xhr.abort());
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onPartProgress(e.loaded);
     };
@@ -492,6 +518,7 @@ function uploadMultipartPart(
       }
     };
     xhr.onerror = () => reject(new Error("上传失败：网络错误"));
+    xhr.onabort = () => reject(new Error("上传已取消"));
     xhr.send(blob);
   });
 }
@@ -509,6 +536,15 @@ export async function runMultipartUpload(
     backend?: string;
     resume?: MultipartState;
     onProgress: (p: UploadProgress) => void;
+    // v0.12.0: reports the server row as soon as it exists (fresh
+    // start) or immediately for a resume, so the upload queue can
+    // link the task record to it.
+    onStarted?: (info: { fileId: string; uploadId: string; backend: string }) => void;
+    // v0.12.0: hands the queue an abort handle, and a cancellation
+    // check between parts, so an active upload can be cancelled
+    // mid-way (the task then fails with 上传已取消).
+    onAbortHandle?: (abort: () => void) => void;
+    shouldCancel?: () => boolean;
   },
 ): Promise<{ file_id: string; backend: string }> {
   trackUploadStart();
@@ -520,6 +556,7 @@ export async function runMultipartUpload(
         throw new Error("请选择与未完成的上传相同的文件（名称和大小一致）。");
       }
       state = { ...opts.resume, done: [...opts.resume.done] };
+      opts.onStarted?.({ fileId: state.file_id, uploadId: state.upload_id, backend: state.backend });
     } else {
       const totalParts = Math.ceil(file.size / MULTIPART_PART_SIZE);
       const started = await request<{ file_id: string; upload_id: string; backend?: string }>("/api/multipart/start", {
@@ -546,6 +583,7 @@ export async function runMultipartUpload(
         updated_at: Math.floor(Date.now() / 1000),
       };
       saveMultipartState(state);
+      opts.onStarted?.({ fileId: state.file_id, uploadId: state.upload_id, backend: state.backend });
     }
     const totalParts = Math.ceil(file.size / state.part_size);
     const doneSet = new Set(state.done.map((d) => d.part_number));
@@ -560,17 +598,24 @@ export async function runMultipartUpload(
     report(uploadedBytes);
     for (let n = 1; n <= totalParts; n++) {
       if (doneSet.has(n)) continue;
+      if (opts.shouldCancel?.()) throw new Error("上传已取消");
       const start = (n - 1) * state.part_size;
       const end = Math.min(file.size, start + state.part_size);
       const base = uploadedBytes;
-      const etag = await uploadMultipartPart(state.file_id, state.upload_id, n, file.slice(start, end), (loaded) =>
-        report(base + loaded),
+      const etag = await uploadMultipartPart(
+        state.file_id,
+        state.upload_id,
+        n,
+        file.slice(start, end),
+        (loaded) => report(base + loaded),
+        opts.onAbortHandle,
       );
       state.done = [...state.done, { part_number: n, etag }].sort((a, b) => a.part_number - b.part_number);
       uploadedBytes = base + (end - start);
       saveMultipartState(state);
       report(uploadedBytes);
     }
+    if (opts.shouldCancel?.()) throw new Error("上传已取消");
     await postJSON("/api/multipart/complete", {
       file_id: state.file_id,
       upload_id: state.upload_id,
@@ -581,4 +626,575 @@ export async function runMultipartUpload(
   } finally {
     trackUploadEnd();
   }
+}
+
+// ---- concurrent upload queue + task records (v0.12.0) ----
+//
+// One shared queue for the Files view and the device-view upload,
+// at module scope so SPA navigation doesn't kill it (same pattern
+// as the v0.11.0 multipart runner). Up to UPLOAD_CONCURRENCY tasks
+// run at once; the rest wait as 等待中 and start in order as slots
+// free. Parts stay sequential within one file.
+//
+// Every task is a record in localStorage (this browser only): active
+// and queued tasks, plus history of completed and failed tasks.
+// The File objects themselves live only in memory — a refresh drops
+// them, so queued single-PUT tasks cannot resume (their record is
+// marked failed on load) and multipart tasks resume by re-selecting
+// the same file (name + size must match, as in v0.11.0).
+
+export const UPLOAD_CONCURRENCY = 3;
+export const MAX_UPLOAD_TASKS = 50;
+
+export type UploadTaskStatus = "queued" | "uploading" | "completed" | "failed" | "discarded";
+export type UploadTaskKind = "single" | "multipart" | "relay";
+
+export interface UploadTaskRecord {
+  id: string;
+  fileId?: string;
+  uploadId?: string;
+  name: string;
+  size: number;
+  backend: string;
+  backendPin?: string;
+  folderId: string;
+  kind: UploadTaskKind;
+  status: UploadTaskStatus;
+  pct: number;
+  loaded: number;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+  dedup?: boolean;
+}
+
+export interface UploadTaskSnapshot {
+  tasks: UploadTaskRecord[];
+  activeIds: string[];
+  queuedIds: string[];
+}
+
+const TASKS_STORE_KEY = "freepool-upload-tasks";
+
+function newTaskId(): string {
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+function isValidTaskRecord(t: unknown): t is UploadTaskRecord {
+  if (!t || typeof t !== "object") return false;
+  const r = t as Partial<UploadTaskRecord>;
+  return (
+    typeof r.id === "string" &&
+    typeof r.name === "string" &&
+    typeof r.size === "number" &&
+    typeof r.startedAt === "number" &&
+    (r.status === "queued" ||
+      r.status === "uploading" ||
+      r.status === "completed" ||
+      r.status === "failed" ||
+      r.status === "discarded")
+  );
+}
+
+function pruneTaskRecords(list: UploadTaskRecord[]): UploadTaskRecord[] {
+  const sorted = [...list].sort((a, b) => b.startedAt - a.startedAt);
+  let keptFinished = 0;
+  return sorted.filter((t) => {
+    if (t.status === "queued" || t.status === "uploading") return true;
+    if (keptFinished < MAX_UPLOAD_TASKS) {
+      keptFinished++;
+      return true;
+    }
+    return false;
+  });
+}
+
+// Records left queued/uploading by a previous page lifetime: the
+// File objects are gone. A multipart task with saved progress can
+// still resume (it waits for the user to re-select the file); any
+// other interrupted task is marked failed — its retry re-selects
+// the file and starts over.
+function loadTaskRecords(): UploadTaskRecord[] {
+  try {
+    const raw = localStorage.getItem(TASKS_STORE_KEY);
+    if (!raw) return [];
+    const now = Math.floor(Date.now() / 1000);
+    const states = loadMultipartStates();
+    const arr = (JSON.parse(raw) as unknown[]).filter(isValidTaskRecord);
+    const reconciled = arr.map((t) => {
+      if (t.status !== "queued" && t.status !== "uploading") return t;
+      if (t.kind === "multipart" && t.fileId && states.some((s) => s.file_id === t.fileId)) {
+        return { ...t, status: "queued" as const };
+      }
+      return { ...t, status: "failed" as const, error: "页面刷新，上传中断", finishedAt: now };
+    });
+    return pruneTaskRecords(reconciled);
+  } catch {
+    return [];
+  }
+}
+
+let tasks: UploadTaskRecord[] = loadTaskRecords();
+
+function persistTasks() {
+  try {
+    tasks = pruneTaskRecords(tasks);
+    localStorage.setItem(TASKS_STORE_KEY, JSON.stringify(tasks));
+  } catch {
+    // Storage unavailable — the queue still runs, records just
+    // don't survive a refresh.
+  }
+}
+
+type UploadTaskListener = (snap: UploadTaskSnapshot) => void;
+const taskListeners = new Set<UploadTaskListener>();
+
+let lastEmitAt = 0;
+let emitTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPersistAt = 0;
+
+function snapshotTasks(): UploadTaskSnapshot {
+  return {
+    tasks: tasks.map((t) => ({ ...t })),
+    activeIds: [...activeTaskIds],
+    queuedIds: waitQueue.map((e) => e.taskId),
+  };
+}
+
+function emitNow() {
+  lastEmitAt = Date.now();
+  const snap = snapshotTasks();
+  taskListeners.forEach((fn) => fn(snap));
+}
+
+function scheduleEmit() {
+  const now = Date.now();
+  if (now - lastEmitAt >= 200) {
+    emitNow();
+    return;
+  }
+  if (emitTimer) return;
+  emitTimer = setTimeout(() => {
+    emitTimer = null;
+    emitNow();
+  }, 200);
+}
+
+function schedulePersist() {
+  const now = Date.now();
+  if (now - lastPersistAt >= 1000) {
+    lastPersistAt = now;
+    persistTasks();
+    return;
+  }
+  // Persisting is also flushed by the next status change (which
+  // calls persistTasks directly), so progress is never lost for
+  // long even if the tab closes mid-upload.
+}
+
+export function getUploadTasks(): UploadTaskSnapshot {
+  return snapshotTasks();
+}
+
+export function subscribeUploadTasks(fn: UploadTaskListener): () => void {
+  taskListeners.add(fn);
+  return () => {
+    taskListeners.delete(fn);
+  };
+}
+
+interface QueuedEntry {
+  taskId: string;
+  file: File;
+  folderId: string;
+  backendPin?: string;
+  resume?: MultipartState;
+}
+
+const waitQueue: QueuedEntry[] = [];
+const activeTaskIds = new Set<string>();
+let activeUploads = 0;
+
+// v0.12.0: cancellation. Each active upload registers its current
+// XHR abort handle here; cancelUploadTask fires it (and marks the
+// task cancelled, so a multipart runner stops between parts too).
+// The runner rejects with 上传已取消 and the task becomes failed
+// with a retry action — it is NOT discarded.
+const cancelledTaskIds = new Set<string>();
+const abortFns = new Map<string, () => void>();
+
+export function cancelUploadTask(taskId: string): boolean {
+  if (!activeTaskIds.has(taskId)) return false;
+  cancelledTaskIds.add(taskId);
+  abortFns.get(taskId)?.();
+  return true;
+}
+
+function updateTask(taskId: string, patch: Partial<UploadTaskRecord>, opts?: { persist?: boolean; emit?: boolean }) {
+  const t = tasks.find((x) => x.id === taskId);
+  if (!t) return;
+  Object.assign(t, patch);
+  if (opts?.persist) {
+    lastPersistAt = Date.now();
+    persistTasks();
+  } else {
+    schedulePersist();
+  }
+  if (opts?.emit) emitNow();
+  else scheduleEmit();
+}
+
+function pump() {
+  while (activeUploads < UPLOAD_CONCURRENCY && waitQueue.length > 0) {
+    const entry = waitQueue.shift()!;
+    activeUploads++;
+    activeTaskIds.add(entry.taskId);
+    void runQueuedUpload(entry).finally(() => {
+      activeUploads--;
+      activeTaskIds.delete(entry.taskId);
+      // The runner's status update already emitted while this task
+      // was still listed as active; emit again now that it is out
+      // of activeTaskIds, or the row would briefly (and, if this
+      // was the last emit, permanently) show the wrong actions —
+      // e.g. a failed task with 取消 instead of 移除.
+      emitNow();
+      pump();
+    });
+  }
+}
+
+async function runQueuedUpload(entry: QueuedEntry): Promise<void> {
+  const task = tasks.find((t) => t.id === entry.taskId);
+  if (!task) return;
+  const kind: UploadTaskKind =
+    entry.file.size > MULTIPART_THRESHOLD_BYTES ? "multipart" : entry.backendPin ? "relay" : "single";
+  const resumeBytes = entry.resume
+    ? entry.resume.done.reduce((n, d) => {
+        const start = (d.part_number - 1) * entry.resume!.part_size;
+        return n + Math.min(entry.resume!.part_size, entry.file.size - start);
+      }, 0)
+    : 0;
+  updateTask(
+    entry.taskId,
+    {
+      status: "uploading",
+      pct: entry.file.size > 0 ? Math.round((resumeBytes / entry.file.size) * 100) : 0,
+      loaded: resumeBytes,
+    },
+    { persist: true, emit: true },
+  );
+  const onProgress = (p: UploadProgress) => {
+    updateTask(entry.taskId, { pct: p.pct, loaded: p.loaded });
+  };
+  const onStarted = (info: { fileId: string; backend: string; uploadId?: string }) => {
+    updateTask(
+      entry.taskId,
+      { fileId: info.fileId, backend: info.backend, ...(info.uploadId ? { uploadId: info.uploadId } : {}) },
+      { persist: true, emit: true },
+    );
+  };
+  const onAbortHandle = (abort: () => void) => {
+    abortFns.set(entry.taskId, abort);
+  };
+  const shouldCancel = () => cancelledTaskIds.has(entry.taskId);
+  try {
+    if (kind === "multipart") {
+      const r = await runMultipartUpload(entry.file, {
+        folderId: entry.folderId,
+        backend: entry.backendPin,
+        resume: entry.resume,
+        onProgress,
+        onStarted: (info) => onStarted({ fileId: info.fileId, uploadId: info.uploadId, backend: info.backend }),
+        onAbortHandle,
+        shouldCancel,
+      });
+      updateTask(
+        entry.taskId,
+        { status: "completed", pct: 100, loaded: entry.file.size, finishedAt: Math.floor(Date.now() / 1000), backend: r.backend },
+        { persist: true, emit: true },
+      );
+    } else if (kind === "relay") {
+      const r = await uploadFileViaRelay(entry.file, entry.backendPin!, onProgress, onAbortHandle);
+      updateTask(
+        entry.taskId,
+        { status: "completed", pct: 100, loaded: entry.file.size, finishedAt: Math.floor(Date.now() / 1000), backend: r.backend },
+        { persist: true, emit: true },
+      );
+    } else {
+      const r = await uploadFile(
+        entry.file,
+        entry.folderId,
+        onProgress,
+        entry.backendPin,
+        (info) => onStarted({ fileId: info.fileId, backend: info.backend }),
+        onAbortHandle,
+      );
+      updateTask(
+        entry.taskId,
+        {
+          status: "completed",
+          pct: 100,
+          loaded: entry.file.size,
+          finishedAt: Math.floor(Date.now() / 1000),
+          backend: r.backend,
+          ...(r.dedup ? { dedup: true } : {}),
+        },
+        { persist: true, emit: true },
+      );
+    }
+  } catch (e) {
+    updateTask(
+      entry.taskId,
+      { status: "failed", error: (e as Error).message, finishedAt: Math.floor(Date.now() / 1000) },
+      { persist: true, emit: true },
+    );
+  } finally {
+    cancelledTaskIds.delete(entry.taskId);
+    abortFns.delete(entry.taskId);
+    guardRemove();
+  }
+}
+
+// Enqueue files for upload. Invalid files are the caller's job to
+// filter (size cap, empty file) — this only takes files that may
+// upload. A reused task id (retry/resume) resets that record
+// instead of adding a second row for the same file.
+export function enqueueUploads(
+  files: File[],
+  opts: { folderId: string; backendPin?: string; reuseTaskId?: string; resume?: MultipartState },
+): UploadTaskRecord[] {
+  const created: UploadTaskRecord[] = [];
+  for (const file of files) {
+    const now = Math.floor(Date.now() / 1000);
+    let record: UploadTaskRecord | undefined;
+    if (opts.reuseTaskId) {
+      record = tasks.find((t) => t.id === opts.reuseTaskId);
+      if (record && (activeTaskIds.has(record.id) || waitQueue.some((e) => e.taskId === record!.id))) {
+        created.push(record);
+        continue;
+      }
+    }
+    if (record) {
+      const doneBytes = opts.resume
+        ? opts.resume.done.reduce((n, d) => {
+            const start = (d.part_number - 1) * opts.resume!.part_size;
+            return n + Math.min(opts.resume!.part_size, file.size - start);
+          }, 0)
+        : 0;
+      Object.assign(record, {
+        name: file.name,
+        size: file.size,
+        backend: opts.backendPin || record.backend,
+        backendPin: opts.backendPin,
+        folderId: opts.folderId,
+        kind: file.size > MULTIPART_THRESHOLD_BYTES ? "multipart" : opts.backendPin ? "relay" : "single",
+        status: "queued" as const,
+        pct: file.size > 0 ? Math.round((doneBytes / file.size) * 100) : 0,
+        loaded: doneBytes,
+        error: undefined,
+        finishedAt: undefined,
+        dedup: undefined,
+        startedAt: now,
+        ...(opts.resume ? { fileId: opts.resume.file_id, uploadId: opts.resume.upload_id } : { fileId: undefined, uploadId: undefined }),
+      });
+    } else {
+      record = {
+        id: newTaskId(),
+        name: file.name,
+        size: file.size,
+        backend: opts.backendPin || "",
+        backendPin: opts.backendPin,
+        folderId: opts.folderId,
+        kind: file.size > MULTIPART_THRESHOLD_BYTES ? "multipart" : opts.backendPin ? "relay" : "single",
+        status: "queued",
+        pct: 0,
+        loaded: 0,
+        startedAt: now,
+      };
+      tasks = [record, ...tasks];
+    }
+    waitQueue.push({ taskId: record.id, file, folderId: opts.folderId, backendPin: opts.backendPin, resume: opts.resume });
+    guardAdd();
+    created.push(record);
+  }
+  persistTasks();
+  emitNow();
+  pump();
+  return created;
+}
+
+// Reconcile task records against the server's unfinished rows
+// (called after loadPending). A record that is not running in this
+// browser, is older than the grace window, and has no live server
+// row has expired (or completed elsewhere) — mark it failed so the
+// user sees it and can retry, instead of it waiting forever.
+export function reconcileTasksWithPending(pending: PendingUpload[]) {
+  const now = Math.floor(Date.now() / 1000);
+  const live = new Set(pending.map((r) => r.id));
+  let changed = false;
+  for (const t of tasks) {
+    if (t.status !== "queued" && t.status !== "uploading") continue;
+    if (activeTaskIds.has(t.id) || waitQueue.some((e) => e.taskId === t.id)) continue;
+    if (now - t.startedAt < 60) continue;
+    if (t.fileId && live.has(t.fileId)) continue;
+    t.status = "failed";
+    t.error = "上传中断，请检查文件列表或重新上传";
+    t.finishedAt = now;
+    changed = true;
+  }
+  if (changed) {
+    persistTasks();
+    emitNow();
+  }
+}
+
+// One row of the unified "上传任务" list: a local task record
+// merged with its server pending row when one exists, or a
+// server-only pending row (created elsewhere / another browser).
+export interface UploadTaskRow {
+  key: string;
+  taskId?: string;
+  fileId?: string;
+  uploadId?: string;
+  name: string;
+  size: number;
+  backend: string;
+  backendPin?: string;
+  folderId: string;
+  kind: UploadTaskKind;
+  status: "queued" | "uploading" | "completed" | "failed";
+  pct: number;
+  loaded: number;
+  error?: string;
+  startedAt: number;
+  finishedAt?: number;
+  expiresAt?: number;
+  dedup?: boolean;
+  doneParts?: number;
+  totalParts?: number;
+  note?: string;
+  canResume: boolean;
+  canRetry: boolean;
+  canDiscard: boolean;
+  canCancel: boolean;
+  resumeState?: MultipartState;
+  serverOnly: boolean;
+  isActive: boolean;
+}
+
+export function buildUploadTaskRows(
+  snap: UploadTaskSnapshot,
+  pending: PendingUpload[],
+  mpStates: MultipartState[],
+): UploadTaskRow[] {
+  const rows: UploadTaskRow[] = [];
+  const matchedPending = new Set<string>();
+  const stateById = new Map(mpStates.map((s) => [s.file_id, s]));
+  for (const t of snap.tasks) {
+    const row = pending.find((p) => t.fileId && p.id === t.fileId);
+    if (row) matchedPending.add(row.id);
+    const state = t.fileId ? stateById.get(t.fileId) : undefined;
+    const totalParts = Math.ceil(t.size / (state?.part_size || MULTIPART_PART_SIZE));
+    const isActive = snap.activeIds.includes(t.id);
+    const isQueuedHere = snap.queuedIds.includes(t.id);
+    const interrupted = (t.status === "queued" || t.status === "uploading") && !isActive && !isQueuedHere;
+    const canResume =
+      t.kind === "multipart" && !!state && (t.status === "failed" || (t.status === "queued" && interrupted));
+    rows.push({
+      key: `task-${t.id}`,
+      taskId: t.id,
+      fileId: t.fileId,
+      uploadId: t.uploadId,
+      name: t.name,
+      size: t.size,
+      backend: t.backend || row?.backend || "",
+      backendPin: t.backendPin,
+      folderId: t.folderId,
+      kind: t.kind,
+      status: t.status === "queued" || t.status === "uploading" ? t.status : t.status === "completed" ? "completed" : "failed",
+      pct: t.status === "completed" ? 100 : t.pct,
+      loaded: t.loaded,
+      error: t.error,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      expiresAt: row?.expires_at,
+      dedup: t.dedup,
+      doneParts: t.kind === "multipart" ? (t.status === "completed" ? totalParts : (state?.done.length ?? 0)) : undefined,
+      totalParts: t.kind === "multipart" ? totalParts : undefined,
+      canResume,
+      canRetry: t.status === "failed" && !canResume,
+      canDiscard: !isActive,
+      canCancel: isActive,
+      resumeState: state,
+      serverOnly: false,
+      isActive,
+    });
+  }
+  for (const p of pending) {
+    if (matchedPending.has(p.id)) continue;
+    const state = stateById.get(p.id);
+    const totalParts = Math.ceil(p.size / (state?.part_size || MULTIPART_PART_SIZE));
+    rows.push({
+      key: `pending-${p.id}`,
+      fileId: p.id,
+      uploadId: state?.upload_id,
+      name: p.name,
+      size: p.size,
+      backend: p.backend,
+      folderId: p.folder_id,
+      kind: p.status === "multipart" ? "multipart" : "single",
+      status: "queued",
+      pct: 0,
+      loaded: 0,
+      startedAt: p.created_at,
+      expiresAt: p.expires_at,
+      doneParts: p.status === "multipart" ? (state?.done.length ?? 0) : undefined,
+      totalParts: p.status === "multipart" ? totalParts : undefined,
+      note:
+        p.status === "multipart" && !state ? "此浏览器没有该上传的进度，只能放弃" : undefined,
+      canResume: p.status === "multipart" && !!state,
+      canRetry: false,
+      canDiscard: true,
+      canCancel: false,
+      resumeState: state,
+      serverOnly: true,
+      isActive: false,
+    });
+  }
+  const rank = (r: UploadTaskRow) =>
+    r.status === "uploading" ? 0 : r.status === "queued" ? 1 : r.status === "failed" ? 2 : 3;
+  rows.sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    if (ra <= 1) return a.startedAt - b.startedAt;
+    return b.startedAt - a.startedAt;
+  });
+  return rows;
+}
+
+// Discard a task: remove it from the list and, when it still has a
+// server row, abort/expire that row as v0.11.0 did (multipart rows
+// are aborted, single-PUT intents are discarded). Actively
+// uploading tasks cannot be discarded — their bytes are in flight.
+export async function discardUploadTaskRow(row: UploadTaskRow): Promise<void> {
+  if (row.isActive) throw new Error("正在上传中，无法放弃");
+  const qi = waitQueue.findIndex((e) => e.taskId === row.taskId);
+  if (qi >= 0) {
+    waitQueue.splice(qi, 1);
+    guardRemove();
+  }
+  if (row.fileId) {
+    try {
+      if (row.kind === "multipart") await abortMultipart(row.fileId, row.uploadId);
+      else await discardUpload(row.fileId);
+    } catch {
+      // Row already expired or gone — the discard still stands.
+    }
+    removeMultipartState(row.fileId);
+  }
+  if (row.taskId) tasks = tasks.filter((t) => t.id !== row.taskId);
+  persistTasks();
+  emitNow();
+  pump();
 }
