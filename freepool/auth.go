@@ -466,7 +466,6 @@ func settingsResponse(st Settings) map[string]any {
 			"has_password":         davHas,
 			"password_last4":       davLast,
 			"backend":              st.DavBackend,
-			"relay_uploads":        st.DavRelayUploads,
 			"max_upload_bytes":     st.DavMaxUploadBytes,
 			"lock_timeout_seconds": st.DavLockTimeoutSecond,
 			"max_depth":            st.DavMaxDepth,
@@ -644,7 +643,6 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		if v, ok := dv["backend"].(string); ok {
 			st.DavBackend = strings.TrimSpace(v)
 		}
-		st.DavRelayUploads = boolField(dv, "relay_uploads", cur.DavRelayUploads)
 		if v, ok := dv["max_upload_bytes"]; ok {
 			n, err := int64Field(v, cur.DavMaxUploadBytes)
 			if err != nil {

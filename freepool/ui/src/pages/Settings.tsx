@@ -47,7 +47,6 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
   const [davUsername, setDavUsername] = useState("");
   const [davPassword, setDavPassword] = useState("");
   const [davBackend, setDavBackend] = useState("");
-  const [davRelay, setDavRelay] = useState(true);
   const [davMaxMB, setDavMaxMB] = useState(String(DEFAULT_MAX_MB));
   const [davLockTimeout, setDavLockTimeout] = useState("3600");
   const [davMaxDepth, setDavMaxDepth] = useState("1");
@@ -70,7 +69,6 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
     setDavEnabled(!!dv.enabled);
     setDavUsername(dv.username || "");
     setDavPassword("");
-    setDavRelay(dv.relay_uploads !== false);
     setDavMaxMB(String(Math.round((dv.max_upload_bytes || 5 * 1024 * 1024 * 1024) / 1024 / 1024)));
     setDavLockTimeout(String(dv.lock_timeout_seconds || 3600));
     setDavMaxDepth(String(dv.max_depth == null ? 1 : dv.max_depth));
@@ -126,7 +124,6 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
           username: davUsername.trim(),
           password: davPassword,
           backend: davBackend,
-          relay_uploads: davRelay,
           max_upload_bytes: Math.round(parseFloat(davMaxMB) * 1024 * 1024) || 5 * 1024 * 1024 * 1024,
           lock_timeout_seconds: lockTimeout,
           max_depth: parseInt(davMaxDepth, 10),
@@ -335,12 +332,6 @@ export function SettingsPage({ refreshTick, onLoaded }: { refreshTick: number; o
               </SelectContent>
             </Select>
             <span className="text-sm text-muted-foreground">（自动 = 与网页上传一样的最佳适配；指定后端则 WebDAV 上传只进该后端）</span>
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <Label htmlFor="dav-relay" className="leading-snug">
-              服务器中转上传（默认开；关掉后 PUT 返回 307 跳到预签名地址，Finder 等客户端不跟随 307 重发正文，基本不可用）
-            </Label>
-            <Switch id="dav-relay" checked={davRelay} onCheckedChange={setDavRelay} />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Label htmlFor="dav-max" className="w-24 shrink-0">

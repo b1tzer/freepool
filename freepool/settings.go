@@ -41,7 +41,6 @@ const (
 	keyDavUsername          = "dav.username"
 	keyDavPassword          = "dav.password"
 	keyDavBackend           = "dav.backend"
-	keyDavRelayUploads      = "dav.relay_uploads"
 	keyDavMaxUploadBytes    = "dav.max_upload_bytes"
 	keyDavLockTimeoutSecond = "dav.lock_timeout_seconds"
 	keyDavMaxDepth          = "dav.max_depth"
@@ -80,7 +79,6 @@ type Settings struct {
 	DavUsername          string
 	DavPassword          string
 	DavBackend           string
-	DavRelayUploads      bool
 	DavMaxUploadBytes    int64
 	DavLockTimeoutSecond int
 	DavMaxDepth          int
@@ -94,7 +92,6 @@ func defaultSettings() Settings {
 		WriteStopFraction:    defaultWriteStopFraction,
 		TrashRetentionDays:   defaultTrashRetentionDays,
 		DavUsername:          defaultDavUsername,
-		DavRelayUploads:      true,
 		DavMaxUploadBytes:    defaultDavMaxUploadBytes,
 		DavLockTimeoutSecond: defaultDavLockTimeoutSecond,
 		DavMaxDepth:          defaultDavMaxDepth,
@@ -291,11 +288,6 @@ func loadSettings(s Store) (Settings, error) {
 	if out.DavBackend, err = getSettingOr(s, keyDavBackend, ""); err != nil {
 		return Settings{}, err
 	}
-	relay, err := getSettingOr(s, keyDavRelayUploads, "1")
-	if err != nil {
-		return Settings{}, err
-	}
-	out.DavRelayUploads = relay != "0"
 	maxUpStr, err := getSettingOr(s, keyDavMaxUploadBytes, "")
 	if err != nil {
 		return Settings{}, err
@@ -478,9 +470,6 @@ func saveSettings(s Store, st Settings) ([]string, error) {
 	if err := set(keyDavBackend, st.DavBackend); err != nil {
 		return nil, err
 	}
-	if err := set(keyDavRelayUploads, boolStr(st.DavRelayUploads)); err != nil {
-		return nil, err
-	}
 	if err := set(keyDavMaxUploadBytes, strconv.FormatInt(st.DavMaxUploadBytes, 10)); err != nil {
 		return nil, err
 	}
@@ -530,7 +519,6 @@ func diffSettings(s Store, st Settings) ([]string, error) {
 	add(keyDavUsername, cur.DavUsername != st.DavUsername)
 	add(keyDavPassword, cur.DavPassword != st.DavPassword)
 	add(keyDavBackend, cur.DavBackend != st.DavBackend)
-	add(keyDavRelayUploads, cur.DavRelayUploads != st.DavRelayUploads)
 	add(keyDavMaxUploadBytes, cur.DavMaxUploadBytes != st.DavMaxUploadBytes)
 	add(keyDavLockTimeoutSecond, cur.DavLockTimeoutSecond != st.DavLockTimeoutSecond)
 	add(keyDavMaxDepth, cur.DavMaxDepth != st.DavMaxDepth)

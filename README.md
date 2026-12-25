@@ -362,7 +362,7 @@ effect immediately.
   HTML directory listing (v0.6.3) so opening `/dav/` in a browser
   shows the files instead of a 405; GET on a file is the download
   (302 to the presigned URL, Range relayed).
-- **Uploads — relay (default, `dav_relay_uploads=true`):** the body
+- **Uploads — always relay (redirect mode removed in v0.9.2):** the body
   streams through FreePool to the backend with the shared intent →
   PUT → complete (HEAD-verify) flow. Content-Length present: streamed
   straight through; chunked/no-length: staged under
@@ -370,12 +370,9 @@ effect immediately.
   Single-PUT only, ≤ 5 GiB by default (`dav_max_upload_bytes`, 413
   beyond), 85% write-stop applies (507). New file → 201, overwrite →
   204 (old version goes to trash). PUT never auto-creates intermediate
-  folders: missing parent is 409.
-- **Uploads — redirect (`dav_relay_uploads=false`):** intent is created
-  (Content-Length required, else 411) and the client gets 307 to the
-  presigned PUT URL. Best-effort: many clients (notably Finder) do not
-  resend the body on a redirect. A client that did PUT directly is
-  completed lazily on next access (HEAD-verified, then published).
+  folders: missing parent is 409. A REST client that PUT directly to a
+  presigned URL without calling /complete is completed lazily on next
+  DAV access (HEAD-verified, then published).
 - **GET:** plain GET is a 302 to the presigned download URL (same as
   `/api/download`); Range GET is relayed through the server, because a
   redirect would drop the Range header. All DAV responses carry
