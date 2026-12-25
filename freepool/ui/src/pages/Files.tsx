@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { RoButton } from "@/components/read-only";
+import { UploadTaskList } from "@/components/upload-tasks";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -59,14 +60,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Progress } from "@/components/ui/progress";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
@@ -78,28 +72,33 @@ import {
 } from "@/components/ui/table";
 import {
   MAX_UPLOAD_BYTES,
-  MULTIPART_PART_SIZE,
-  MULTIPART_THRESHOLD_BYTES,
   abortMultipart,
+  buildUploadTaskRows,
+  cancelUploadTask,
   createFolder,
   deleteFolder,
   discardUpload,
+  discardUploadTaskRow,
   downloadUrl,
+  enqueueUploads,
   fetchFolder,
   fetchFolderTree,
   fetchPendingUploads,
+  getUploadTasks,
   loadMultipartStates,
   moveFile,
   moveFolder,
+  reconcileTasksWithPending,
   removeMultipartState,
   renameFolder,
-  runMultipartUpload,
   softDeleteFile,
-  uploadFile,
+  subscribeUploadTasks,
 } from "@/lib/api";
 import type {
   MultipartState,
   PendingUpload,
+  UploadTaskRow,
+  UploadTaskSnapshot,
 } from "@/lib/api";
 import type { FileRow, FolderEntry, FolderView, TreeFolder } from "@/lib/types";
 import { fmtSize, fmtTime } from "@/lib/utils";
@@ -177,17 +176,36 @@ export function FilesPage({
   const [deleteTarget, setDeleteTarget] = useState<
     { kind: "file" | "folder"; id: string; name: string; trashed?: number } | { kind: "folder-done"; name: string; trashed: number } | null
   >(null);
-  const [uploading, setUploading] = useState<{ name: string; pct: number; status: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // v0.11.0: unfinished uploads (unexpired initiated/multipart rows
-  // from the server, merged with the saved multipart progress in
-  // localStorage). A refresh or navigation leaves a large upload
-  // here with Resume / Discard instead of losing it silently.
+  // v0.12.0: one unified upload task list. Task records live in the
+  // module-scope queue in lib/api.ts (localStorage, this browser
+  // only); server pending rows merge into the same list. Completed
+  // and failed tasks stay as history; unfinished ones sit on top
+  // with Resume / Discard.
+  const [taskSnap, setTaskSnap] = useState<UploadTaskSnapshot>(() => getUploadTasks());
   const [pending, setPending] = useState<PendingUpload[]>([]);
   const [mpStates, setMpStates] = useState<MultipartState[]>([]);
-  const [resumeTarget, setResumeTarget] = useState<MultipartState | null>(null);
-  const [discardTarget, setDiscardTarget] = useState<PendingUpload | null>(null);
+  const [resumeTarget, setResumeTarget] = useState<{ state: MultipartState; taskId?: string } | null>(null);
+  const [retryTarget, setRetryTarget] = useState<{
+    taskId: string;
+    name: string;
+    size: number;
+    folderId: string;
+    backendPin?: string;
+    resumeState?: MultipartState;
+    fileId?: string;
+    kind: "single" | "multipart" | "relay";
+  } | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<UploadTaskRow | null>(null);
   const resumeInputRef = useRef<HTMLInputElement>(null);
+  const retryInputRef = useRef<HTMLInputElement>(null);
+  const completedSeenRef = useRef<Set<string>>(new Set());
+  const failedToastedRef = useRef<Set<string>>(new Set());
+
+  const taskRows = useMemo(
+    () => buildUploadTaskRows(taskSnap, pending, mpStates),
+    [taskSnap, pending, mpStates],
+  );
 
   const loadPending = useCallback(async () => {
     try {
@@ -203,6 +221,7 @@ export function FilesPage({
         for (const s of states) if (!live.has(s.file_id)) removeMultipartState(s.file_id);
       }
       setMpStates(kept);
+      reconcileTasksWithPending(rows);
     } catch {
       // The pending list is advisory; a failed load must not block
       // the file list. Local progress is still shown on retry.
@@ -230,6 +249,39 @@ export function FilesPage({
   useEffect(() => {
     void load();
   }, [load, refreshTick]);
+
+  // Task store subscription: refresh the file list when an upload
+  // finishes, and surface failures once (the list itself shows the
+  // error; the toast is the nudge).
+  useEffect(
+    () =>
+      subscribeUploadTasks((snap) => {
+        let finished = false;
+        for (const t of snap.tasks) {
+          if (t.status === "completed" && !completedSeenRef.current.has(t.id)) {
+            completedSeenRef.current.add(t.id);
+            finished = true;
+          }
+          if (t.status === "failed" && !failedToastedRef.current.has(t.id)) {
+            failedToastedRef.current.add(t.id);
+            toast.error(`${t.name} 上传失败：${t.error || "未知错误"}`);
+            finished = true;
+          }
+        }
+        setTaskSnap(snap);
+        // Keep the saved multipart progress fresh on every task
+        // update (localStorage read, no fetch): the rows show live
+        // part counts, and a failed multipart task gets its 继续上传
+        // button the moment it fails instead of after the next
+        // pending-list fetch.
+        setMpStates(loadMultipartStates());
+        if (finished) {
+          void load();
+          void loadPending();
+        }
+      }),
+    [load, loadPending],
+  );
 
   // v0.9.0: the ⌘K palette's 上传文件 action navigates here with a
   // request to open the file picker. Open it once, then consume.
@@ -335,81 +387,57 @@ export function FilesPage({
     }
   };
 
-  const doUpload = async (file: File) => {
-    if (file.size > MAX_UPLOAD_BYTES) {
-      toast.error("文件超过 5 GiB，网页暂不支持，请用 rclone 或 API 分片上传。");
-      return;
-    }
-    if (file.size <= 0) {
-      toast.error("空文件无法上传。");
-      return;
-    }
-    setUploading({ name: file.name, pct: 0, status: "正在申请上传…" });
-    try {
-      // v0.11.0: files over 100 MiB go multipart (resumable after
-      // a refresh); smaller files keep the direct single PUT.
-      if (file.size > MULTIPART_THRESHOLD_BYTES) {
-        const r = await runMultipartUpload(file, {
-          folderId,
-          onProgress: (p) => {
-            setUploading({
-              name: file.name,
-              pct: p.pct,
-              status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
-            });
-            void loadPending();
-          },
-        });
-        setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
-        toast.success("上传完成");
+  // v0.12.0: uploads go through the shared queue (3 at a time).
+  // Invalid files are rejected here with a toast and never become
+  // tasks; valid ones enqueue and run in order.
+  const enqueueFiles = (files: File[]) => {
+    const valid: File[] = [];
+    for (const f of files) {
+      if (f.size > MAX_UPLOAD_BYTES) {
+        toast.error(`「${f.name}」超过 5 GiB，网页暂不支持，请用 rclone 或 API 分片上传。`);
+      } else if (f.size <= 0) {
+        toast.error(`「${f.name}」是空文件，无法上传。`);
       } else {
-        const r = await uploadFile(file, folderId, (p) => {
-          setUploading({ name: file.name, pct: p.pct, status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）` });
-        });
-        setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
-        toast.success(r.dedup ? "文件已存在，未重复上传" : "上传完成");
+        valid.push(f);
       }
-      void load();
-      void loadPending();
-    } catch (e) {
-      toast.error((e as Error).message);
-      setUploading(null);
-      void loadPending();
-    } finally {
-      setTimeout(() => setUploading(null), 2500);
     }
+    if (valid.length > 0) enqueueUploads(valid, { folderId });
   };
 
-  // v0.11.0: resume a multipart upload. The file bytes are gone
-  // after a refresh, so the user re-selects the same file; the
-  // runner checks name + size, then continues from the next
-  // missing part.
-  const doResume = async (file: File, state: MultipartState) => {
-    setUploading({ name: file.name, pct: 0, status: "正在继续上传…" });
-    try {
-      const r = await runMultipartUpload(file, {
-        folderId: state.folder_id,
-        resume: state,
-        onProgress: (p) => {
-          setUploading({
-            name: file.name,
-            pct: p.pct,
-            status: `正在上传：${p.pct}%（${fmtSize(p.loaded)} / ${fmtSize(p.total)}）`,
-          });
-          void loadPending();
-        },
-      });
-      setUploading({ name: file.name, pct: 100, status: "上传完成，已存到 " + r.backend + "。" });
-      toast.success("上传完成");
-      void load();
-      void loadPending();
-    } catch (e) {
-      toast.error((e as Error).message);
-      setUploading(null);
-      void loadPending();
-    } finally {
-      setTimeout(() => setUploading(null), 2500);
+  // v0.12.0: retry a failed task. The file bytes are gone after a
+  // refresh, so the user re-selects the same file (name + size must
+  // match). A retry reuses the task record; a stale server row from
+  // the failed attempt is discarded first (except for a multipart
+  // resume, which continues the same row).
+  const doRetry = async (file: File) => {
+    const target = retryTarget;
+    if (!target) return;
+    setRetryTarget(null);
+    if (file.name !== target.name || file.size !== target.size) {
+      toast.error("请选择与失败任务相同的文件（名称和大小一致）。");
+      return;
     }
+    if (target.resumeState) {
+      enqueueUploads([file], {
+        folderId: target.resumeState.folder_id,
+        reuseTaskId: target.taskId,
+        resume: target.resumeState,
+      });
+      return;
+    }
+    if (target.fileId) {
+      try {
+        if (target.kind === "multipart") await abortMultipart(target.fileId);
+        else await discardUpload(target.fileId);
+      } catch {
+        // Row already expired or gone — the retry still starts over.
+      }
+    }
+    enqueueUploads([file], {
+      folderId: target.folderId,
+      backendPin: target.backendPin,
+      reuseTaskId: target.taskId,
+    });
   };
 
   const doDiscard = async () => {
@@ -417,19 +445,23 @@ export function FilesPage({
     const target = discardTarget;
     setDiscardTarget(null);
     try {
-      if (target.status === "multipart") {
-        const state = mpStates.find((s) => s.file_id === target.id);
-        await abortMultipart(target.id, state?.upload_id);
-      } else {
-        await discardUpload(target.id);
-      }
-      removeMultipartState(target.id);
+      await discardUploadTaskRow(target);
       toast.success("已放弃上传");
       void loadPending();
       void load();
     } catch (e) {
       toast.error(`放弃失败：${(e as Error).message}`);
       void loadPending();
+    }
+  };
+
+  // History rows (completed / failed) are local records only:
+  // removing one needs no confirmation.
+  const removeHistoryRow = async (row: UploadTaskRow) => {
+    try {
+      await discardUploadTaskRow(row);
+    } catch (e) {
+      toast.error(`移除失败：${(e as Error).message}`);
     }
   };
 
@@ -442,10 +474,7 @@ export function FilesPage({
     }
     const dropped = Array.from(e.dataTransfer.files || []);
     if (!dropped.length) return;
-    // Upload one by one, in order; each shows its own progress.
-    void (async () => {
-      for (const f of dropped) await doUpload(f);
-    })();
+    enqueueFiles(dropped);
   };
 
   const q = search.trim().toLowerCase();
@@ -485,11 +514,12 @@ export function FilesPage({
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           className="hidden"
           onChange={(e) => {
-            const f = e.target.files?.[0];
+            const fs = Array.from(e.target.files || []);
             e.target.value = "";
-            if (f) void doUpload(f);
+            if (fs.length > 0) enqueueFiles(fs);
           }}
         />
         {/* v0.11.0: resume picker — re-select the same file to
@@ -503,7 +533,25 @@ export function FilesPage({
             e.target.value = "";
             const target = resumeTarget;
             setResumeTarget(null);
-            if (f && target) void doResume(f, target);
+            if (f && target) {
+              enqueueUploads([f], {
+                folderId: target.state.folder_id,
+                reuseTaskId: target.taskId,
+                resume: target.state,
+              });
+            }
+          }}
+        />
+        {/* v0.12.0: retry picker — re-select the same file to retry
+            a failed task (name + size must match). */}
+        <input
+          ref={retryInputRef}
+          type="file"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) void doRetry(f);
           }}
         />
         <RoButton readOnly={readOnly}>
@@ -594,71 +642,39 @@ export function FilesPage({
         </BreadcrumbList>
       </Breadcrumb>
 
-      {/* Upload progress */}
-      {uploading && (
-        <Card className="gap-2 py-4">
-          <CardContent className="flex flex-col gap-2 px-4">
-            <p className="text-sm font-medium">{uploading.name}</p>
-            <Progress value={uploading.pct} />
-            <p className="text-xs text-muted-foreground">{uploading.status}</p>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* v0.11.0: unfinished uploads — a refresh or navigation leaves
-          a large upload here instead of losing it. Multipart rows
-          with saved progress resume from the next missing part (the
-          user re-selects the same file); rows without saved progress
-          can only be discarded. Expired rows disappear on their own
-          (2-hour window for multipart, 15 minutes for single-PUT). */}
-      {pending.length > 0 && (
-        <Card className="gap-2 py-4">
-          <CardContent className="flex flex-col gap-3 px-4">
-            <p className="text-sm font-medium">未完成的上传</p>
-            {pending.map((u) => {
-              const state = mpStates.find((s) => s.file_id === u.id);
-              const totalParts = Math.ceil(u.size / (state?.part_size || MULTIPART_PART_SIZE));
-              const doneParts = state ? state.done.length : 0;
-              const statusText =
-                u.status === "multipart"
-                  ? state
-                    ? `已上传 ${doneParts} / ${totalParts} 部分`
-                    : "此浏览器没有该上传的进度，只能放弃"
-                  : "上传未完成";
-              return (
-                <div key={u.id} className="flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-medium">{u.name}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {fmtSize(u.size)} · {u.backend} · {statusText} · 有效期至 {fmtTime(u.expires_at)}
-                    </p>
-                  </div>
-                  {u.status === "multipart" && state && (
-                    <Button
-                      size="sm"
-                      disabled={readOnly}
-                      onClick={() => {
-                        setResumeTarget(state);
-                        resumeInputRef.current?.click();
-                      }}
-                    >
-                      继续上传
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={readOnly}
-                    onClick={() => setDiscardTarget(u)}
-                  >
-                    放弃
-                  </Button>
-                </div>
-              );
-            })}
-          </CardContent>
-        </Card>
-      )}
+      {/* v0.12.0: one unified upload task list — active and queued
+          tasks on top, failed and completed history below. */}
+      <UploadTaskList
+        rows={taskRows}
+        readOnly={readOnly}
+        onCancel={(row) => {
+          if (row.taskId) cancelUploadTask(row.taskId);
+        }}
+        onResume={(row) => {
+          if (row.resumeState) {
+            setResumeTarget({ state: row.resumeState, taskId: row.taskId });
+            resumeInputRef.current?.click();
+          }
+        }}
+        onRetry={(row) => {
+          if (!row.taskId) return;
+          setRetryTarget({
+            taskId: row.taskId,
+            name: row.name,
+            size: row.size,
+            folderId: row.folderId,
+            backendPin: row.backendPin,
+            resumeState: row.resumeState,
+            fileId: row.fileId,
+            kind: row.kind,
+          });
+          retryInputRef.current?.click();
+        }}
+        onDiscard={(row) => {
+          if (row.status === "queued" || row.serverOnly) setDiscardTarget(row);
+          else void removeHistoryRow(row);
+        }}
+      />
 
       {/* Listing — drag files here to upload into the current folder. */}
       <Card
@@ -1042,7 +1058,7 @@ export function FilesPage({
           <AlertDialogHeader>
             <AlertDialogTitle>放弃上传「{discardTarget?.name}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              {discardTarget?.status === "multipart"
+              {discardTarget?.kind === "multipart"
                 ? "已上传的部分会一起删除，预留的空间会释放。之后要传只能重新开始。"
                 : "这个没传完的文件会被丢弃，预留的空间会释放。"}
             </AlertDialogDescription>
