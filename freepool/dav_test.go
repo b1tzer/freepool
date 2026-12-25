@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +56,26 @@ func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 				return
 			}
 			key += s
+		}
+		// Bucket-level GET with list-type=2 is ListObjectsV2:
+		// return every stored key with its size (sorted, for
+		// deterministic tests). s3URI(bucket, "") ends in "/",
+		// so the key is empty here.
+		if key == "" && r.Method == "GET" && r.URL.Query().Get("list-type") == "2" {
+			keys := make([]string, 0, len(f.objects))
+			for k := range f.objects {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			var sb strings.Builder
+			sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+			for _, k := range keys {
+				fmt.Fprintf(&sb, `<Contents><Key>%s</Key><Size>%d</Size></Contents>`, xmlEscape(k), len(f.objects[k]))
+			}
+			sb.WriteString(`<IsTruncated>false</IsTruncated></ListBucketResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprint(w, sb.String())
+			return
 		}
 		switch r.Method {
 		case "PUT":

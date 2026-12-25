@@ -675,6 +675,7 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 	intent, ierr := createUploadIntent(uploadIntentRequest{
 		Name: strField(data, "name"), FolderID: strField(data, "folder_id"),
 		Size: intField(data, "size"), ContentType: ctype, SHA256: strField(data, "sha256"),
+		BackendName: strField(data, "backend"),
 	})
 	if ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
@@ -1305,6 +1306,25 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 // permanent delete, trash only), /api/files/<id>/move (POST = move
 // to another folder) and /api/files/purge-all (POST = empty the
 // trash).
+// validateFileName checks a file basename: non-empty, no "/", no
+// "." or "..", no NUL. Renaming a file changes only its metadata
+// name; the stored object key never changes.
+func validateFileName(name string) error {
+	if name == "" {
+		return errors.New("file name required")
+	}
+	if strings.ContainsRune(name, 0) {
+		return errors.New("file name contains NUL")
+	}
+	if strings.Contains(name, "/") {
+		return errors.New("file name must not contain /")
+	}
+	if name == ".." || name == "." {
+		return errors.New("file name must not be . or ..")
+	}
+	return nil
+}
+
 func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	if !requireAuth(w, r) {
 		return
@@ -1413,6 +1433,38 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "rename" && r.Method == http.MethodPost {
+		fid := parts[0]
+		f, err := store.GetFile(fid)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		if f.Status != "completed" {
+			writeErr(w, http.StatusConflict, "only completed files can be renamed")
+			return
+		}
+		data, err := readBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		name := strings.TrimSpace(strField(data, "name"))
+		if err := validateFileName(name); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		oldName := f.Name
+		if err := store.SetFileFolderAndName(fid, f.FolderID, name); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		recordAudit(AuditEntry{Action: "file-rename", FileID: fid, Name: displayName(f.FileRow),
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok",
+			Detail: fmt.Sprintf(`{"old_name":%q,"name":%q}`, oldName, name)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "name": name})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "move" && r.Method == http.MethodPost {

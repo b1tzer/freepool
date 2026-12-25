@@ -256,6 +256,7 @@ func main() {
 	mux.HandleFunc("/api/reconcile", handleReconcile)
 	mux.HandleFunc("/api/audit", handleAudit)
 	mux.HandleFunc("/api/backends", handleBackends)
+	mux.HandleFunc("/api/backends/test", handleBackendTest)
 	mux.HandleFunc("/api/backends/", handleBackendByName)
 	mux.HandleFunc("/api/migrations", handleMigrations)
 	mux.HandleFunc("/api/migrations/", handleMigrationByID)
