@@ -635,6 +635,7 @@ type backendFileView struct {
 	Bucket      string `json:"bucket"`
 	CreatedAt   int64  `json:"created_at"`
 	Status      string `json:"status"`
+	Starred     bool   `json:"starred"`
 }
 
 // handleBackendFiles serves GET /api/backends/<name>/files: the
@@ -656,7 +657,7 @@ func handleBackendFiles(w http.ResponseWriter, r *http.Request, b Backend) {
 		files = append(files, backendFileView{
 			ID: f.ID, Name: f.Name, Path: displayName(f), Size: f.Size,
 			ContentType: f.ContentType, Backend: f.Backend, Bucket: f.Bucket,
-			CreatedAt: f.CreatedAt, Status: f.Status})
+			CreatedAt: f.CreatedAt, Status: f.Status, Starred: f.Starred})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].CreatedAt > files[j].CreatedAt })
 	writeJSON(w, http.StatusOK, map[string]any{

@@ -1,21 +1,27 @@
 // The listing surface: table (list) or grid, with multi-select,
-// a bulk action bar, a right-click context menu, drag-drop upload
-// and loading skeletons. Pages pass already-sorted items and handle
+// a floating bulk action bar, a right-click context menu,
+// drag-drop upload, drag-to-move, rubber-band selection and
+// loading skeletons. Pages pass already-sorted items and handle
 // open / action / bulk; this component owns only presentation and
 // selection state.
 //
 // Selection: checkboxes on rows/cards (visible on hover, always
 // visible once anything is selected), Shift-click selects a range,
-// header checkbox selects all. The bulk bar offers 移动 / 删除
-// (Files, device) or 恢复 / 彻底删除 (Trash) for the selection.
+// header checkbox selects all, single-click selects one item.
+// Blank-area drag draws a rubber-band box (plain drag replaces
+// the selection, Ctrl/⌘ appends, Shift range-appends, Esc
+// cancels); dragging on an item is drag-to-move instead. The bulk
+// bar floats at the bottom-center so selecting never shifts the
+// list layout.
 import { Upload } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { cn } from "@/lib/utils";
 import { FileCard } from "./FileCard";
 import { FileCheckbox } from "./FileCheckbox";
 import { FileContextMenu, type ContextMenuState } from "./FileContextMenu";
@@ -29,6 +35,13 @@ import {
   type FileSurface,
 } from "./types";
 
+interface BoxRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 export function FileList({
   items,
   variant,
@@ -38,9 +51,14 @@ export function FileList({
   dragHint,
   onDropFiles,
   readOnly,
-  onOpen,
+  onDoubleClick,
   onAction,
+  onToggleStar,
   onBulkAction,
+  onMoveItems,
+  onDragTargetChange,
+  dropTargetId,
+  preselect,
 }: {
   items: FileItem[];
   variant: FileSurface;
@@ -50,14 +68,30 @@ export function FileList({
   dragHint?: string;
   onDropFiles?: (files: File[]) => void;
   readOnly?: boolean;
-  onOpen: (item: FileItem) => void;
+  onDoubleClick: (item: FileItem) => void;
   onAction: (item: FileItem, action: FileMenuAction) => void;
+  onToggleStar: (item: FileItem) => void;
   onBulkAction: (action: FileBulkAction, items: FileItem[]) => void;
+  onMoveItems?: (items: FileItem[], targetFolderId: string) => void;
+  onDragTargetChange?: (id: string | null) => void;
+  dropTargetId?: string | null;
+  preselect?: { ids: string[]; nonce: number };
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastIndex, setLastIndex] = useState<number | null>(null);
+  const [lastActiveId, setLastActiveId] = useState<string | null>(null);
   const [ctx, setCtx] = useState<(ContextMenuState & { item: FileItem }) | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [box, setBox] = useState<BoxRect | null>(null);
+  const [touchDrag, setTouchDrag] = useState<{ ids: string[]; x: number; y: number; targetId: string | null } | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const boxStartRef = useRef<{ x: number; y: number; append: boolean } | null>(null);
+  const touchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; item: FileItem } | null>(null);
+  const touchDragRef = useRef<typeof touchDrag>(null);
+  touchDragRef.current = touchDrag;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
 
   // Drop selected ids that are no longer in the list (after a
   // reload, a move, or navigating to another folder).
@@ -68,6 +102,21 @@ export function FileList({
       return new Set([...prev].filter((id) => ids.has(id)));
     });
   }, [items]);
+
+  // A navigation (search result, Recent/Starred open) can ask for
+  // an item to arrive selected. Apply once per nonce, as soon as
+  // the items are loaded (the folder fetch lands after the
+  // navigation itself).
+  const appliedPreselectNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!preselect) return;
+    if (appliedPreselectNonce.current === preselect.nonce) return;
+    const ids = preselect.ids.filter((id) => items.some((i) => i.id === id));
+    if (ids.length === 0) return;
+    appliedPreselectNonce.current = preselect.nonce;
+    setSelected(new Set(ids));
+    setLastActiveId(ids[0]);
+  }, [preselect, items]);
 
   const selectableItems = items.filter((i) => i.selectable !== false);
   const selectionActive = selected.size > 0;
@@ -94,7 +143,17 @@ export function FileList({
       return next;
     });
     setLastIndex(index);
+    setLastActiveId(item.id);
   };
+
+  // Single-click selects just this item (double-click opens it).
+  const selectOne = useCallback((item: FileItem) => {
+    if (item.selectable === false) return;
+    setSelected(new Set([item.id]));
+    setLastActiveId(item.id);
+    const idx = items.findIndex((i) => i.id === item.id);
+    if (idx >= 0) setLastIndex(idx);
+  }, [items]);
 
   const toggleAll = () => {
     if (selected.size >= selectableItems.length && selectableItems.length > 0) {
@@ -104,6 +163,22 @@ export function FileList({
     }
   };
 
+  // F2 renames the last active item (never while typing).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "F2") return;
+      const ae = document.activeElement as HTMLElement | null;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
+      const id = lastActiveId ?? [...selectedRef.current][0];
+      const item = items.find((i) => i.id === id);
+      if (!item) return;
+      e.preventDefault();
+      onAction(item, "rename");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [items, lastActiveId, onAction]);
+
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
@@ -112,14 +187,327 @@ export function FileList({
     if (dropped.length > 0) onDropFiles(dropped);
   };
 
+  // ---- drag-to-move (mouse) ----
+  const handleDragStartItem = (item: FileItem, e: React.DragEvent) => {
+    if (readOnly) {
+      e.preventDefault();
+      return;
+    }
+    // The drop handler resolves the dragged items from the
+    // selection, so make sure the dragged item is selected first
+    // (a multi-selection drags together).
+    if (!selectedRef.current.has(item.id)) {
+      setSelected(new Set([item.id]));
+      setLastActiveId(item.id);
+    }
+    const ids = selectedRef.current.has(item.id) ? [...selectedRef.current] : [item.id];
+    e.dataTransfer.setData("text/freepool-items", JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = "move";
+  };
+
+  // Drop targets (rows, cards, breadcrumbs) read the dragged ids
+  // from the drag event; the selection is the fallback.
+  const draggedFromEvent = (e: React.DragEvent): FileItem[] => {
+    try {
+      const ids = JSON.parse(e.dataTransfer.getData("text/freepool-items") || "[]") as string[];
+      const found = items.filter((i) => ids.includes(i.id));
+      if (found.length > 0) return found;
+    } catch {
+      // fall through to the selection
+    }
+    return selectedItems;
+  };
+
+  const handleDropOnFolder = (targetId: string, e?: React.DragEvent) => {
+    onDragTargetChange?.(null);
+    if (!onMoveItems) return;
+    const dragged = e ? draggedFromEvent(e) : selectedItems;
+    if (dragged.length > 0) onMoveItems(dragged, targetId);
+  };
+
+  // ---- rubber-band selection ----
+  const boxFor = (start: { x: number; y: number }, cur: { x: number; y: number }): BoxRect => ({
+    x0: Math.min(start.x, cur.x),
+    y0: Math.min(start.y, cur.y),
+    x1: Math.max(start.x, cur.x),
+    y1: Math.max(start.y, cur.y),
+  });
+
+  const onContainerMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 || boxStartRef.current) return;
+    const t = e.target as HTMLElement;
+    // Dragging on an item is drag-to-move; interactive elements
+    // keep their own behaviour. Only blank area starts a box.
+    if (t.closest("[data-item-id], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    boxStartRef.current = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      append: e.ctrlKey || e.metaKey || e.shiftKey,
+    };
+    setBox(boxFor({ x: e.clientX - rect.left, y: e.clientY - rect.top }, { x: e.clientX - rect.left, y: e.clientY - rect.top }));
+  };
+
+  useEffect(() => {
+    if (!box) return;
+    const onMove = (e: MouseEvent) => {
+      const start = boxStartRef.current;
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!start || !rect) return;
+      e.preventDefault();
+      setBox(boxFor({ x: start.x, y: start.y }, { x: e.clientX - rect.left, y: e.clientY - rect.top }));
+    };
+    const finish = () => {
+      const start = boxStartRef.current;
+      const cur = box;
+      boxStartRef.current = null;
+      setBox(null);
+      if (!start || !cur) return;
+      // A click-sized box is just a click on blank area: clear the
+      // selection (plain) or leave it (with a modifier).
+      if (Math.abs(cur.x1 - cur.x0) < 4 && Math.abs(cur.y1 - cur.y0) < 4) {
+        if (!start.append) setSelected(new Set());
+        return;
+      }
+      const host = containerRef.current;
+      if (!host) return;
+      const hostRect = host.getBoundingClientRect();
+      const r = {
+        left: hostRect.left + cur.x0,
+        top: hostRect.top + cur.y0,
+        right: hostRect.left + cur.x1,
+        bottom: hostRect.top + cur.y1,
+      };
+      const hit: string[] = [];
+      host.querySelectorAll("[data-item-id]").forEach((el) => {
+        const b = el.getBoundingClientRect();
+        if (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top) {
+          const id = el.getAttribute("data-item-id");
+          if (id) hit.push(id);
+        }
+      });
+      setSelected((prev) => {
+        if (start.append) {
+          const next = new Set(prev);
+          hit.forEach((id) => next.add(id));
+          return next;
+        }
+        return new Set(hit.filter((id) => items.some((i) => i.id === id && i.selectable !== false)));
+      });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        boxStartRef.current = null;
+        setBox(null);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", finish);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", finish);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [box, items]);
+
+  // ---- touch long-press drag-to-move ----
+  const clearTouchTimer = () => {
+    if (touchTimerRef.current) {
+      clearTimeout(touchTimerRef.current);
+      touchTimerRef.current = null;
+    }
+  };
+
+  const onTouchStartItem = (item: FileItem, e: React.TouchEvent) => {
+    if (readOnly || item.selectable === false) return;
+    const t = e.touches[0];
+    if (!t) return;
+    touchStartRef.current = { x: t.clientX, y: t.clientY, item };
+    clearTouchTimer();
+    touchTimerRef.current = setTimeout(() => {
+      const s = touchStartRef.current;
+      if (!s) return;
+      const ids = selectedRef.current.has(item.id) ? [...selectedRef.current] : [item.id];
+      setTouchDrag({ ids, x: s.x, y: s.y, targetId: null });
+      setSelected(new Set(ids));
+    }, 450);
+  };
+
+  useEffect(() => {
+    if (!touchDrag) return;
+    const onMove = (e: TouchEvent) => {
+      e.preventDefault();
+      const t = e.touches[0];
+      if (!t) return;
+      const el = document.elementFromPoint(t.clientX, t.clientY)?.closest?.("[data-drop-folder-id]");
+      const targetId = el?.getAttribute("data-drop-folder-id") || null;
+      // Never highlight the dragged item itself.
+      const drag = touchDragRef.current;
+      if (!drag) return;
+      const target = targetId && !drag.ids.includes(targetId) ? targetId : null;
+      setTouchDrag({ ...drag, x: t.clientX, y: t.clientY, targetId: target });
+      onDragTargetChange?.(target);
+    };
+    const onEnd = () => {
+      const drag = touchDragRef.current;
+      setTouchDrag(null);
+      onDragTargetChange?.(null);
+      if (drag?.targetId && onMoveItems) {
+        const dragged = items.filter((i) => drag.ids.includes(i.id));
+        if (dragged.length > 0) onMoveItems(dragged, drag.targetId);
+      }
+    };
+    window.addEventListener("touchmove", onMove, { passive: false });
+    window.addEventListener("touchend", onEnd);
+    window.addEventListener("touchcancel", onEnd);
+    return () => {
+      window.removeEventListener("touchmove", onMove);
+      window.removeEventListener("touchend", onEnd);
+      window.removeEventListener("touchcancel", onEnd);
+    };
+  }, [touchDrag !== null, items, onMoveItems, onDragTargetChange]);
+
+  // Cancel a pending long-press when the finger moves (scroll) or lifts.
+  useEffect(() => {
+    const onMove = (e: TouchEvent) => {
+      const s = touchStartRef.current;
+      if (!s || touchDragRef.current) return;
+      const t = e.touches[0];
+      if (t && Math.hypot(t.clientX - s.x, t.clientY - s.y) > 10) {
+        clearTouchTimer();
+        touchStartRef.current = null;
+      }
+    };
+    const onEnd = () => {
+      clearTouchTimer();
+      touchStartRef.current = null;
+    };
+    window.addEventListener("touchmove", onMove, { passive: true });
+    window.addEventListener("touchend", onEnd);
+    window.addEventListener("touchcancel", onEnd);
+    return () => {
+      window.removeEventListener("touchmove", onMove);
+      window.removeEventListener("touchend", onEnd);
+      window.removeEventListener("touchcancel", onEnd);
+    };
+  }, []);
+
   const bulkActions = fileBulkActions(variant);
   const allSelected = selectableItems.length > 0 && selected.size >= selectableItems.length;
   const someSelected = selected.size > 0 && !allSelected;
 
+  const rowProps = (item: FileItem, i: number) => ({
+    item,
+    variant,
+    selectable: item.selectable !== false,
+    selected: selected.has(item.id),
+    selectionActive,
+    onToggleSelect: (_it: FileItem, e: React.MouseEvent) => toggleSelect(item, i, e),
+    onSelect: selectOne,
+    onDoubleClick,
+    onAction,
+    onToggleStar,
+    onContextMenu: (it: FileItem, x: number, y: number) => setCtx({ x, y, item: it }),
+    onDragStartItem: handleDragStartItem,
+    onDragOverFolder: (id: string) => onDragTargetChange?.(id || null),
+    onDropOnFolder: handleDropOnFolder,
+    dropTargetId,
+    onTouchStartItem,
+    readOnly,
+  });
+
   return (
     <div className="flex flex-col gap-4">
+      <Card
+        className="relative py-0"
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!readOnly && onDropFiles) setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={handleDrop}
+      >
+        {dragOver && dragHint && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/5">
+            <Upload className="size-8 text-primary" />
+            <p className="text-sm font-medium text-primary">{dragHint}</p>
+          </div>
+        )}
+        <CardContent
+          className={cn("relative px-0", box && "select-none")}
+          ref={containerRef as React.RefObject<HTMLDivElement>}
+          onMouseDown={onContainerMouseDown}
+        >
+          {loading ? (
+            <div className="flex flex-col gap-3 p-4">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+            </div>
+          ) : items.length === 0 ? (
+            empty
+          ) : viewMode === "grid" ? (
+            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
+              {items.map((item, i) => (
+                <FileCard key={`${item.kind}-${item.id}`} {...rowProps(item, i)} />
+              ))}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-[34px] px-1">
+                    <FileCheckbox
+                      checked={allSelected}
+                      indeterminate={someSelected}
+                      onToggle={toggleAll}
+                      label="全选"
+                    />
+                  </TableHead>
+                  <TableHead>文件名</TableHead>
+                  <TableHead className="w-9 px-1">
+                    <span className="sr-only">星标</span>
+                  </TableHead>
+                  <TableHead className="hidden w-[100px] md:table-cell">大小</TableHead>
+                  <TableHead className="hidden w-[104px] md:table-cell">后端</TableHead>
+                  <TableHead className="hidden w-[142px] md:table-cell">
+                    {variant === "trash" ? "删除时间" : "时间"}
+                  </TableHead>
+                  <TableHead className="w-[70px]">
+                    <span className="sr-only">操作</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {items.map((item, i) => (
+                  <FileRow key={`${item.kind}-${item.id}`} {...rowProps(item, i)} />
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {/* Rubber-band selection box */}
+          {box && (
+            <div
+              aria-hidden
+              className="pointer-events-none absolute z-20 border border-primary bg-primary/10"
+              style={{
+                left: box.x0,
+                top: box.y0,
+                width: box.x1 - box.x0,
+                height: box.y1 - box.y0,
+              }}
+            />
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Floating bulk-action bar (bottom-center) — selecting never
+          shifts the list, because the bar overlays instead of
+          pushing content. */}
       {selectionActive && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/40 px-3 py-2">
+        <div className="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-xl border bg-background/95 px-3 py-2 shadow-lg backdrop-blur md:bottom-6">
           <span className="text-sm font-medium">已选 {selectedItems.length} 项</span>
           {bulkActions.map((a) => {
             const Icon = a.icon;
@@ -142,91 +530,16 @@ export function FileList({
         </div>
       )}
 
-      <Card
-        className="relative py-0"
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (!readOnly && onDropFiles) setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={handleDrop}
-      >
-        {dragOver && dragHint && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary/5">
-            <Upload className="size-8 text-primary" />
-            <p className="text-sm font-medium text-primary">{dragHint}</p>
-          </div>
-        )}
-        <CardContent className="px-0">
-          {loading ? (
-            <div className="flex flex-col gap-3 p-4">
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-              <Skeleton className="h-10 w-full" />
-            </div>
-          ) : items.length === 0 ? (
-            empty
-          ) : viewMode === "grid" ? (
-            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
-              {items.map((item, i) => (
-                <FileCard
-                  key={`${item.kind}-${item.id}`}
-                  item={item}
-                  variant={variant}
-                  selectable={item.selectable !== false}
-                  selected={selected.has(item.id)}
-                  selectionActive={selectionActive}
-                  onToggleSelect={(_it, e) => toggleSelect(item, i, e)}
-                  onOpen={onOpen}
-                  onAction={onAction}
-                  onContextMenu={(it, x, y) => setCtx({ x, y, item: it })}
-                  readOnly={readOnly}
-                />
-              ))}
-            </div>
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-10">
-                    <FileCheckbox
-                      checked={allSelected}
-                      indeterminate={someSelected}
-                      onToggle={toggleAll}
-                      label="全选"
-                    />
-                  </TableHead>
-                  <TableHead>文件名</TableHead>
-                  <TableHead>大小</TableHead>
-                  {variant !== "device" && <TableHead>后端</TableHead>}
-                  {variant === "files" && <TableHead>状态</TableHead>}
-                  <TableHead>{variant === "trash" ? "删除时间" : "时间"}</TableHead>
-                  <TableHead className="w-12">
-                    <span className="sr-only">操作</span>
-                  </TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {items.map((item, i) => (
-                  <FileRow
-                    key={`${item.kind}-${item.id}`}
-                    item={item}
-                    variant={variant}
-                    selectable={item.selectable !== false}
-                    selected={selected.has(item.id)}
-                    selectionActive={selectionActive}
-                    onToggleSelect={(_it, e) => toggleSelect(item, i, e)}
-                    onOpen={onOpen}
-                    onAction={onAction}
-                    onContextMenu={(it, x, y) => setCtx({ x, y, item: it })}
-                    readOnly={readOnly}
-                  />
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
+      {/* Touch drag ghost */}
+      {touchDrag && (
+        <div
+          aria-hidden
+          className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-1/2 rounded-full bg-primary px-4 py-2 text-sm font-medium text-primary-foreground shadow-lg"
+          style={{ left: touchDrag.x, top: touchDrag.y - 40 }}
+        >
+          移动 {touchDrag.ids.length} 个项目
+        </div>
+      )}
 
       <FileContextMenu
         state={ctx ? { x: ctx.x, y: ctx.y } : null}

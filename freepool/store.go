@@ -44,6 +44,7 @@ type Folder struct {
 	ID        string `json:"id"`
 	ParentID  string `json:"parent_id"` // "" = root
 	Name      string `json:"name"`
+	Starred   bool   `json:"starred"` // v0.14.0: user-starred folder
 	CreatedAt int64  `json:"created_at"`
 	UpdatedAt int64  `json:"updated_at"`
 }
@@ -62,6 +63,17 @@ type AuditEntry struct {
 	Detail  string `json:"detail,omitempty"`
 	Result  string `json:"result"` // ok | failed
 	Error   string `json:"error,omitempty"`
+}
+
+// AuditFilter narrows ListAudit. All fields are optional; empty
+// means unfiltered. Query is a case-insensitive substring match
+// over action, name (the virtual path), detail and error message.
+// Backend and Result are exact matches; Action is an exact match.
+type AuditFilter struct {
+	Action  string
+	Query   string
+	Backend string
+	Result  string
 }
 
 type Backend struct {
@@ -117,6 +129,7 @@ type FileRow struct {
 	// objects by this key, never by name.
 	ObjKey    string `json:"key"`
 	Status    string `json:"status"`
+	Starred   bool   `json:"starred"` // v0.14.0: user-starred file
 	CreatedAt int64  `json:"created_at"`
 	Version   int    `json:"version"`
 	DeletedAt *int64 `json:"deleted_at,omitempty"`
@@ -229,10 +242,15 @@ type Store interface {
 	TrashCandidates(olderThan int64) ([]TrashEntry, error)
 	RecountUsage() error
 	// AppendAudit writes one audit entry (ID assigned by the
-	// store). ListAudit returns newest first, optionally filtered
-	// by action; limit is clamped by the caller to 1..500.
+	// store). ListAudit returns newest first, filtered by f;
+	// limit is clamped by the caller to 1..500.
 	AppendAudit(e AuditEntry) error
-	ListAudit(limit int, action string) ([]AuditEntry, error)
+	ListAudit(limit int, f AuditFilter) ([]AuditEntry, error)
+	// --- starred flag (v0.14.0) ---
+	// SetFileStarred / SetFolderStarred flip the persistent
+	// starred flag on one row. A missing row returns ErrNotFound.
+	SetFileStarred(id string, starred bool) error
+	SetFolderStarred(id string, starred bool) error
 	// GetSetting reads one settings key. A missing key returns
 	// ErrNotFound; settings are small strings (OAuth client IDs,
 	// encrypted secrets, allowlists, numeric parameters).

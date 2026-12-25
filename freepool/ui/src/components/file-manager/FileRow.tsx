@@ -1,13 +1,22 @@
-// One list row for every file surface. Columns depend on the
-// surface; the name cell, icon badge, checkbox and menu are the
-// same everywhere. Clicking the row opens the item (folder
-// navigates, file downloads); the checkbox toggles selection
-// (Shift-click selects a range — handled by FileList).
+// One list row for every file surface. Columns (desktop):
+// 34px checkbox, name, 36px star, 100px size, 104px backend,
+// 142px time, 70px row-end. Mobile shows only checkbox, name and
+// star — the other columns hide and a compact "size · time" line
+// appears under the name. The name is a single truncated line;
+// the folder's item count sits after the name in muted text, never
+// in the size column (folder sizes are the recursive total from
+// the server, 0 B when empty).
+//
+// Interaction: single-click selects, double-click opens a folder
+// or renames a file (the page decides), F2 renames (handled in
+// FileList). Dragging a row onto a folder or a breadcrumb moves it.
 import { TableCell, TableRow } from "@/components/ui/table";
-import { fmtSize, fmtTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+import { fmtSize, fmtTime, fmtTimeShort } from "@/lib/utils";
 import { FileMenuButton } from "./FileContextMenu";
 import { FileCheckbox } from "./FileCheckbox";
 import { FileTypeIcon, FolderBadge } from "./FileIcon";
+import { StarButton } from "./StarButton";
 import { fileMenuItems, type FileItem, type FileMenuAction, type FileSurface } from "./types";
 
 export function FileRow({
@@ -17,9 +26,16 @@ export function FileRow({
   selected,
   selectionActive,
   onToggleSelect,
-  onOpen,
+  onSelect,
+  onDoubleClick,
   onAction,
+  onToggleStar,
   onContextMenu,
+  onDragStartItem,
+  onDragOverFolder,
+  onDropOnFolder,
+  dropTargetId,
+  onTouchStartItem,
   readOnly,
 }: {
   item: FileItem;
@@ -28,45 +44,63 @@ export function FileRow({
   selected: boolean;
   selectionActive: boolean;
   onToggleSelect: (item: FileItem, e: React.MouseEvent) => void;
-  onOpen: (item: FileItem) => void;
+  onSelect: (item: FileItem) => void;
+  onDoubleClick: (item: FileItem) => void;
   onAction: (item: FileItem, action: FileMenuAction) => void;
+  onToggleStar: (item: FileItem) => void;
   onContextMenu: (item: FileItem, x: number, y: number) => void;
+  onDragStartItem: (item: FileItem, e: React.DragEvent) => void;
+  onDragOverFolder: (id: string) => void;
+  onDropOnFolder: (id: string, e: React.DragEvent) => void;
+  dropTargetId?: string | null;
+  onTouchStartItem: (item: FileItem, e: React.TouchEvent) => void;
   readOnly?: boolean;
 }) {
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
-  const nameCell = (
-    <span className="flex items-center gap-2">
-      {item.kind === "folder" ? (
-        <FolderBadge size="sm" />
-      ) : (
-        <FileTypeIcon name={item.name} contentType={item.contentType} size="sm" />
-      )}
-      <span className="min-w-0">
-        <span className="block truncate font-medium">{item.name}</span>
-        {item.kind === "folder" && item.count !== undefined && (
-          <span className="block text-xs text-muted-foreground">文件夹 · {item.count} 个文件</span>
-        )}
-        {item.sub && (
-          <span className="block truncate text-xs text-muted-foreground" title={item.sub}>
-            {item.sub}
-          </span>
-        )}
-      </span>
-    </span>
-  );
+  const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
+  const timeValue = variant === "trash" ? item.deletedAt : item.createdAt;
   return (
     <TableRow
+      data-item-id={item.id}
       data-state={selected ? "selected" : undefined}
-      className="group"
+      data-drop-folder-id={item.kind === "folder" ? item.id : undefined}
+      draggable={!readOnly && selectable}
+      onDragStart={(e) => onDragStartItem(item, e)}
+      onDragOver={
+        item.kind === "folder"
+          ? (e) => {
+              e.preventDefault();
+              onDragOverFolder(item.id);
+            }
+          : undefined
+      }
+      onDragLeave={
+        item.kind === "folder"
+          ? () => onDragOverFolder("")
+          : undefined
+      }
+      onDrop={
+        item.kind === "folder"
+          ? (e) => {
+              e.preventDefault();
+              onDropOnFolder(item.id, e);
+            }
+          : undefined
+      }
+      onTouchStart={(e) => onTouchStartItem(item, e)}
+      className={cn("group", isDropTarget && "bg-primary/10 outline-2 outline-primary/40")}
+      onClick={() => onSelect(item)}
+      onDoubleClick={() => onDoubleClick(item)}
       onContextMenu={(e) => {
         e.preventDefault();
         onContextMenu(item, e.clientX, e.clientY);
       }}
     >
       {/* The checkbox cell always renders (even for non-selectable
-          rows) so columns stay aligned with the header. */}
-      <TableCell className="w-10">
+          rows) so columns stay aligned with the header, and its
+          space is reserved so selecting never shifts layout. */}
+      <TableCell className="w-[34px] px-1">
         {selectable && (
           <span className={showCheckbox ? undefined : "opacity-0 transition-opacity group-hover:opacity-100"}>
             <FileCheckbox
@@ -77,26 +111,41 @@ export function FileRow({
           </span>
         )}
       </TableCell>
-      <TableCell>
-        {/* Only folders open from the list row; files open from the
-            grid card or the menu's 下载 (as before). */}
-        {item.kind === "folder" ? (
-          <button className="flex w-full items-center gap-2 text-left hover:underline" onClick={() => onOpen(item)}>
-            {nameCell}
-          </button>
-        ) : (
-          nameCell
-        )}
+      <TableCell className="min-w-0">
+        <span className="flex min-w-0 items-center gap-2">
+          {item.kind === "folder" ? (
+            <FolderBadge size="sm" />
+          ) : (
+            <FileTypeIcon name={item.name} contentType={item.contentType} size="sm" />
+          )}
+          <span className="min-w-0">
+            <span className="block truncate font-medium">
+              {item.name}
+              {item.kind === "folder" && item.count !== undefined && (
+                <span className="ml-2 text-xs font-normal text-muted-foreground">{item.count} 个文件</span>
+              )}
+            </span>
+            {/* Mobile narrow view: size · time under the name. */}
+            <span className="block text-xs text-muted-foreground tabular-nums md:hidden">
+              {fmtSize(item.size)} · {timeValue ? fmtTimeShort(timeValue) : ""}
+            </span>
+          </span>
+        </span>
       </TableCell>
-      <TableCell className="tabular-nums">{fmtSize(item.size)}</TableCell>
-      {variant !== "device" && <TableCell>{item.backend}</TableCell>}
-      {variant === "files" && <TableCell>{item.kind === "file" ? (item.status === "completed" ? "已完成" : item.status) : ""}</TableCell>}
-      {variant === "trash" ? (
-        <TableCell>{item.deletedAt ? fmtTime(item.deletedAt) : ""}</TableCell>
-      ) : (
-        <TableCell>{item.createdAt ? fmtTime(item.createdAt) : ""}</TableCell>
-      )}
-      <TableCell>
+      <TableCell className="w-9 px-1">
+        <StarButton
+          starred={item.starred}
+          disabled={readOnly}
+          onToggle={() => onToggleStar(item)}
+          label={item.starred ? `取消星标 ${item.name}` : `加星标 ${item.name}`}
+        />
+      </TableCell>
+      <TableCell className="hidden w-[100px] tabular-nums md:table-cell">{fmtSize(item.size)}</TableCell>
+      <TableCell className="hidden w-[104px] truncate md:table-cell">{item.backend || "—"}</TableCell>
+      <TableCell className="hidden w-[142px] tabular-nums md:table-cell">
+        {timeValue ? fmtTime(timeValue) : ""}
+      </TableCell>
+      <TableCell className="w-[70px]">
         <span onClick={(e) => e.stopPropagation()}>
           <FileMenuButton items={menuItems} onAction={(a) => onAction(item, a)} />
         </span>

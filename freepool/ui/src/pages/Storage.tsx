@@ -1,10 +1,30 @@
+// Storage page (v0.14.0): replaces the old 概览 Dashboard and
+// the old Devices page. Capacity + backends in one place.
+//
+// Top focus line: 可用容量 X GiB, with the sub-line
+// "N 个后端全部在线 · 已用容量 Y GiB / 总容量 Z GiB" (real
+// numbers from the quota API). Per-backend rows show only the
+// name, a type icon (server vs cloud — no "服务器"/"S3" text),
+// the usage bar and the available capacity; address / bucket /
+// region / agent version / file counts live in the detail drawer
+// (connection info collapsed by default). Offline backends show
+// a red 离线 line under the name. The drawer holds the actions:
+// 查看文件 / 检查连接 / Docker 命令 (disk) / 删除.
+//
+// Add-device is a 3-step dialog (type → details → done; S3
+// inline test-connection prefills capacity by provider; the disk
+// done-step shows the Docker command). Delete keeps the three
+// modes' exact semantics. The migration section is one line when
+// empty. API calls are the same as the old Devices page.
 import {
   ArrowRightLeft,
   Check,
+  ChevronDown,
   Cloud,
   Copy,
   FolderOpen,
   HardDrive,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Server,
@@ -14,19 +34,24 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { DeviceFilesView } from "@/pages/DeviceFiles";
+import { CapacityBar } from "@/components/CapacityBar";
 import { RoButton } from "@/components/read-only";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -37,15 +62,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { Skeleton } from "@/components/ui/skeleton";
 import {
   cancelMigration,
   checkBackend,
@@ -66,7 +90,8 @@ import type {
   MigrationJob,
   MigrationState,
 } from "@/lib/types";
-import { fmtSize, fmtTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+import { fmtGiB, fmtSize, fmtTime } from "@/lib/utils";
 
 const PRESET_LABELS: Record<string, string> = { r2: "R2", u3: "U3", oracle: "Oracle" };
 
@@ -107,17 +132,6 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-// Same pattern as the Dashboard quota bar: the red line is the
-// write-stop line; past it the backend goes read-only.
-function UsageBar({ pct, stopPct }: { pct: number; stopPct: number }) {
-  return (
-    <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-primary/15">
-      <div className="h-full bg-primary transition-all" style={{ width: `${Math.min(100, pct)}%` }} />
-      <div className="absolute inset-y-0 w-0.5 bg-destructive" style={{ left: `${stopPct}%` }} />
-    </div>
-  );
-}
-
 // S3 check result (v0.10.0): the check also recomputes used space
 // from a bucket listing — show it next to the reachability result.
 function usedSuffix(r: { used_bytes?: number; object_count?: number; truncated?: boolean }): string {
@@ -127,29 +141,38 @@ function usedSuffix(r: { used_bytes?: number; object_count?: number; truncated?:
   }`;
 }
 
-export function DevicesPage({
+export function StoragePage({
   refreshTick,
   onLoaded,
   readOnly,
   onMigrationUpdate,
   addOpenRequest,
   onAddOpenConsumed,
+  onViewFiles,
 }: {
   refreshTick: number;
   onLoaded: () => void;
   readOnly?: boolean;
   onMigrationUpdate?: () => void;
-  // v0.8.1: set by the Dashboard's 添加设备 button — open the add dialog once, then consume.
   addOpenRequest?: boolean;
   onAddOpenConsumed?: () => void;
+  onViewFiles: (backend: string) => void;
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
   const [stopPct, setStopPct] = useState(85);
+  const [totalUsed, setTotalUsed] = useState(0);
+  const [totalCap, setTotalCap] = useState(0);
+  const [totalFree, setTotalFree] = useState(0);
   const [loading, setLoading] = useState(true);
 
-  // Add dialog
+  // Detail drawer
+  const [detail, setDetail] = useState<BackendInfo | null>(null);
+  const [connOpen, setConnOpen] = useState(false);
+
+  // Add dialog (3 steps)
   const [addOpen, setAddOpen] = useState(false);
+  const [addStep, setAddStep] = useState<1 | 2 | 3>(1);
   const [addKind, setAddKind] = useState<"disk" | "s3">("disk");
   const [addName, setAddName] = useState("");
   const [addEndpoint, setAddEndpoint] = useState("");
@@ -162,16 +185,9 @@ export function DevicesPage({
   const [addError, setAddError] = useState("");
   const [addResult, setAddResult] = useState<CreateBackendResponse | null>(null);
   const [addCheckResult, setAddCheckResult] = useState<string>("");
-  // S3 connectivity pre-check (v0.10.0): tests the form values
-  // before saving; a matched capacity preset prefills the capacity
-  // field (only when it is still empty — the user can change it).
   const [testBusy, setTestBusy] = useState(false);
   const [testResult, setTestResult] = useState<BackendTestResult | null>(null);
   const [testNote, setTestNote] = useState("");
-
-  // Per-device file browser (v0.10.0): which backend's files are
-  // shown; null = the backend list.
-  const [selectedBackend, setSelectedBackend] = useState<BackendInfo | null>(null);
 
   // Docker command dialog (secret-bearing: fetched on demand, never stored)
   const [dockerTarget, setDockerTarget] = useState<string | null>(null);
@@ -211,6 +227,9 @@ export function DevicesPage({
     try {
       const [q] = await Promise.all([fetchQuota(), loadBackends(), loadJobs()]);
       setStopPct(Math.round((q.write_stop_fraction ?? 0.85) * 100));
+      setTotalCap((q.backends || []).reduce((s, b) => s + b.capacity_bytes, 0));
+      setTotalUsed((q.backends || []).reduce((s, b) => s + b.used_bytes, 0));
+      setTotalFree((q.backends || []).reduce((s, b) => s + b.effective_free_bytes, 0));
       onLoaded();
     } catch (e) {
       toast.error(`加载失败：${(e as Error).message}`);
@@ -269,6 +288,7 @@ export function DevicesPage({
   };
 
   const resetAddForm = () => {
+    setAddStep(1);
     setAddKind("disk");
     setAddName("");
     setAddEndpoint("");
@@ -285,9 +305,8 @@ export function DevicesPage({
     setTestBusy(false);
   };
 
-  // v0.8.1: the Dashboard's 添加设备 button navigates here with a
-  // request to open the add dialog. Open it once, then consume the
-  // request so later visits to this page do not reopen it.
+  // The ⌘K palette's 添加设备 action navigates here with a request
+  // to open the add dialog. Open it once, then consume.
   useEffect(() => {
     if (!addOpenRequest) return;
     resetAddForm();
@@ -392,6 +411,7 @@ export function DevicesPage({
           : {}),
       });
       setAddResult(r);
+      setAddStep(3);
       void loadBackends();
     } catch (e) {
       // 409 duplicate name, 502 S3 probe failure, 400 validation —
@@ -476,6 +496,7 @@ export function DevicesPage({
         await deleteBackend(deleteTarget.name);
         toast.success(`已删除后端 ${deleteTarget.name}`);
         setDeleteTarget(null);
+        setDetail(null);
         void loadBackends();
       } else if (deleteMode === "migrate") {
         const r = await deleteBackend(deleteTarget.name, {
@@ -486,6 +507,7 @@ export function DevicesPage({
         });
         toast.success("迁移已开始；文件迁完并对账通过后，该后端会自动删除");
         setDeleteTarget(null);
+        setDetail(null);
         if (r.job_id) {
           setActiveJobId(r.job_id);
           setActiveJob(null);
@@ -528,44 +550,51 @@ export function DevicesPage({
     (deleteMode === "migrate" && migrateMode === "fixed" && !migrateDest) ||
     (deleteMode === "force" && forceName.trim() !== deleteTarget?.name);
 
+  const onlineCount = backends.filter((b) => b.is_up).length;
+
+  const openDetail = (b: BackendInfo) => {
+    setDetail(b);
+    setConnOpen(false);
+  };
+
   return (
     <div className="flex flex-col gap-6">
-      {/* Header actions */}
-      <div className="flex flex-wrap items-center gap-2">
-        <RoButton readOnly={readOnly}>
-          <Button
-            disabled={readOnly}
-            onClick={() => {
-              resetAddForm();
-              setAddOpen(true);
-            }}
-          >
-            <Plus className="size-4" />
-            添加设备
+      {/* Focus line */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-2xl font-semibold tracking-tight tabular-nums sm:text-[28px]">
+            可用容量 {loading ? "…" : fmtGiB(totalFree)}
+          </p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {loading
+              ? "加载中…"
+              : `${backends.length} 个后端${onlineCount === backends.length ? "全部在线" : `，${onlineCount} 个在线`} · 已用容量 ${fmtGiB(totalUsed)} / 总容量 ${fmtGiB(totalCap)}`}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <RoButton readOnly={readOnly}>
+            <Button
+              disabled={readOnly}
+              onClick={() => {
+                resetAddForm();
+                setAddOpen(true);
+              }}
+            >
+              <Plus className="size-4" />
+              添加设备
+            </Button>
+          </RoButton>
+          <Button variant="outline" onClick={() => void load()}>
+            <RefreshCw className="size-4" />
+            刷新
           </Button>
-        </RoButton>
-        <Button variant="outline" onClick={() => void load()}>
-          <RefreshCw className="size-4" />
-          刷新
-        </Button>
+        </div>
       </div>
 
-      {selectedBackend ? (
-        <DeviceFilesView
-          backend={selectedBackend}
-          readOnly={readOnly}
-          onBack={() => setSelectedBackend(null)}
-          onFilesChanged={() => void loadBackends()}
-        />
-      ) : (
-        <>
       {/* Backend list */}
       <Card>
         <CardHeader>
           <CardTitle>后端</CardTitle>
-          <CardDescription>
-            {stopPct}% 停写线。文件整份存放，不切分。
-          </CardDescription>
         </CardHeader>
         <CardContent>
           {loading ? (
@@ -595,218 +624,315 @@ export function DevicesPage({
               </RoButton>
             </div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>设备</TableHead>
-                  <TableHead className="w-64">容量</TableHead>
-                  <TableHead>文件</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {backends.map((b) => {
-                  const pct = b.capacity_bytes
-                    ? Math.min(100, (b.used_bytes / b.capacity_bytes) * 100)
-                    : 0;
-                  const KindIcon = b.kind === "disk" ? Server : Cloud;
-                  return (
-                    <TableRow key={b.name}>
-                      <TableCell>
-                        <button
-                          className="flex items-center gap-2 font-medium hover:underline"
-                          onClick={() => setSelectedBackend(b)}
-                          title="查看该设备的文件"
-                        >
-                          <span
-                            className={`flex size-7 shrink-0 items-center justify-center rounded-md ${
-                              b.kind === "disk"
-                                ? "bg-primary/10 text-primary"
-                                : "bg-teal-500/10 text-teal-600 dark:text-teal-400"
-                            }`}
-                          >
-                            <KindIcon className="size-4" />
-                          </span>
-                          {b.name}
-                          <Badge variant="outline">{b.kind === "disk" ? "服务器" : "S3"}</Badge>
-                        </button>
-                        <span className="mt-0.5 block text-xs text-muted-foreground">
-                          {b.endpoint}
-                          {b.kind === "s3" ? ` · 桶 ${b.bucket} · ${b.region}` : ""}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        {b.capacity_bytes ? (
-                          <div className="flex flex-col gap-1.5">
-                            <UsageBar pct={pct} stopPct={stopPct} />
-                            <span className="text-xs text-muted-foreground">
-                              已用 {fmtSize(b.used_bytes)} / {fmtSize(b.capacity_bytes)} · 剩余{" "}
-                              {fmtSize(b.effective_free_bytes)}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">
-                            容量未设置，首次检查连接时自动检测
-                          </span>
+            <div className="flex flex-col">
+              {backends.map((b) => {
+                const pct = b.capacity_bytes
+                  ? Math.min(100, (b.used_bytes / b.capacity_bytes) * 100)
+                  : 0;
+                const overLimit = !b.write_allowed || pct >= stopPct;
+                const KindIcon = b.kind === "disk" ? Server : Cloud;
+                return (
+                  <div
+                    key={b.name}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openDetail(b)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") openDetail(b);
+                    }}
+                    className="flex cursor-pointer items-center gap-4 border-b px-2 py-4 transition-colors last:border-b-0 hover:bg-accent/40"
+                  >
+                    <span
+                      className={cn(
+                        "flex size-9 shrink-0 items-center justify-center rounded-lg",
+                        b.kind === "disk"
+                          ? "bg-primary/10 text-primary"
+                          : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
+                      )}
+                    >
+                      <KindIcon className="size-4.5" />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-1.5">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className="truncate font-medium tracking-tight">{b.name}</span>
+                        {overLimit && (
+                          <Badge variant="destructive">只读</Badge>
                         )}
-                      </TableCell>
-                      <TableCell className="text-sm">
-                        {b.live_files} 个文件
-                        <span className="block text-xs text-muted-foreground">
-                          回收站 {b.trash_files} · 待上传 {b.intents}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <span className="flex items-center gap-1.5 text-sm">
-                          <span
-                            className={`size-2 shrink-0 rounded-full ${b.is_up ? "bg-emerald-500" : "bg-destructive"}`}
-                          />
-                          {b.is_up ? "在线" : "离线"}
-                        </span>
-                        <span className="text-xs text-muted-foreground">{b.version || "—"}</span>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap justify-end gap-1">
-                          <Button variant="outline" size="sm" onClick={() => setSelectedBackend(b)}>
-                            <FolderOpen className="size-3.5" />
-                            文件
+                      </span>
+                      {!b.is_up && (
+                        <span className="text-xs font-medium text-destructive">离线</span>
+                      )}
+                      <CapacityBar pct={pct} className="max-w-md" />
+                    </span>
+                    <span className="shrink-0 text-right text-sm tabular-nums">
+                      <span className="block text-muted-foreground">可用容量</span>
+                      <span className="block font-medium">
+                        {b.capacity_bytes ? fmtSize(b.effective_free_bytes) : "—"}
+                      </span>
+                    </span>
+                    <span onClick={(e) => e.stopPropagation()}>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button variant="ghost" size="icon" className="size-8" aria-label={`${b.name} 的操作`}>
+                            <MoreHorizontal className="size-4" />
                           </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={checkBusy === b.name}
-                            onClick={() => void doCheck(b)}
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem
+                            onClick={() => onViewFiles(b.name)}
                           >
+                            <FolderOpen className="size-4" />
+                            查看文件
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void doCheck(b)} disabled={checkBusy === b.name}>
+                            <RefreshCw className="size-4" />
                             {checkBusy === b.name ? "检查中…" : "检查连接"}
-                          </Button>
+                          </DropdownMenuItem>
                           {b.kind === "disk" && (
-                            <Button variant="outline" size="sm" onClick={() => void openDockerCommand(b.name)}>
-                              <Terminal className="size-3.5" />
+                            <DropdownMenuItem onClick={() => void openDockerCommand(b.name)}>
+                              <Terminal className="size-4" />
                               Docker 命令
-                            </Button>
+                            </DropdownMenuItem>
                           )}
-                          <RoButton readOnly={readOnly}>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={readOnly}
-                              onClick={() => openDelete(b)}
-                            >
-                              <Trash2 className="size-3.5" />
-                              删除
-                            </Button>
-                          </RoButton>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => openDelete(b)}
+                            disabled={readOnly}
+                          >
+                            <Trash2 className="size-4" />
+                            删除
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </CardContent>
       </Card>
 
-      {/* Migrations */}
-      <Card>
-        <CardHeader>
-          <CardTitle>迁移任务</CardTitle>
-          <CardDescription>
-            迁移进行时全站只读，上传和删除暂停。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          {activeJob ? (
-            <div className="flex flex-col gap-3 rounded-lg border p-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <ArrowRightLeft className="size-4 text-muted-foreground" />
-                <span className="font-medium">
-                  {activeJob.source} → {activeJob.destination || activeJob.destinations.join("、") || "自动选择"}
-                </span>
-                <Badge variant={STATE_META[activeJob.state].variant}>{STATE_META[activeJob.state].label}</Badge>
-                <span className="text-xs text-muted-foreground">
-                  {activeJob.mode === "auto" ? "自动选择目标" : "固定目标"}
-                  {activeJob.delete_after ? " · 完成后删除源后端" : ""}
-                </span>
-                <span className="ml-auto text-xs text-muted-foreground">{fmtTime(activeJob.started_at)}</span>
-              </div>
-              <Progress
-                value={activeJob.total_bytes ? (activeJob.done_bytes / activeJob.total_bytes) * 100 : 0}
-              />
-              <div className="flex flex-wrap justify-between gap-2 text-sm">
-                <span>
-                  {activeJob.done_files} / {activeJob.total_files} 个文件 ·{" "}
-                  {fmtSize(activeJob.done_bytes)} / {fmtSize(activeJob.total_bytes)}
-                </span>
-                {activeJob.current_file && (
-                  <span className="text-muted-foreground">
-                    正在搬 {activeJob.current_file}（{fmtSize(activeJob.current_bytes)} /{" "}
-                    {fmtSize(activeJob.current_total)}）
+      {/* Migrations: one line when empty. */}
+      {jobs.length === 0 ? (
+        <p className="text-sm text-muted-foreground">还没有迁移任务。</p>
+      ) : (
+        <Card>
+          <CardHeader>
+            <CardTitle>迁移任务</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            {activeJob ? (
+              <div className="flex flex-col gap-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ArrowRightLeft className="size-4 text-muted-foreground" />
+                  <span className="font-medium">
+                    {activeJob.source} → {activeJob.destination || activeJob.destinations.join("、") || "自动选择"}
                   </span>
+                  <Badge variant={STATE_META[activeJob.state].variant}>{STATE_META[activeJob.state].label}</Badge>
+                  <span className="text-xs text-muted-foreground">
+                    {activeJob.mode === "auto" ? "自动选择目标" : "固定目标"}
+                    {activeJob.delete_after ? " · 完成后删除源后端" : ""}
+                  </span>
+                  <span className="ml-auto text-xs text-muted-foreground">{fmtTime(activeJob.started_at)}</span>
+                </div>
+                <Progress
+                  value={activeJob.total_bytes ? (activeJob.done_bytes / activeJob.total_bytes) * 100 : 0}
+                />
+                <div className="flex flex-wrap justify-between gap-2 text-sm">
+                  <span>
+                    {activeJob.done_files} / {activeJob.total_files} 个文件 ·{" "}
+                    {fmtSize(activeJob.done_bytes)} / {fmtSize(activeJob.total_bytes)}
+                  </span>
+                  {activeJob.current_file && (
+                    <span className="text-muted-foreground">
+                      正在迁移 {activeJob.current_file}（{fmtSize(activeJob.current_bytes)} /{" "}
+                      {fmtSize(activeJob.current_total)}）
+                    </span>
+                  )}
+                </div>
+                {activeJob.note && <p className="text-sm text-muted-foreground">{activeJob.note}</p>}
+                {(activeJob.errors?.length || 0) > 0 && (
+                  <div className="flex flex-col gap-1">
+                    <p className="text-sm font-medium text-destructive">错误（{activeJob.errors!.length}）</p>
+                    {activeJob.errors!.map((e, i) => (
+                      <p key={i} className="text-xs text-muted-foreground">
+                        {e}
+                      </p>
+                    ))}
+                  </div>
+                )}
+                {(activeJob.orphans?.length || 0) > 0 && (
+                  <p className="text-sm text-muted-foreground">
+                    孤儿文件 {activeJob.orphans!.length} 个：源端已删、目标端未到的记录，已保留在审计里。
+                  </p>
+                )}
+                {(activeJob.unplaceable?.length || 0) > 0 && (
+                  <p className="text-sm text-muted-foreground">
+                    无法安置 {activeJob.unplaceable!.length} 个：没有后端放得下，仍留在源后端。
+                  </p>
+                )}
+                {isActiveJob(activeJob) && (
+                  <div>
+                    <Button variant="outline" size="sm" onClick={() => void doCancelJob(activeJob)}>
+                      取消迁移
+                    </Button>
+                  </div>
                 )}
               </div>
-              {activeJob.note && <p className="text-sm text-muted-foreground">{activeJob.note}</p>}
-              {(activeJob.errors?.length || 0) > 0 && (
-                <div className="flex flex-col gap-1">
-                  <p className="text-sm font-medium text-destructive">错误（{activeJob.errors!.length}）</p>
-                  {activeJob.errors!.map((e, i) => (
-                    <p key={i} className="text-xs text-muted-foreground">
-                      {e}
-                    </p>
-                  ))}
-                </div>
-              )}
-              {(activeJob.orphans?.length || 0) > 0 && (
-                <p className="text-sm text-muted-foreground">
-                  孤儿文件 {activeJob.orphans!.length} 个：源端已删、目标端未到的记录，已保留在审计里。
-                </p>
-              )}
-              {(activeJob.unplaceable?.length || 0) > 0 && (
-                <p className="text-sm text-muted-foreground">
-                  无法安置 {activeJob.unplaceable!.length} 个：没有后端放得下，仍留在源后端。
-                </p>
-              )}
-              {isActiveJob(activeJob) && (
-                <div>
-                  <Button variant="outline" size="sm" onClick={() => void doCancelJob(activeJob)}>
-                    取消迁移
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">还没有迁移任务。</p>
-          )}
-          {jobs.length > 1 && (
-            <div className="flex flex-col gap-1">
-              <p className="text-xs font-medium text-muted-foreground">最近任务</p>
-              {jobs.map((j) => (
-                <button
-                  key={j.id}
-                  onClick={() => selectJob(j.id)}
-                  className={`flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent ${
-                    j.id === activeJobId ? "bg-accent" : ""
-                  }`}
-                >
-                  <Badge variant={STATE_META[j.state].variant}>{STATE_META[j.state].label}</Badge>
-                  <span className="font-medium">{j.source}</span>
-                  <span className="text-muted-foreground">→</span>
-                  <span>{j.destination || j.destinations.join("、") || "自动"}</span>
-                  <span className="text-muted-foreground">
-                    {j.done_files}/{j.total_files} 个文件
-                  </span>
-                  <span className="ml-auto text-xs text-muted-foreground">{fmtTime(j.started_at)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-        </>
+            ) : (
+              <p className="text-sm text-muted-foreground">还没有迁移任务。</p>
+            )}
+            {jobs.length > 1 && (
+              <div className="flex flex-col gap-1">
+                <p className="text-xs font-medium text-muted-foreground">最近任务</p>
+                {jobs.map((j) => (
+                  <button
+                    key={j.id}
+                    onClick={() => selectJob(j.id)}
+                    className={cn(
+                      "flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent",
+                      j.id === activeJobId ? "bg-accent" : "",
+                    )}
+                  >
+                    <Badge variant={STATE_META[j.state].variant}>{STATE_META[j.state].label}</Badge>
+                    <span className="font-medium">{j.source}</span>
+                    <span className="text-muted-foreground">→</span>
+                    <span>{j.destination || j.destinations.join("、") || "自动"}</span>
+                    <span className="text-muted-foreground">
+                      {j.done_files}/{j.total_files} 个文件
+                    </span>
+                    <span className="ml-auto text-xs text-muted-foreground">{fmtTime(j.started_at)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
       )}
 
-      {/* Add backend dialog */}
+      {/* Detail drawer */}
+      <Sheet
+        open={detail !== null}
+        onOpenChange={(o) => {
+          if (!o) setDetail(null);
+        }}
+      >
+        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-md">
+          {detail && (
+            <>
+              <SheetHeader>
+                <SheetTitle className="flex items-center gap-2">
+                  {detail.kind === "disk" ? <Server className="size-5 text-primary" /> : <Cloud className="size-5 text-teal-600 dark:text-teal-400" />}
+                  {detail.name}
+                </SheetTitle>
+                <SheetDescription>
+                  {detail.is_up ? "在线" : "离线"}
+                  {!detail.write_allowed && " · 只读：已达到写入上限"}
+                </SheetDescription>
+              </SheetHeader>
+              <div className="flex flex-col gap-5 px-4 pb-6">
+                {/* Connection info (collapsed by default) */}
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConnOpen((o) => !o)}
+                    className="flex items-center justify-between text-sm font-medium"
+                    aria-expanded={connOpen}
+                  >
+                    连接信息
+                    <ChevronDown className={cn("size-4 transition-transform", connOpen && "rotate-180")} />
+                  </button>
+                  {connOpen && (
+                    <dl className="flex flex-col gap-1.5 rounded-lg border p-3 text-sm">
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-muted-foreground">地址</dt>
+                        <dd className="min-w-0 truncate font-mono text-xs">{detail.endpoint}</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-muted-foreground">桶</dt>
+                        <dd className="font-mono text-xs">{detail.bucket}</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-muted-foreground">区域</dt>
+                        <dd className="font-mono text-xs">{detail.region}</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-muted-foreground">版本</dt>
+                        <dd>{detail.version || "—"}</dd>
+                      </div>
+                    </dl>
+                  )}
+                </div>
+                {/* Capacity */}
+                <div className="flex flex-col gap-2">
+                  <p className="text-sm font-medium">容量</p>
+                  <CapacityBar
+                    pct={detail.capacity_bytes ? Math.min(100, (detail.used_bytes / detail.capacity_bytes) * 100) : 0}
+                  />
+                  <p className="flex flex-wrap justify-between gap-2 text-sm tabular-nums">
+                    <span>
+                      已用 {fmtSize(detail.used_bytes)} / 总容量 {fmtSize(detail.capacity_bytes)}
+                    </span>
+                    <span className="text-muted-foreground">可用容量 {fmtSize(detail.effective_free_bytes)}</span>
+                  </p>
+                  {detail.reserved_bytes > 0 && (
+                    <p className="text-xs text-muted-foreground">已预留 {fmtSize(detail.reserved_bytes)}</p>
+                  )}
+                </div>
+                {/* File counts */}
+                <div className="flex flex-col gap-2">
+                  <p className="text-sm font-medium">文件</p>
+                  <p className="text-sm tabular-nums">
+                    {detail.live_files} 个文件
+                    <span className="text-muted-foreground">
+                      {" "}
+                      · 回收站 {detail.trash_files} · 待上传 {detail.intents}
+                    </span>
+                  </p>
+                </div>
+                {/* Actions */}
+                <div className="flex flex-col gap-2">
+                  <Button
+                    onClick={() => {
+                      setDetail(null);
+                      onViewFiles(detail.name);
+                    }}
+                  >
+                    <FolderOpen className="size-4" />
+                    查看文件
+                  </Button>
+                  <Button
+                    variant="outline"
+                    disabled={checkBusy === detail.name}
+                    onClick={() => void doCheck(detail)}
+                  >
+                    {checkBusy === detail.name ? "检查中…" : "检查连接"}
+                  </Button>
+                  {detail.kind === "disk" && (
+                    <Button variant="outline" onClick={() => void openDockerCommand(detail.name)}>
+                      <Terminal className="size-4" />
+                      Docker 命令
+                    </Button>
+                  )}
+                  <RoButton readOnly={readOnly}>
+                    <Button
+                      variant="destructive"
+                      disabled={readOnly}
+                      onClick={() => openDelete(detail)}
+                    >
+                      <Trash2 className="size-4" />
+                      删除
+                    </Button>
+                  </RoButton>
+                </div>
+              </div>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      {/* Add backend dialog (3 steps) */}
       <Dialog
         open={addOpen}
         onOpenChange={(o) => {
@@ -816,63 +942,49 @@ export function DevicesPage({
       >
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>添加设备</DialogTitle>
-            <DialogDescription>
-              添加一个存储后端。
-            </DialogDescription>
+            <DialogTitle>
+              添加设备
+              <span className="ml-2 text-sm font-normal text-muted-foreground">
+                {addStep === 1 ? "选择类型" : addStep === 2 ? "填写信息" : "完成"}
+              </span>
+            </DialogTitle>
           </DialogHeader>
-          {addResult ? (
-            <div className="flex flex-col gap-3">
-              <p className="text-sm">
-                已添加后端 <span className="font-medium">{addResult.backend.name}</span>
-                {addResult.reachable ? "，节点已在线。" : "。"}
-              </p>
-              {addResult.note && <p className="text-sm text-muted-foreground">{addResult.note}</p>}
-              {addResult.docker_command && (
-                <div className="flex flex-col gap-2">
-                  <Label>在新服务器上运行（包含该节点的密钥，不要外发；可随时在设备页重新获取）</Label>
-                  <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-relaxed whitespace-pre-wrap break-all">
-                    {addResult.docker_command}
-                  </pre>
-                  <div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void copyText(addResult.docker_command!)}
-                    >
-                      <Copy className="size-3.5" />
-                      复制命令
-                    </Button>
-                  </div>
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
-                  检查连接
-                </Button>
-                {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
-              </div>
+          {addStep === 1 && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddKind("disk");
+                  setAddStep(2);
+                }}
+                className={cn(
+                  "flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/50",
+                  addKind === "disk" && "border-primary/50",
+                )}
+              >
+                <Server className="size-6 text-primary" />
+                <span className="font-medium">服务器</span>
+                <span className="text-sm text-muted-foreground">pool-agent 节点，磁盘直连</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddKind("s3");
+                  setAddStep(2);
+                }}
+                className={cn(
+                  "flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/50",
+                  addKind === "s3" && "border-primary/50",
+                )}
+              >
+                <Cloud className="size-6 text-teal-600 dark:text-teal-400" />
+                <span className="font-medium">S3 兼容对象存储</span>
+                <span className="text-sm text-muted-foreground">R2、U3、Oracle 等 S3 桶</span>
+              </button>
             </div>
-          ) : (
+          )}
+          {addStep === 2 && (
             <div className="flex flex-col gap-4">
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="add-kind">类型</Label>
-                <Select
-                  value={addKind}
-                  onValueChange={(v) => {
-                    setAddKind(v as "disk" | "s3");
-                    setAddError("");
-                  }}
-                >
-                  <SelectTrigger id="add-kind">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="disk">服务器（pool-agent 节点）</SelectItem>
-                    <SelectItem value="s3">S3 兼容对象存储</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
               <div className="flex flex-col gap-2">
                 <Label htmlFor="add-name">名称</Label>
                 <Input
@@ -950,11 +1062,6 @@ export function DevicesPage({
                   onChange={(e) => setAddCapacityGiB(e.target.value)}
                   placeholder={addKind === "disk" ? "留空 = 整块磁盘" : "必填，强制执行的配额"}
                 />
-                <p className="text-xs text-muted-foreground">
-                  {addKind === "disk"
-                    ? "留空为整块磁盘；首次检查连接时按节点磁盘同步。"
-                    : "容量为配额；测试连接后按服务商免费额度预填，可修改。"}
-                </p>
               </div>
               {addKind === "s3" && testResult && (
                 <p className={testResult.reachable ? "text-sm text-muted-foreground" : "text-sm text-destructive"}>
@@ -968,24 +1075,68 @@ export function DevicesPage({
               {addError && <p className="text-sm text-destructive">{addError}</p>}
             </div>
           )}
+          {addStep === 3 && addResult && (
+            <div className="flex flex-col gap-3">
+              <p className="text-sm">
+                已添加后端 <span className="font-medium">{addResult.backend.name}</span>
+                {addResult.reachable ? "，节点已在线。" : "。"}
+              </p>
+              {addResult.note && <p className="text-sm text-muted-foreground">{addResult.note}</p>}
+              {addResult.docker_command && (
+                <div className="flex flex-col gap-2">
+                  <Label>在新服务器上运行（包含该节点的密钥，不要外发；可随时在存储页重新获取）</Label>
+                  <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-relaxed whitespace-pre-wrap break-all">
+                    {addResult.docker_command}
+                  </pre>
+                  <div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void copyText(addResult.docker_command!)}
+                    >
+                      <Copy className="size-3.5" />
+                      复制命令
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
+                  检查连接
+                </Button>
+                {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
+              </div>
+            </div>
+          )}
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setAddOpen(false);
-                resetAddForm();
-              }}
-            >
-              {addResult ? "完成" : "取消"}
-            </Button>
-            {!addResult && addKind === "s3" && (
-              <Button variant="outline" onClick={() => void doTest()} disabled={testBusy}>
-                {testBusy ? "测试中…" : "测试连接"}
+            {addStep === 1 && (
+              <Button variant="outline" onClick={() => setAddOpen(false)}>
+                取消
               </Button>
             )}
-            {!addResult && (
-              <Button onClick={() => void doAdd()} disabled={addSaving}>
-                {addSaving ? "保存中…" : "保存"}
+            {addStep === 2 && (
+              <>
+                <Button variant="outline" onClick={() => setAddStep(1)}>
+                  上一步
+                </Button>
+                {addKind === "s3" && (
+                  <Button variant="outline" onClick={() => void doTest()} disabled={testBusy}>
+                    {testBusy ? "测试中…" : "测试连接"}
+                  </Button>
+                )}
+                <Button onClick={() => void doAdd()} disabled={addSaving}>
+                  {addSaving ? "保存中…" : "保存"}
+                </Button>
+              </>
+            )}
+            {addStep === 3 && (
+              <Button
+                onClick={() => {
+                  setAddOpen(false);
+                  resetAddForm();
+                }}
+              >
+                完成
               </Button>
             )}
           </DialogFooter>
@@ -997,9 +1148,6 @@ export function DevicesPage({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Docker 命令：{dockerTarget}</DialogTitle>
-            <DialogDescription>
-              在这台服务器上运行，启动 pool-agent 节点。命令里包含该节点的密钥，不要外发；需要时可随时重新获取。
-            </DialogDescription>
           </DialogHeader>
           {dockerLoading ? (
             <Skeleton className="h-24 w-full" />
@@ -1033,7 +1181,6 @@ export function DevicesPage({
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>删除后端「{deleteTarget?.name}」</DialogTitle>
-            <DialogDescription>选择一种删除方式。</DialogDescription>
           </DialogHeader>
           {deleteResult ? (
             <div className="flex flex-col gap-3">
@@ -1103,7 +1250,7 @@ export function DevicesPage({
                   迁移后删除
                 </span>
                 <span className="pl-6 text-sm text-muted-foreground">
-                  先把文件整份搬到别的后端，搬完并对账通过后才删除本后端；迁移失败时本后端保留不动。
+                  先把文件完整迁移到别的后端，迁移完成并对账通过后才删除本后端；迁移失败时本后端保留不动。
                 </span>
                 {deleteMode === "migrate" && (
                   <span className="flex flex-col gap-2 pl-6">

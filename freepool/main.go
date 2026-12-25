@@ -228,6 +228,9 @@ func main() {
 	mux.HandleFunc("/", handleUI)
 	mux.HandleFunc("/api/health", handleHealth)
 	mux.HandleFunc("/api/auth-config", handleAuthConfig)
+	mux.HandleFunc("/api/auth/login", handleAuthLogin)
+	mux.HandleFunc("/api/auth/change-username", handleAuthChangeUsername)
+	mux.HandleFunc("/api/auth/change-password", handleAuthChangePassword)
 	mux.HandleFunc("/api/csrf", handleCSRF)
 	mux.HandleFunc("/api/settings", handleSettings)
 	mux.HandleFunc("/api/logout", handleLogout)
@@ -276,6 +279,9 @@ func main() {
 	mux.HandleFunc(davPrefix+"/", handleDav)
 	// Sweep orphaned WebDAV staging files from interrupted uploads.
 	sweepDavStaging()
+	// Sweep expired password sessions (v0.14.0); the API token and
+	// OAuth cookies are unaffected by restarts either way.
+	startPasswordSessionJanitor()
 	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v, github_oauth=%v, google_oauth=%v, webdav=%v)\n",
 		host, port, len(backends), getSettings().VerifyOnComplete, getSettings().GitHubEnabled, getSettings().GoogleEnabled, st.DavEnabled)
 	log.Fatal(http.ListenAndServe(host+":"+port, mux))

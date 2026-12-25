@@ -23,3 +23,17 @@ export function fmtTime(ts: number | null | undefined): string {
   const p = (x: number) => String(x).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
+
+// Compact mobile time: "12-25 17:51" (no year).
+export function fmtTimeShort(ts: number | null | undefined): string {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// GiB with one decimal, for the Storage focus line ("可用容量 X GiB").
+export function fmtGiB(n: number | null | undefined): string {
+  if (n == null) return "-";
+  return `${(n / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+}

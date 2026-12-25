@@ -1,7 +1,9 @@
-// Trash page (v0.13.0): thin — state + API calls only. Rendering
-// goes through the shared file-manager set: FileToolbar (with the
-// 清空回收站 action), FileBreadcrumbs, FileList (variant trash:
-// restore / purge menu, bulk restore / purge) and FileDialogs.
+// Trash page (v0.14.0): thin — state + API calls only.
+// Rendering goes through the shared file-manager set: FileToolbar
+// (with the 清空回收站 action), FileBreadcrumbs, FileList
+// (variant trash: restore / purge / star menu, bulk restore /
+// purge, list + grid) and FileDialogs. Trash has a backend column
+// and star support like every other surface.
 import { Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -20,7 +22,7 @@ import {
   type FileItem,
   type FileMenuAction,
 } from "@/components/file-manager";
-import { fetchFolder, fetchSettings, purgeAll, purgeFile, restoreFile } from "@/lib/api";
+import { fetchFolder, purgeAll, purgeFile, restoreFile, starItem } from "@/lib/api";
 import type { FolderView } from "@/lib/types";
 
 export function TrashPage({
@@ -35,7 +37,13 @@ export function TrashPage({
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [retentionDays, setRetentionDays] = useState(7);
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    try {
+      return localStorage.getItem("freepool-files-view") === "grid" ? "grid" : "list";
+    } catch {
+      return "list";
+    }
+  });
   const [purgeTarget, setPurgeTarget] = useState<{ id: string; name: string } | null>(null);
   const [bulkPurgeTargets, setBulkPurgeTargets] = useState<FileItem[] | null>(null);
   const [purgeAllOpen, setPurgeAllOpen] = useState(false);
@@ -43,9 +51,8 @@ export function TrashPage({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [v, s] = await Promise.all([fetchFolder(folderId, true), fetchSettings()]);
+      const v = await fetchFolder(folderId, true);
       setView(v);
-      setRetentionDays(s.trash_retention_days);
       onLoaded();
     } catch (e) {
       toast.error(`加载失败：${(e as Error).message}`);
@@ -57,6 +64,15 @@ export function TrashPage({
   useEffect(() => {
     void load();
   }, [load, refreshTick]);
+
+  const setViewModePersist = (m: "list" | "grid") => {
+    setViewMode(m);
+    try {
+      localStorage.setItem("freepool-files-view", m);
+    } catch {
+      // Storage unavailable — view mode just doesn't persist.
+    }
+  };
 
   const breadcrumb = view?.breadcrumb || [{ id: "", name: "根目录" }];
   const items: FileItem[] = useMemo(() => {
@@ -125,6 +141,15 @@ export function TrashPage({
     }
   };
 
+  const doStar = async (item: FileItem) => {
+    try {
+      await starItem(item.kind, item.id, !item.starred);
+      void load();
+    } catch (e) {
+      toast.error(`星标失败：${(e as Error).message}`);
+    }
+  };
+
   const handleOpen = (item: FileItem) => {
     if (item.kind === "folder") setFolderId(item.id);
   };
@@ -139,6 +164,9 @@ export function TrashPage({
         break;
       case "purge":
         setPurgeTarget({ id: item.id, name: item.name });
+        break;
+      case "star":
+        void doStar(item);
         break;
       default:
         break;
@@ -162,6 +190,8 @@ export function TrashPage({
             </Button>
           </RoButton>
         }
+        viewMode={viewMode}
+        onViewModeChange={setViewModePersist}
         hint="彻底删除会删掉远端文件，无法恢复。"
       />
 
@@ -170,24 +200,24 @@ export function TrashPage({
       <FileList
         items={items}
         variant="trash"
-        viewMode="list"
+        viewMode={viewMode}
         loading={loading}
         empty={
           <EmptyState
             icon={Trash2}
             title="回收站是空的"
-            description={`删除的文件会在这里保留 ${retentionDays} 天，期间可以恢复。`}
+            description="已删除的文件可以在这里恢复或彻底删除。"
           />
         }
         readOnly={readOnly}
-        onOpen={handleOpen}
+        onDoubleClick={handleOpen}
         onAction={handleAction}
+        onToggleStar={doStar}
         onBulkAction={handleBulkAction}
+        onMoveItems={() => {
+          toast.error("回收站内不能移动。");
+        }}
       />
-
-      <p className="text-sm text-muted-foreground">
-        回收站文件保留 {retentionDays} 天，到期后自动彻底删除。
-      </p>
 
       <ConfirmDialog
         open={purgeTarget !== null}

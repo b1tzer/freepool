@@ -537,7 +537,7 @@ func TestSettingsAPIAuditEntry(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save: %d", rec.Code)
 	}
-	entries, err := s.ListAudit(10, "settings")
+	entries, err := s.ListAudit(10, AuditFilter{Action: "settings"})
 	if err != nil {
 		t.Fatalf("ListAudit: %v", err)
 	}

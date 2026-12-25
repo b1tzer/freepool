@@ -303,7 +303,7 @@ func TestBackendDeleteForceAndCounts(t *testing.T) {
 	if f, err := s.GetFile("d-f4"); err != nil || f.Backend != "keep-s3" {
 		t.Fatalf("other backend's file must survive: %+v %v", f, err)
 	}
-	entries, err := s.ListAudit(10, "backend-force-delete")
+	entries, err := s.ListAudit(10, AuditFilter{Action: "backend-force-delete"})
 	if err != nil || len(entries) != 1 || entries[0].Backend != "gone-disk" {
 		t.Fatalf("force-delete audit: %+v err %v", entries, err)
 	}

@@ -44,6 +44,12 @@ const (
 	keyDavMaxUploadBytes    = "dav.max_upload_bytes"
 	keyDavLockTimeoutSecond = "dav.lock_timeout_seconds"
 	keyDavMaxDepth          = "dav.max_depth"
+	// Username/password login (v0.14.0). The bcrypt hash is stored
+	// encrypted, like the OAuth client secrets; an empty hash means
+	// "no password set yet" and the bootstrap rule applies (the API
+	// token is the password, username "admin" unless changed).
+	keyAuthUsername     = "auth.username"
+	keyAuthPasswordHash = "auth.password_hash"
 )
 
 // Defaults: the values a fresh install behaves with before anything
@@ -58,6 +64,9 @@ const (
 	defaultDavMaxUploadBytes    = 5 * 1024 * 1024 * 1024 // 5 GiB, like the browser single-PUT limit
 	defaultDavLockTimeoutSecond = 3600
 	defaultDavMaxDepth          = 1
+	// Username/password login (v0.14.0): the bootstrap username
+	// before any username change.
+	defaultAuthUsername = "admin"
 )
 
 type Settings struct {
@@ -82,6 +91,12 @@ type Settings struct {
 	DavMaxUploadBytes    int64
 	DavLockTimeoutSecond int
 	DavMaxDepth          int
+	// Username/password login (v0.14.0). AuthPasswordHash is the
+	// bcrypt hash, decrypted; never serialized to an API response
+	// (only password_set is exposed). Empty means no password has
+	// been set yet — the bootstrap rule applies (see auth.go).
+	AuthUsername     string
+	AuthPasswordHash string
 }
 
 func defaultSettings() Settings {
@@ -95,6 +110,7 @@ func defaultSettings() Settings {
 		DavMaxUploadBytes:    defaultDavMaxUploadBytes,
 		DavLockTimeoutSecond: defaultDavLockTimeoutSecond,
 		DavMaxDepth:          defaultDavMaxDepth,
+		AuthUsername:         defaultAuthUsername,
 	}
 }
 
@@ -321,6 +337,17 @@ func loadSettings(s Store) (Settings, error) {
 		}
 		out.DavMaxDepth = n
 	}
+	// Username/password login (v0.14.0).
+	if out.AuthUsername, err = getSettingOr(s, keyAuthUsername, defaultAuthUsername); err != nil {
+		return Settings{}, err
+	}
+	authHash, err := getSettingOr(s, keyAuthPasswordHash, "")
+	if err != nil {
+		return Settings{}, err
+	}
+	if out.AuthPasswordHash, err = decryptSecret(authHash); err != nil {
+		return Settings{}, fmt.Errorf("decrypt auth password hash: %v", err)
+	}
 	return out, nil
 }
 
@@ -381,6 +408,10 @@ func validateSettings(st Settings) error {
 	}
 	if st.DavMaxDepth != 0 && st.DavMaxDepth != 1 {
 		return fmt.Errorf("dav max_depth must be 0 or 1")
+	}
+	// Username/password login (v0.14.0).
+	if err := validateAuthUsername(st.AuthUsername); err != nil {
+		return err
 	}
 	return nil
 }
@@ -479,6 +510,19 @@ func saveSettings(s Store, st Settings) ([]string, error) {
 	if err := set(keyDavMaxDepth, strconv.Itoa(st.DavMaxDepth)); err != nil {
 		return nil, err
 	}
+	// Username/password login (v0.14.0). The hash is stored
+	// encrypted, like the OAuth secrets; the caller passes the
+	// stored hash through when it is not changing it.
+	if err := set(keyAuthUsername, st.AuthUsername); err != nil {
+		return nil, err
+	}
+	enc, err = encryptSecret(st.AuthPasswordHash)
+	if err != nil {
+		return nil, err
+	}
+	if err := set(keyAuthPasswordHash, enc); err != nil {
+		return nil, err
+	}
 	fresh, err := loadSettings(s)
 	if err != nil {
 		return nil, err
@@ -522,7 +566,25 @@ func diffSettings(s Store, st Settings) ([]string, error) {
 	add(keyDavMaxUploadBytes, cur.DavMaxUploadBytes != st.DavMaxUploadBytes)
 	add(keyDavLockTimeoutSecond, cur.DavLockTimeoutSecond != st.DavLockTimeoutSecond)
 	add(keyDavMaxDepth, cur.DavMaxDepth != st.DavMaxDepth)
+	add(keyAuthUsername, cur.AuthUsername != st.AuthUsername)
+	add(keyAuthPasswordHash, cur.AuthPasswordHash != st.AuthPasswordHash)
 	return changed, nil
+}
+
+// validateAuthUsername checks a login username: 1-64 chars, no
+// whitespace or control characters. Shared by validateSettings
+// and the change-username handler.
+func validateAuthUsername(name string) error {
+	if name == "" {
+		return fmt.Errorf("username required")
+	}
+	if len(name) > 64 {
+		return fmt.Errorf("username must be at most 64 characters")
+	}
+	if strings.ContainsAny(name, " \t\r\n\x00") {
+		return fmt.Errorf("username must not contain whitespace")
+	}
+	return nil
 }
 
 // maskSecret returns the masked form for API output: whether a secret

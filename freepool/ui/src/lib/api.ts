@@ -2,6 +2,7 @@ import type {
   AuthConfig,
   FolderView,
   QuotaResponse,
+  SearchResponse,
   SettingsResponse,
   TreeFolder,
   UploadIntent,
@@ -59,6 +60,55 @@ function postJSON<T>(path: string, body: unknown, extraHeaders: Record<string, s
 
 export function fetchAuthConfig(): Promise<AuthConfig> {
   return request<AuthConfig>("/api/auth-config");
+}
+
+// v0.14.0: username/password login. The username the user signed
+// in with is kept in localStorage (this browser only) so the
+// sidebar and the 账号安全 card can show it — there is no
+// who-am-I endpoint; the default is "admin".
+export const USERNAME_KEY = "freepool_username";
+
+export function getUsername(): string {
+  try {
+    return localStorage.getItem(USERNAME_KEY) || "admin";
+  } catch {
+    return "admin";
+  }
+}
+
+export function setUsername(u: string) {
+  try {
+    localStorage.setItem(USERNAME_KEY, u);
+  } catch {
+    // Storage unavailable — the display name just falls back.
+  }
+}
+
+export interface LoginResponse {
+  token?: string;
+  session_token?: string;
+  access_token?: string;
+  username?: string;
+}
+
+export async function login(username: string, password: string): Promise<string> {
+  const d = await postJSON<LoginResponse>("/api/auth/login", { username, password });
+  const t = d.token || d.session_token || d.access_token;
+  if (!t) throw new Error("登录失败：服务器未返回 token");
+  setToken(t);
+  setUsername(d.username || username);
+  return t;
+}
+
+export function changePassword(currentPassword: string, newPassword: string): Promise<unknown> {
+  return postJSON("/api/auth/change-password", {
+    current_password: currentPassword,
+    new_password: newPassword,
+  });
+}
+
+export function changeUsername(username: string, password: string): Promise<unknown> {
+  return postJSON("/api/auth/change-username", { username, password });
 }
 
 export function fetchQuota(): Promise<QuotaResponse> {
@@ -130,6 +180,44 @@ export function moveFile(id: string, folderId: string): Promise<unknown> {
 // v0.10.0: rename a completed file (metadata only).
 export function renameFile(id: string, name: string): Promise<{ ok: boolean; file_id: string; name: string }> {
   return postJSON(`/api/files/${encodeURIComponent(id)}/rename`, { name });
+}
+
+// ---- global search + starring (v0.14.0) ----
+
+// Searches all backends and folders. An empty q returns recent
+// items (newest first) — the dropdown's empty state, 最近使用 and
+// 已加星标 all read from this one endpoint. Pass starred to filter
+// to starred / unstarred items server-side.
+export function searchFiles(q: string, opts?: { backend?: string; starred?: boolean; limit?: number }): Promise<SearchResponse> {
+  const p = new URLSearchParams({ q });
+  if (opts?.backend) p.set("backend", opts.backend);
+  if (opts?.starred !== undefined) p.set("starred", String(opts.starred));
+  if (opts?.limit !== undefined) p.set("limit", String(opts.limit));
+  return request<SearchResponse>(`/api/files/search?${p.toString()}`);
+}
+
+export function starFile(id: string, starred: boolean): Promise<unknown> {
+  return postJSON(`/api/files/${encodeURIComponent(id)}/star`, { starred });
+}
+
+export function starFolder(id: string, starred: boolean): Promise<unknown> {
+  return postJSON(`/api/folders/${encodeURIComponent(id)}/star`, { starred });
+}
+
+// One star call for files and folders: the contract endpoint is
+// POST /api/files/:id/star for both. If a folder star 404s there
+// (the backend may have added a folder-specific endpoint), fall
+// back to POST /api/folders/:id/star once.
+export async function starItem(kind: "file" | "folder", id: string, starred: boolean): Promise<void> {
+  try {
+    await starFile(id, starred);
+  } catch (e) {
+    if (kind === "folder" && (e as Error).message.includes("404")) {
+      await starFolder(id, starred);
+      return;
+    }
+    throw e;
+  }
 }
 
 // ---- backends / devices (v0.8.0) ----
@@ -205,10 +293,21 @@ export function cancelMigration(id: string): Promise<{ job_id: string; state: st
 
 // ---- audit ----
 
-export function fetchAudit(action: string): Promise<{ entries: import("./types").AuditEntry[] }> {
-  const q = new URLSearchParams({ limit: "100" });
-  if (action) q.set("action", action);
-  return request(`/api/audit?${q.toString()}`);
+// v0.14.0: filters are passed as query params (q, backend,
+// action, result) and honoured server-side; limit defaults to 100.
+export function fetchAudit(opts?: {
+  q?: string;
+  backend?: string;
+  action?: string;
+  result?: string;
+  limit?: number;
+}): Promise<{ entries: import("./types").AuditEntry[]; total?: number }> {
+  const p = new URLSearchParams({ limit: String(opts?.limit ?? 100) });
+  if (opts?.q) p.set("q", opts.q);
+  if (opts?.backend) p.set("backend", opts.backend);
+  if (opts?.action) p.set("action", opts.action);
+  if (opts?.result) p.set("result", opts.result);
+  return request(`/api/audit?${p.toString()}`);
 }
 
 // ---- settings ----

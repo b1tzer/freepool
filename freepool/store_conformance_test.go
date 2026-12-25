@@ -405,11 +405,11 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		if err := s.AppendAudit(AuditEntry{Ts: now, Action: "purge", FileID: "c9-f2", Result: "failed", Error: "boom"}); err != nil {
 			t.Fatalf("AppendAudit: %v", err)
 		}
-		all, err := s.ListAudit(10, "")
+		all, err := s.ListAudit(10, AuditFilter{})
 		if err != nil || len(all) < 3 {
 			t.Fatalf("ListAudit all: %d entries, err %v", len(all), err)
 		}
-		purges, err := s.ListAudit(10, "purge")
+		purges, err := s.ListAudit(10, AuditFilter{Action: "purge"})
 		if err != nil || len(purges) != 2 {
 			t.Fatalf("ListAudit purge: %d entries, err %v (want 2)", len(purges), err)
 		}
@@ -604,6 +604,108 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if applied, err := s.MoveFile("c11-f1", ""); err != nil || !applied {
 			t.Fatalf("MoveFile to root: applied=%v err=%v", applied, err)
+		}
+	})
+
+	t.Run("Starred", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c15", Endpoint: "https://c15.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		// New rows default to unstarred.
+		if err := s.CreateFile(newFile("c15-f1", "c15", 100, "completed", now, nil)); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if err := s.CreateFolder(&Folder{ID: "c15-d1", ParentID: "", Name: "docs", CreatedAt: now, UpdatedAt: now}); err != nil {
+			t.Fatalf("CreateFolder: %v", err)
+		}
+		if f, _ := s.GetFile("c15-f1"); f.Starred {
+			t.Fatalf("new file should not be starred: %+v", f)
+		}
+		if f, _ := s.GetFolder("c15-d1"); f.Starred {
+			t.Fatalf("new folder should not be starred: %+v", f)
+		}
+		// Toggle on: visible through every list path.
+		if err := s.SetFileStarred("c15-f1", true); err != nil {
+			t.Fatalf("SetFileStarred: %v", err)
+		}
+		if err := s.SetFolderStarred("c15-d1", true); err != nil {
+			t.Fatalf("SetFolderStarred: %v", err)
+		}
+		if f, _ := s.GetFile("c15-f1"); !f.Starred {
+			t.Fatalf("file star did not stick: %+v", f)
+		}
+		if f, _ := s.GetFolder("c15-d1"); !f.Starred {
+			t.Fatalf("folder star did not stick: %+v", f)
+		}
+		live, _ := s.ListFiles(false)
+		if len(live) != 1 || !live[0].Starred {
+			t.Fatalf("ListFiles should carry starred: %+v", live)
+		}
+		all, _ := s.ListAllFiles()
+		if len(all) != 1 || !all[0].Starred {
+			t.Fatalf("ListAllFiles should carry starred: %+v", all)
+		}
+		kids, _ := s.ListFolders("")
+		if len(kids) != 1 || !kids[0].Starred {
+			t.Fatalf("ListFolders should carry starred: %+v", kids)
+		}
+		// Toggle off again; missing rows are ErrNotFound.
+		if err := s.SetFileStarred("c15-f1", false); err != nil {
+			t.Fatalf("SetFileStarred off: %v", err)
+		}
+		if f, _ := s.GetFile("c15-f1"); f.Starred {
+			t.Fatalf("file unstar did not stick")
+		}
+		if err := s.SetFileStarred("c15-nope", true); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("star missing file: got %v, want ErrNotFound", err)
+		}
+		if err := s.SetFolderStarred("c15-nope", true); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("star missing folder: got %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("AuditFilters", func(t *testing.T) {
+		s := newStore(t)
+		now := time.Now().Unix()
+		seed := []AuditEntry{
+			{Ts: now, Action: "upload-intent", FileID: "a1", Name: "photos/cat.jpg", Backend: "c16-a", Result: "ok"},
+			{Ts: now, Action: "purge", FileID: "a2", Name: "photos/dog.jpg", Backend: "c16-a", Result: "ok"},
+			{Ts: now, Action: "purge", FileID: "a3", Name: "docs/report.pdf", Backend: "c16-b", Result: "failed", Error: "object still present"},
+			{Ts: now, Action: "login", Result: "failed", Error: "invalid username or password"},
+		}
+		for _, e := range seed {
+			if err := s.AppendAudit(e); err != nil {
+				t.Fatalf("AppendAudit: %v", err)
+			}
+		}
+		// q matches the virtual path (name).
+		got, err := s.ListAudit(10, AuditFilter{Query: "photos"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("q=photos: %d entries, err %v", len(got), err)
+		}
+		// q is case-insensitive and also matches the error message.
+		got, err = s.ListAudit(10, AuditFilter{Query: "STILL PRESENT"})
+		if err != nil || len(got) != 1 || got[0].Action != "purge" {
+			t.Fatalf("q=message: %+v err %v", got, err)
+		}
+		// backend + result combine with AND.
+		got, err = s.ListAudit(10, AuditFilter{Backend: "c16-a", Result: "ok"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("backend+result: %d entries, err %v", len(got), err)
+		}
+		got, err = s.ListAudit(10, AuditFilter{Result: "failed"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("result=failed: %d entries, err %v", len(got), err)
+		}
+		// action + q combine.
+		got, err = s.ListAudit(10, AuditFilter{Action: "purge", Query: "dog"})
+		if err != nil || len(got) != 1 {
+			t.Fatalf("action+q: %d entries, err %v", len(got), err)
+		}
+		// No match is an empty list, not an error.
+		got, err = s.ListAudit(10, AuditFilter{Query: "zzz-no-such-thing"})
+		if err != nil || len(got) != 0 {
+			t.Fatalf("no match: %d entries, err %v", len(got), err)
 		}
 	})
 
