@@ -15,13 +15,15 @@
 //     upload is signed with UNSIGNED-PAYLOAD so the body streams
 //     without buffering (both U3 and pool-agent accept it; see
 //     pool-agent/verify.go and s3.go).
-//   - Redirect PUT (dav_relay_uploads=false) returns 307 to the
-//     presigned URL for large uploads only (>= 1 MiB); small,
-//     empty and chunked uploads are always relayed, because many
-//     clients do not resend the body on redirect — floccus aborts
-//     the whole sync with E033 on its lock-file PUT — so the mode
-//     is best-effort. A client that did PUT directly is completed
-//     lazily on next access (see davLazyComplete).
+//   - PUT always relays through FreePool (v0.9.2: redirect mode
+//     removed): the body streams to the backend with the shared
+//     intent -> PUT -> complete flow. Redirecting a PUT with 307
+//     broke real clients — floccus aborts the whole sync with
+//     E033 (redirect detected) on its lock-file PUT, and Finder
+//     does not resend the body on a 307 — so there is no redirect
+//     path anymore. A REST client that PUT directly to a presigned
+//     URL without calling /complete is still published lazily on
+//     next DAV access (see davLazyComplete).
 //   - Locks are in-memory only: they do not survive a restart.
 //     That is the documented v1 limit.
 //   - Dead properties live in the dav_props table / Redis hash
@@ -486,13 +488,15 @@ func davNewestCompletedFile(folderID, name string) (*fileRecord, error) {
 	return best, nil
 }
 
-// davLazyComplete publishes a redirect-mode upload: if no completed
-// file exists at (folderID, name) but an unexpired initiated row
-// does, HEAD-check the backend object and complete it in place.
-// This is what makes redirect PUT usable — a client that PUTs
-// directly to the presigned URL never calls /api/complete. When
-// the completed row replaces an older completed file at the same
-// path (overwrite), the old row is soft-deleted, like relay PUT.
+// davLazyComplete publishes a direct upload that was never
+// completed: if no completed file exists at (folderID, name) but an
+// unexpired initiated row does, HEAD-check the backend object and
+// complete it in place. This covers REST API intents whose client
+// PUT to the presigned URL but never called /complete — the upload
+// becomes visible on next DAV access instead of being swept as an
+// expired intent. When the completed row replaces an older
+// completed file at the same path (overwrite), the old row is
+// soft-deleted, like relay PUT.
 func davLazyComplete(folderID, name string) (*fileRecord, error) {
 	all, err := store.ListAllFiles()
 	if err != nil {
@@ -1504,18 +1508,6 @@ func davPutError(w http.ResponseWriter, ierr *intentError) {
 	davError(w, code, ierr.msg)
 }
 
-// davRelaySmallThreshold: in redirect-upload mode, uploads smaller
-// than this are still relayed through FreePool instead of 307ing to
-// a presigned URL. Small bodies are cheap to proxy, and several DAV
-// clients fail outright on a redirect for PUT: floccus aborts the
-// whole sync with E033 (redirect detected) on its lock-file PUT, and
-// Finder does not resend the body on a 307. This also makes empty and
-// chunked uploads work in redirect mode (they previously failed with
-// 400 / 411, because a redirect needs a known non-zero size). Large
-// uploads still take the redirect path, so the mode keeps its purpose
-// (keeping big bodies off the server).
-const davRelaySmallThreshold = 1 << 20
-
 func davHandlePut(w http.ResponseWriter, r *http.Request, p davParsedPath, st Settings) {
 	if len(p.segments) == 0 {
 		davError(w, http.StatusMethodNotAllowed, "cannot PUT a collection")
@@ -1563,34 +1555,9 @@ func davHandlePut(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		davError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("over WebDAV max upload size (%d bytes)", st.DavMaxUploadBytes))
 		return
 	}
-	// Redirect mode only applies to large uploads: small, empty and
-	// chunked (unknown-length) uploads are always relayed, so DAV
-	// clients that reject a redirect on PUT keep working.
-	if !st.DavRelayUploads && size >= davRelaySmallThreshold {
-		davHandlePutRedirect(w, r, p, st, parentID, name, existing, size)
-		return
-	}
+	// All DAV uploads relay through FreePool (v0.9.2: the redirect
+	// path is gone — a 307 on PUT broke floccus with E033).
 	davHandlePutRelay(w, r, p, st, parentID, name, existing, size)
-}
-
-// davHandlePutRedirect is redirect-mode PUT (dav_relay_uploads=
-// false): create the intent and 307 to the presigned PUT URL.
-// The caller guarantees a known size >= davRelaySmallThreshold, so
-// no length checks are needed here. Many clients (notably Finder)
-// do not resend the body on a 307, so this mode is best-effort;
-// see the docs.
-func davHandlePutRedirect(w http.ResponseWriter, r *http.Request, p davParsedPath, st Settings, parentID, name string, existing *davTarget, size int64) {
-	ctype := davRequestContentType(r, name)
-	intent, ierr := createUploadIntent(uploadIntentRequest{
-		Name: name, FolderID: parentID, Size: size, ContentType: ctype,
-		BackendName: st.DavBackend,
-	})
-	if ierr != nil {
-		davPutError(w, ierr)
-		return
-	}
-	w.Header().Set("Location", intent.UploadURL)
-	w.WriteHeader(http.StatusTemporaryRedirect)
 }
 
 // davRequestContentType is the Content-Type for an upload: the

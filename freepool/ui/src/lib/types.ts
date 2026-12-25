@@ -100,7 +100,6 @@ export interface WebdavSettings {
   has_password: boolean;
   password_last4: string;
   backend: string;
-  relay_uploads: boolean;
   max_upload_bytes: number;
   lock_timeout_seconds: number;
   max_depth: number;
