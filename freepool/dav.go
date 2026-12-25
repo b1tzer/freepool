@@ -16,10 +16,12 @@
 //     without buffering (both U3 and pool-agent accept it; see
 //     pool-agent/verify.go and s3.go).
 //   - Redirect PUT (dav_relay_uploads=false) returns 307 to the
-//     presigned URL; many clients do not resend the body on
-//     redirect, so it is best-effort. A client that did PUT
-//     directly is completed lazily on next access (see
-//     davLazyComplete).
+//     presigned URL for large uploads only (>= 1 MiB); small,
+//     empty and chunked uploads are always relayed, because many
+//     clients do not resend the body on redirect — floccus aborts
+//     the whole sync with E033 on its lock-file PUT — so the mode
+//     is best-effort. A client that did PUT directly is completed
+//     lazily on next access (see davLazyComplete).
 //   - Locks are in-memory only: they do not survive a restart.
 //     That is the documented v1 limit.
 //   - Dead properties live in the dav_props table / Redis hash
@@ -1502,6 +1504,18 @@ func davPutError(w http.ResponseWriter, ierr *intentError) {
 	davError(w, code, ierr.msg)
 }
 
+// davRelaySmallThreshold: in redirect-upload mode, uploads smaller
+// than this are still relayed through FreePool instead of 307ing to
+// a presigned URL. Small bodies are cheap to proxy, and several DAV
+// clients fail outright on a redirect for PUT: floccus aborts the
+// whole sync with E033 (redirect detected) on its lock-file PUT, and
+// Finder does not resend the body on a 307. This also makes empty and
+// chunked uploads work in redirect mode (they previously failed with
+// 400 / 411, because a redirect needs a known non-zero size). Large
+// uploads still take the redirect path, so the mode keeps its purpose
+// (keeping big bodies off the server).
+const davRelaySmallThreshold = 1 << 20
+
 func davHandlePut(w http.ResponseWriter, r *http.Request, p davParsedPath, st Settings) {
 	if len(p.segments) == 0 {
 		davError(w, http.StatusMethodNotAllowed, "cannot PUT a collection")
@@ -1549,7 +1563,10 @@ func davHandlePut(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		davError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("over WebDAV max upload size (%d bytes)", st.DavMaxUploadBytes))
 		return
 	}
-	if !st.DavRelayUploads {
+	// Redirect mode only applies to large uploads: small, empty and
+	// chunked (unknown-length) uploads are always relayed, so DAV
+	// clients that reject a redirect on PUT keep working.
+	if !st.DavRelayUploads && size >= davRelaySmallThreshold {
 		davHandlePutRedirect(w, r, p, st, parentID, name, existing, size)
 		return
 	}
@@ -1558,21 +1575,11 @@ func davHandlePut(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 
 // davHandlePutRedirect is redirect-mode PUT (dav_relay_uploads=
 // false): create the intent and 307 to the presigned PUT URL.
-// Content-Length is required, because the intent needs a size.
-// Many clients (notably Finder) do not resend the body on a 307,
-// so this mode is best-effort; see the docs.
+// The caller guarantees a known size >= davRelaySmallThreshold, so
+// no length checks are needed here. Many clients (notably Finder)
+// do not resend the body on a 307, so this mode is best-effort;
+// see the docs.
 func davHandlePutRedirect(w http.ResponseWriter, r *http.Request, p davParsedPath, st Settings, parentID, name string, existing *davTarget, size int64) {
-	if size < 0 {
-		davError(w, http.StatusLengthRequired, "Content-Length required for redirect upload")
-		return
-	}
-	if size == 0 {
-		// An empty file still needs an intent of size 0; the REST
-		// API rejects size 0, so redirect mode cannot create
-		// empty files. Relay mode handles them.
-		davError(w, http.StatusBadRequest, "empty files need relay upload mode")
-		return
-	}
 	ctype := davRequestContentType(r, name)
 	intent, ierr := createUploadIntent(uploadIntentRequest{
 		Name: name, FolderID: parentID, Size: size, ContentType: ctype,

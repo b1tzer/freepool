@@ -705,8 +705,9 @@ func TestDavRedirectModeAndLazyComplete(t *testing.T) {
 	settingsCache.s = st
 	settingsCache.Unlock()
 	davReq(t, "MKCOL", "/dav/r", "", nil)
-	// Redirect PUT: 307 to the presigned URL.
-	rec := davReq(t, "PUT", "/dav/r/f.txt", "redirected", map[string]string{"Content-Type": "text/plain"})
+	// Redirect PUT: only large uploads 307 to the presigned URL.
+	big := strings.Repeat("x", 2<<20)
+	rec := davReq(t, "PUT", "/dav/r/f.txt", big, map[string]string{"Content-Type": "text/plain"})
 	if rec.Code != http.StatusTemporaryRedirect {
 		t.Fatalf("redirect PUT: got %d, want 307: %s", rec.Code, rec.Body.String())
 	}
@@ -714,18 +715,20 @@ func TestDavRedirectModeAndLazyComplete(t *testing.T) {
 	if loc == "" {
 		t.Fatal("redirect PUT has no Location")
 	}
-	// No Content-Length in redirect mode is 411.
+	// No Content-Length in redirect mode is now relayed (small /
+	// unknown-length uploads never redirect), so it succeeds.
 	req := httptest.NewRequest("PUT", "/dav/r/g.txt", struct{ io.Reader }{strings.NewReader("x")})
+	req.ContentLength = -1
 	req.SetBasicAuth("dav", "secret")
 	rec2 := httptest.NewRecorder()
 	handleDav(rec2, req)
-	if rec2.Code != http.StatusLengthRequired {
-		t.Fatalf("redirect PUT without length: got %d, want 411", rec2.Code)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("redirect-mode PUT without length: got %d, want 201 (relayed): %s", rec2.Code, rec2.Body.String())
 	}
 	// The client PUTs the bytes directly to the presigned URL (the
 	// fake backend ignores the signature, like a real S3 would
 	// verify it). The intent row is still uncompleted.
-	putReq, _ := http.NewRequest("PUT", loc, strings.NewReader("redirected"))
+	putReq, _ := http.NewRequest("PUT", loc, strings.NewReader(big))
 	putReq.Header.Set("Content-Type", "text/plain")
 	putResp, err := http.DefaultClient.Do(putReq)
 	if err != nil {
@@ -742,17 +745,74 @@ func TestDavRedirectModeAndLazyComplete(t *testing.T) {
 	}
 	all, _ := s.ListAllFiles()
 	live := 0
-	for _, f := range all {
+	var fRow *FileRow
+	for i, f := range all {
 		if f.Status == "completed" {
 			live++
 		}
+		if f.Name == "f.txt" {
+			fRow = &all[i]
+		}
 	}
-	if live != 1 {
-		t.Fatalf("after lazy complete: %d live files, want 1", live)
+	// 2 live files: f.txt (lazy-completed) + g.txt (relayed, the
+	// chunked PUT without a length).
+	if live != 2 {
+		t.Fatalf("after lazy complete: %d live files, want 2", live)
 	}
 	// And the bytes are really there.
-	if got, ok := fake.get(all[0].ObjKey); !ok || string(got) != "redirected" {
+	if fRow == nil {
+		t.Fatal("f.txt row not found")
+	}
+	if got, ok := fake.get(fRow.ObjKey); !ok || string(got) != big {
 		t.Fatalf("lazy-completed object %q (ok=%v)", got, ok)
+	}
+}
+
+// TestDavRedirectModeSmallUploadRelays: in redirect-upload mode,
+// small and chunked PUTs are relayed through FreePool instead of
+// 307ing — this is what keeps floccus working (its lock-file PUT
+// used to abort the whole sync with E033 on a redirect). Empty files
+// are rejected platform-wide ("size required"), in both modes.
+func TestDavRedirectModeSmallUploadRelays(t *testing.T) {
+	s, fake := setupDavTest(t)
+	settingsCache.Lock()
+	st := settingsCache.s
+	st.DavRelayUploads = false
+	settingsCache.s = st
+	settingsCache.Unlock()
+	davReq(t, "MKCOL", "/dav/s", "", nil)
+	// Small PUT (10 bytes): relayed, 201, live immediately.
+	rec := davReq(t, "PUT", "/dav/s/small.txt", "0123456789", map[string]string{"Content-Type": "text/plain"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("small PUT in redirect mode: got %d, want 201 (relayed): %s", rec.Code, rec.Body.String())
+	}
+	// Empty PUT: rejected, same as relay mode (no empty files).
+	rec = davReq(t, "PUT", "/dav/s/empty.txt", "", map[string]string{"Content-Type": "text/plain"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty PUT in redirect mode: got %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	// Chunked PUT (unknown length): relayed, 201.
+	req := httptest.NewRequest("PUT", "/dav/s/chunked.txt", struct{ io.Reader }{strings.NewReader("chunked")})
+	req.ContentLength = -1
+	req.SetBasicAuth("dav", "secret")
+	rec2 := httptest.NewRecorder()
+	handleDav(rec2, req)
+	if rec2.Code != http.StatusCreated {
+		t.Fatalf("chunked PUT in redirect mode: got %d, want 201 (relayed): %s", rec2.Code, rec2.Body.String())
+	}
+	all, _ := s.ListAllFiles()
+	if len(all) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(all))
+	}
+	want := map[string]string{"small.txt": "0123456789", "chunked.txt": "chunked"}
+	for _, f := range all {
+		if f.Status != "completed" {
+			t.Fatalf("%s: status %s, want completed", f.Name, f.Status)
+		}
+		got, ok := fake.get(f.ObjKey)
+		if !ok || string(got) != want[f.Name] {
+			t.Fatalf("%s: bytes %q (ok=%v), want %q", f.Name, got, ok, want[f.Name])
+		}
 	}
 }
 
