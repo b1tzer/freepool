@@ -157,6 +157,17 @@ func parseRedisFile(id string, m map[string]string) *fileRecord {
 		n := parseRedisInt(v)
 		f.DeletedAt = &n
 	}
+	// The overwrite snapshot (v0.14.6): four hash fields written
+	// by beginOverwriteScript, cleared by cancel/complete. The
+	// presence of old_size is what marks a pending overwrite.
+	if v, ok := m["old_size"]; ok && v != "" {
+		f.OverwriteSnapshot = &overwriteSnapshot{
+			Size:        parseRedisInt(v),
+			SHA256:      m["old_sha256"],
+			ContentType: m["old_content_type"],
+			Version:     int(parseRedisInt(m["old_version"])),
+		}
+	}
 	return f
 }
 
@@ -624,6 +635,7 @@ local size = redis.call('HGET', KEYS[1], 'size')
 local sha = redis.call('HGET', KEYS[1], 'sha256')
 redis.call('HSET', KEYS[1], 'status', 'completed')
 redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('HDEL', KEYS[1], 'old_size', 'old_sha256', 'old_content_type', 'old_version')
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
 redis.call('INCRBY', 'fp:used:' .. backend, size)
@@ -634,7 +646,11 @@ return 1
 `)
 
 // Returns 1 = reused, 3 = wrong state (only completed files may
-// be reused for an overwrite), 0 = not found.
+// be reused for an overwrite), 0 = not found. The row's previous
+// metadata is persisted as four old_* hash fields in the same
+// script, so a later discard / abort / lease expiry can restore
+// the previous file without the caller remembering it (see
+// expireFileScript).
 var beginOverwriteScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
@@ -642,8 +658,12 @@ if status ~= 'completed' then return 3 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local oldSize = redis.call('HGET', KEYS[1], 'size')
 local oldSha = redis.call('HGET', KEYS[1], 'sha256')
+local oldCtype = redis.call('HGET', KEYS[1], 'content_type')
+local oldVersion = redis.call('HGET', KEYS[1], 'version')
 redis.call('HSET', KEYS[1], 'status', ARGV[1], 'size', ARGV[2],
-  'sha256', ARGV[3], 'content_type', ARGV[4], 'expires_at', ARGV[5])
+  'sha256', ARGV[3], 'content_type', ARGV[4], 'expires_at', ARGV[5],
+  'old_size', oldSize, 'old_sha256', oldSha or '',
+  'old_content_type', oldCtype or '', 'old_version', oldVersion)
 redis.call('HINCRBY', KEYS[1], 'version', 1)
 -- Only completed files reach here, so the old size leaves 'used'
 -- and the new size enters 'reserved'; the dedup index drops the
@@ -671,6 +691,7 @@ local curSize = redis.call('HGET', KEYS[1], 'size')
 redis.call('HSET', KEYS[1], 'status', 'completed', 'size', ARGV[1],
   'sha256', ARGV[2], 'content_type', ARGV[3], 'version', ARGV[4])
 redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('HDEL', KEYS[1], 'old_size', 'old_sha256', 'old_content_type', 'old_version')
 redis.call('ZREM', KEYS[2], ARGV[5])
 redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(curSize))
 redis.call('INCRBY', 'fp:used:' .. backend, tonumber(ARGV[1]))
@@ -680,13 +701,36 @@ end
 return 1
 `)
 
-// Returns 1 = expired, 2 = not an active intent, 0 = not found.
+// Returns 1 = expired, 2 = not an active intent, 4 = rolled back
+// to the pre-overwrite file, 0 = not found. A row carrying the
+// old_* snapshot fields is a live file whose replacement never
+// arrived: expiring it would lose the previous file, so the
+// snapshot is restored instead (status completed, old metadata
+// and version, usage back to used, dedup index restored). The
+// script is atomic, so a concurrent complete or newer overwrite
+// cycle cannot interleave with the rollback.
 var expireFileScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
 if status ~= 'initiated' and status ~= 'multipart' then return 2 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local size = redis.call('HGET', KEYS[1], 'size')
+local oldSize = redis.call('HGET', KEYS[1], 'old_size')
+if oldSize then
+  local oldSha = redis.call('HGET', KEYS[1], 'old_sha256')
+  local oldCtype = redis.call('HGET', KEYS[1], 'old_content_type')
+  local oldVersion = redis.call('HGET', KEYS[1], 'old_version')
+  redis.call('HSET', KEYS[1], 'status', 'completed', 'size', oldSize,
+    'sha256', oldSha or '', 'content_type', oldCtype or '', 'version', oldVersion)
+  redis.call('HDEL', KEYS[1], 'expires_at', 'old_size', 'old_sha256', 'old_content_type', 'old_version')
+  redis.call('ZREM', KEYS[2], ARGV[1])
+  redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
+  redis.call('INCRBY', 'fp:used:' .. backend, tonumber(oldSize))
+  if oldSha and oldSha ~= '' then
+    redis.call('SET', 'fp:hash:' .. oldSha .. ':' .. oldSize, ARGV[1])
+  end
+  return 4
+end
 redis.call('HSET', KEYS[1], 'status', 'expired')
 redis.call('HDEL', KEYS[1], 'expires_at')
 redis.call('ZREM', KEYS[2], ARGV[1])
@@ -838,6 +882,9 @@ func (s *redisStore) CancelOverwrite(id string, old *fileRecord) error {
 
 func (s *redisStore) ExpireFile(id string) error {
 	ctx := context.Background()
+	// 1 = expired, 2 = not an active intent, 4 = rolled back to
+	// the pre-overwrite file (see expireFileScript): all three
+	// leave nothing pending, so all three are success here.
 	res, err := expireFileScript.Run(ctx, s.client,
 		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
 	if err != nil {
@@ -863,7 +910,9 @@ func (s *redisStore) ExpireIntents(now int64) (int64, error) {
 		if err != nil {
 			return expired, err
 		}
-		if res == 1 {
+		// 1 = expired, 4 = rolled back to the previous file:
+		// both swept the intent out of the pending set.
+		if res == 1 || res == 4 {
 			expired++
 		}
 	}

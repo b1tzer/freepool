@@ -7,10 +7,12 @@ package main
 // a 409.
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -519,6 +521,202 @@ func TestCheckConflictsEndpoint(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad name: got %d, want 400", rec.Code)
 	}
+}
+
+// assertOldFileRestored checks that an abandoned overwrite left
+// the previous file intact: same id, completed, old size / sha /
+// content type / version, listed as live, and the backend object
+// still the old bytes (the PUT never replaced it).
+func assertOldFileRestored(t *testing.T, s Store, fake *fakeS3, id, name string, size int64, sha, ctype, body string, version int) {
+	t.Helper()
+	f, err := s.GetFile(id)
+	if err != nil || f.Status != "completed" || f.Size != size || f.SHA256 != sha ||
+		f.ContentType != ctype || f.Version != version || f.ExpiresAt != nil {
+		t.Fatalf("abandoned overwrite must restore the old file: %+v err %v", f, err)
+	}
+	if live := liveRowsAt(t, s, "", name); len(live) != 1 || live[0].ID != id {
+		t.Fatalf("old file must be the live row at %s: %+v", name, live)
+	}
+	if got, ok := fake.get(id); !ok || string(got) != body {
+		t.Fatalf("backend object %q (ok=%v), want old bytes %q", got, ok, body)
+	}
+}
+
+// Abandoning a single-PUT overwrite (POST /api/uploads/discard)
+// must restore the previous file, not expire the row: before
+// v0.14.6 discarding an upload was harmless, and the overwrite
+// must not turn it into data loss.
+func TestDiscardOverwriteRestoresOldFile(t *testing.T) {
+	s, fake := setupOverwriteTest(t)
+	intent, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "a.txt", Size: 5, ContentType: "text/plain", SHA256: "oldsha",
+	})
+	if ierr != nil {
+		t.Fatalf("first intent: %v", ierr)
+	}
+	putIntentBytes(t, intent, "hello")
+	// Overwrite intent, new metadata, never PUT or completed.
+	intent2, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "a.txt", Size: 6, ContentType: "text/html", SHA256: "newsha",
+	})
+	if ierr != nil || !intent2.Reused || intent2.FileID != intent.FileID {
+		t.Fatalf("overwrite intent: %+v ierr %v", intent2, ierr)
+	}
+	f, _ := s.GetFile(intent.FileID)
+	if f.Status != "initiated" || f.Size != 6 || f.Version != 2 {
+		t.Fatalf("overwrite row: %+v", f)
+	}
+	rec := doAPI(t, handleUploadDiscard, "POST", "/api/uploads/discard",
+		fmt.Sprintf(`{"file_id":%q}`, intent.FileID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("discard: %d %s", rec.Code, rec.Body.String())
+	}
+	assertOldFileRestored(t, s, fake, intent.FileID, "a.txt", 5, "oldsha", "text/plain", "hello", 1)
+}
+
+// Aborting a multipart overwrite (POST /api/multipart/abort)
+// must restore the previous file, including its object.
+func TestMultipartAbortOverwriteRestoresOldFile(t *testing.T) {
+	s, fake := setupOverwriteTest(t)
+	fid, upID := startMultipart(t, "big.bin", 12, 2)
+	code, body := putPart(t, fid, upID, 1, "hello ")
+	if code != 200 {
+		t.Fatalf("part 1: %d %s", code, body)
+	}
+	var p1 struct {
+		ETag string `json:"etag"`
+	}
+	if err := json.Unmarshal([]byte(body), &p1); err != nil {
+		t.Fatalf("part 1 etag: %v", err)
+	}
+	code, body = putPart(t, fid, upID, 2, "world!")
+	if code != 200 {
+		t.Fatalf("part 2: %d %s", code, body)
+	}
+	var p2 struct {
+		ETag string `json:"etag"`
+	}
+	if err := json.Unmarshal([]byte(body), &p2); err != nil {
+		t.Fatalf("part 2 etag: %v", err)
+	}
+	rec := doAPI(t, handleMultipartComplete, "POST", "/api/multipart/complete",
+		fmt.Sprintf(`{"file_id":%q,"upload_id":%q,"parts":[{"part_number":1,"etag":%q},{"part_number":2,"etag":%q}]}`,
+			fid, upID, p1.ETag, p2.ETag))
+	if rec.Code != 200 {
+		t.Fatalf("complete: %d %s", rec.Code, rec.Body.String())
+	}
+	// Overwrite multipart start reuses the row; abort it.
+	fid2, upID2 := startMultipart(t, "big.bin", 12, 2)
+	if fid2 != fid {
+		t.Fatalf("multipart overwrite must reuse the row: %s vs %s", fid2, fid)
+	}
+	rec = doAPI(t, handleMultipartAbort, "POST", "/api/multipart/abort",
+		fmt.Sprintf(`{"file_id":%q,"upload_id":%q}`, fid2, upID2))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("abort: %d %s", rec.Code, rec.Body.String())
+	}
+	assertOldFileRestored(t, s, fake, fid, "big.bin", 12, "", "application/octet-stream", "hello world!", 1)
+}
+
+// A lapsed overwrite lease must restore the previous file, never
+// expire it — via the background sweep (ExpireIntents) and via
+// /api/complete's own expiry branch (410).
+func TestOverwriteLeaseExpiryRestoresOldFile(t *testing.T) {
+	s, fake := setupOverwriteTest(t)
+	intent, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "a.txt", Size: 5, ContentType: "text/plain", SHA256: "oldsha",
+	})
+	if ierr != nil {
+		t.Fatalf("first intent: %v", ierr)
+	}
+	putIntentBytes(t, intent, "hello")
+	// Sweep route: overwrite intent, then ExpireIntents past its
+	// lease. The row comes back completed; the sweep counts it.
+	intent2, ierr := createUploadIntent(uploadIntentRequest{
+		Name: "a.txt", Size: 6, ContentType: "text/html", SHA256: "newsha",
+	})
+	if ierr != nil || !intent2.Reused {
+		t.Fatalf("overwrite intent: %+v ierr %v", intent2, ierr)
+	}
+	if n, err := s.ExpireIntents(time.Now().Unix() + UploadExpires + 1); err != nil || n != 1 {
+		t.Fatalf("ExpireIntents: n=%d err=%v (want 1)", n, err)
+	}
+	assertOldFileRestored(t, s, fake, intent.FileID, "a.txt", 5, "oldsha", "text/plain", "hello", 1)
+	// Complete route: a second overwrite whose lease already
+	// lapsed before /api/complete runs. Complete reports 410,
+	// and the row is the old file again — not expired.
+	if err := s.BeginOverwrite(intent.FileID, "initiated", 6, "newsha", "text/html", time.Now().Unix()-1); err != nil {
+		t.Fatalf("BeginOverwrite lapsed: %v", err)
+	}
+	rec := doAPI(t, handleComplete, "POST", "/api/complete",
+		fmt.Sprintf(`{"file_id":%q}`, intent.FileID))
+	if rec.Code != http.StatusGone {
+		t.Fatalf("complete of a lapsed overwrite: %d, want 410: %s", rec.Code, rec.Body.String())
+	}
+	assertOldFileRestored(t, s, fake, intent.FileID, "a.txt", 5, "oldsha", "text/plain", "hello", 1)
+}
+
+// A database created before v0.14.6 has no overwrite_snapshot
+// column: opening it must add the column (probe-then-ALTER), the
+// old rows must still read, and an overwrite begun after the
+// upgrade must persist its snapshot and roll back on discard.
+func TestOverwriteSnapshotMigrationOnOldDB(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	// Old files DDL: exactly the pre-v0.14.6 shape, no
+	// overwrite_snapshot column.
+	_, err = db.Exec(`CREATE TABLE files(
+		id TEXT PRIMARY KEY, name TEXT, folder_id TEXT NOT NULL DEFAULT '',
+		size INTEGER, sha256 TEXT,
+		content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
+		status TEXT, starred INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER, version INTEGER DEFAULT 1,
+		expires_at INTEGER, deleted_at INTEGER)`)
+	if err != nil {
+		t.Fatalf("old DDL: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO files (id, name, folder_id, size, sha256, content_type,
+		backend, bucket, obj_key, status, starred, created_at, version, expires_at, deleted_at)
+		VALUES ('old-f1', 'a.txt', '', 100, 'oldsha', 'text/plain',
+		'c16', 'b', 'old-f1', 'completed', 0, 1, 1, NULL, NULL)`)
+	if err != nil {
+		t.Fatalf("old insert: %v", err)
+	}
+	db.Close()
+	// Opening migrates the schema; a second open proves the
+	// migration is idempotent.
+	s, err := openSQLStore(dialectSQLite, path)
+	if err != nil {
+		t.Fatalf("openSQLStore on old DB: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	f, err := s.GetFile("old-f1")
+	if err != nil || f.Status != "completed" || f.Size != 100 || f.SHA256 != "oldsha" {
+		t.Fatalf("old row after open: %+v err %v", f, err)
+	}
+	if err := s.BeginOverwrite("old-f1", "initiated", 150, "newsha", "text/html", time.Now().Unix()+900); err != nil {
+		t.Fatalf("BeginOverwrite after migration: %v", err)
+	}
+	if got, _ := s.GetFile("old-f1"); got.OverwriteSnapshot == nil || got.OverwriteSnapshot.Size != 100 {
+		t.Fatalf("snapshot must persist after migration: %+v", got)
+	}
+	if err := s.ExpireFile("old-f1"); err != nil {
+		t.Fatalf("ExpireFile after migration: %v", err)
+	}
+	f, err = s.GetFile("old-f1")
+	if err != nil || f.Status != "completed" || f.Size != 100 || f.SHA256 != "oldsha" || f.Version != 1 {
+		t.Fatalf("old file must be restored after migration: %+v err %v", f, err)
+	}
+	s.Close()
+	s2, err := openSQLStore(dialectSQLite, path)
+	if err != nil {
+		t.Fatalf("second openSQLStore: %v", err)
+	}
+	s2.Close()
 }
 
 func TestRenameMoveConflict(t *testing.T) {

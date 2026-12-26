@@ -1571,7 +1571,9 @@ func handleMultipartComplete(w http.ResponseWriter, r *http.Request) {
 // multipart upload is aborted first (a 404 there means it is
 // already gone and is not an error); without it, only the row is
 // expired and the backend parts linger until the backend's own
-// cleanup. The row must be multipart.
+// cleanup. The row must be multipart. Aborting an overwrite
+// restores the previous file (ExpireFile rolls a row carrying an
+// overwrite snapshot back instead of expiring it).
 func handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
@@ -1676,6 +1678,9 @@ func handleUploadsPending(w http.ResponseWriter, r *http.Request) {
 // Only initiated rows are discarded here — multipart rows go
 // through /api/multipart/abort, which also aborts the backend
 // upload. A completed or already-expired row reports 409.
+// Discarding an overwrite restores the previous file (ExpireFile
+// rolls a row carrying an overwrite snapshot back instead of
+// expiring it).
 func handleUploadDiscard(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
