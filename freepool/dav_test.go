@@ -541,20 +541,45 @@ func TestDavRoundTrip(t *testing.T) {
 	if cc := rec2.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("Range GET Cache-Control %q, want \"no-store\"", cc)
 	}
-	// Overwrite PUT: 204, new bytes win.
+	// Overwrite PUT: 204, new bytes win — same row (same file id),
+	// version bumped, and no old row in trash (v0.14.6: an
+	// overwrite reuses the row instead of trashing the old one).
+	var helloID string
+	for _, f := range all {
+		if f.Name == "hello.txt" {
+			helloID = f.ID
+		}
+	}
 	rec = davReq(t, "PUT", "/dav/docs/hello.txt", "hello dav v2!", map[string]string{"Content-Type": "text/plain"})
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("overwrite PUT: got %d, want 204: %s", rec.Code, rec.Body.String())
 	}
 	all, _ = s.ListAllFiles()
 	live := 0
+	helloKey := ""
 	for _, f := range all {
 		if f.Status == "completed" && f.Name == "hello.txt" {
 			live++
+			if f.ID != helloID {
+				t.Fatalf("overwrite changed file id to %s, want %s", f.ID, helloID)
+			}
+			if f.Version != 2 {
+				t.Fatalf("overwrite version %d, want 2", f.Version)
+			}
+			if f.Size != int64(len("hello dav v2!")) {
+				t.Fatalf("overwrite size %d, want %d", f.Size, len("hello dav v2!"))
+			}
+			helloKey = f.ObjKey
 		}
 	}
 	if live != 1 {
 		t.Fatalf("after overwrite: %d live hello.txt files, want 1", live)
+	}
+	if got, ok := fake.get(helloKey); !ok || string(got) != "hello dav v2!" {
+		t.Fatalf("fake backend has %q (ok=%v), want \"hello dav v2!\"", got, ok)
+	}
+	if trash, _ := s.ListFiles(true); len(trash) != 0 {
+		t.Fatalf("overwrite must not trash the old row, trash has %d", len(trash))
 	}
 	// MOVE to a new name: 201, old path gone.
 	rec = davReq(t, "MOVE", "/dav/docs/hello.txt", "", map[string]string{"Destination": "http://example.com/dav/docs/renamed.txt"})
@@ -576,9 +601,10 @@ func TestDavRoundTrip(t *testing.T) {
 		t.Fatalf("folder after DELETE: got %d, want 404", rec.Code)
 	}
 	trash, _ := s.ListFiles(true)
-	// The overwritten original plus the renamed file plus big.bin.
-	if len(trash) != 3 {
-		t.Fatalf("trash has %d files, want 3", len(trash))
+	// The renamed file plus big.bin — the overwritten hello.txt
+	// left no trash row (v0.14.6 row reuse).
+	if len(trash) != 2 {
+		t.Fatalf("trash has %d files, want 2", len(trash))
 	}
 }
 

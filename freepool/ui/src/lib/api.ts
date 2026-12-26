@@ -34,6 +34,21 @@ export class UnauthorizedError extends Error {
   }
 }
 
+// ApiError keeps the HTTP status and the parsed response body on
+// the thrown error, so callers can distinguish a 409 conflict
+// (and read its conflict list) from any other failure. The
+// message still carries the server's error text, as before.
+export class ApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(status: number, body: unknown, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     ...(opts.headers as Record<string, string> | undefined),
@@ -44,7 +59,7 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   // expected; the login screen must not show a stale error.
   if (r.status === 401) throw new UnauthorizedError();
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error((data as { error?: string }).error || `HTTP ${r.status}`);
+  if (!r.ok) throw new ApiError(r.status, data, (data as { error?: string }).error || `HTTP ${r.status}`);
   return data as T;
 }
 
@@ -200,8 +215,44 @@ export function softDeleteFile(id: string): Promise<unknown> {
   return request(`/api/files/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export function restoreFile(id: string): Promise<unknown> {
-  return postJSON(`/api/files/${encodeURIComponent(id)}/restore`, {});
+// ---- overwrite conflicts (v0.14.6) ----
+
+// FileConflict is one entry of the POST /api/files/check-conflicts
+// response: a live file already occupies the target path.
+export interface FileConflict {
+  folder_id: string;
+  name: string;
+  path: string;
+  existing: { id: string; name: string; size: number; created_at: number };
+}
+
+// RestoreConflict is one entry of a restore 409: the trashed file
+// (id/name/path) would overwrite the live file in `existing`.
+export interface RestoreConflict {
+  id: string;
+  name: string;
+  path: string;
+  existing: { id: string; name: string; size: number };
+}
+
+export interface RestoreAllResult {
+  restored?: Array<{ id: string; name: string; path: string; overwrote?: string }>;
+  skipped?: Array<{ id: string; name: string; path: string; reason: string }>;
+  failed?: Array<{ id: string; name: string; path: string; error: string }>;
+  conflicts?: RestoreConflict[];
+}
+
+// checkConflicts asks the backend which of the given target paths
+// already hold a live file. This is an advisory pre-check for the
+// upload confirmation dialog: the backend still overwrites by
+// path, so a file created between the check and the upload is
+// covered by the same rule, not by a second prompt.
+export function checkConflicts(files: Array<{ folder_id: string; name: string }>): Promise<{ conflicts: FileConflict[] }> {
+  return postJSON("/api/files/check-conflicts", { files });
+}
+
+export function restoreFile(id: string, opts?: { overwrite?: boolean }): Promise<{ file_id: string; overwrote?: string }> {
+  return postJSON(`/api/files/${encodeURIComponent(id)}/restore`, opts?.overwrite ? { overwrite: true } : {});
 }
 
 export function purgeFile(id: string): Promise<unknown> {
@@ -212,8 +263,8 @@ export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[] }> 
   return postJSON("/api/files/purge-all", {});
 }
 
-export function restoreAll(): Promise<{ restored?: unknown[]; failed?: unknown[] }> {
-  return postJSON("/api/files/restore-all", {});
+export function restoreAll(opts?: { overwrite?: boolean }): Promise<RestoreAllResult> {
+  return postJSON("/api/files/restore-all", opts?.overwrite ? { overwrite: true } : {});
 }
 
 export function moveFile(id: string, folderId: string): Promise<unknown> {

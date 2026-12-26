@@ -646,6 +646,78 @@ func (s *sqlStore) FileByHash(sha256 string, size int64) (*fileRecord, error) {
 	return &f, rows.Err()
 }
 
+// fileByPathQuery is the shared lookup for LiveFileByPath /
+// PendingFileByPath: one row at an exact (folder_id, name), with
+// the caller's status predicate. ORDER BY created_at DESC picks
+// the newest row when pre-existing duplicates hold the same path
+// (created before v0.14.6); LIMIT 1 keeps it a point lookup.
+func (s *sqlStore) fileByPathQuery(folderID, name, statusPred string, args ...any) (*fileRecord, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT "+fileColumns+" FROM files "+
+			"WHERE folder_id=? AND name=? AND "+statusPred+" "+
+			"ORDER BY created_at DESC, id DESC LIMIT 1"),
+		append([]any{folderID, name}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, ErrNotFound
+	}
+	f, err := scanFileRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &f, rows.Err()
+}
+
+func (s *sqlStore) LiveFileByPath(folderID, name string) (*fileRecord, error) {
+	return s.fileByPathQuery(folderID, name, "status='completed' AND deleted_at IS NULL")
+}
+
+func (s *sqlStore) PendingFileByPath(folderID, name string) (*fileRecord, error) {
+	return s.fileByPathQuery(folderID, name,
+		"status IN ('initiated','multipart') AND expires_at IS NOT NULL AND expires_at > ?",
+		time.Now().Unix())
+}
+
+func (s *sqlStore) BeginOverwrite(id, status string, size int64, sha256, contentType string, expiresAt int64) error {
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status=?, size=?, sha256=?, content_type=?, expires_at=?, version=version+1 "+
+			"WHERE id=? AND status='completed'",
+		status, size, nullableString(sha256), contentType, expiresAt, id)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	return ErrWrongState
+}
+
+func (s *sqlStore) CancelOverwrite(id string, old *fileRecord) error {
+	// Guarded on the bumped version as well as the pending
+	// status: a late cancel must not clobber a newer overwrite
+	// cycle that already began on the same row.
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='completed', size=?, sha256=?, content_type=?, expires_at=NULL, version=? "+
+			"WHERE id=? AND status IN ('initiated','multipart') AND version=?",
+		old.Size, nullableString(old.SHA256), old.ContentType, old.Version, id, old.Version+1)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	return ErrWrongState
+}
+
 func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 	// Live list shows finished files only. The old predicate
 	// (status != 'deleted') also returned initiated/multipart rows

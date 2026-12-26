@@ -497,9 +497,10 @@ func davNewestCompletedFile(folderID, name string) (*fileRecord, error) {
 // complete it in place. This covers REST API intents whose client
 // PUT to the presigned URL but never called /complete — the upload
 // becomes visible on next DAV access instead of being swept as an
-// expired intent. When the completed row replaces an older
-// completed file at the same path (overwrite), the old row is
-// soft-deleted, like relay PUT.
+// expired intent. With row reuse (v0.14.6) the initiated row IS the
+// live row, so there is normally no older completed file; the
+// soft-delete below only fires for duplicate rows created before
+// v0.14.6, when an upload still made a second row.
 func davLazyComplete(folderID, name string) (*fileRecord, error) {
 	all, err := store.ListAllFiles()
 	if err != nil {
@@ -1692,10 +1693,12 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 	// streams without buffering (both U3 and pool-agent accept it).
 	code, respBody, err := signedPutStream(r.Context(), ak, sk, b.Endpoint, s3URI(b.Bucket, intent.Key), b.Region, ctype, body, size)
 	if err != nil {
+		rollbackOverwriteIfIntact(intent)
 		davError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	if code != 200 {
+		rollbackOverwriteIfIntact(intent)
 		davError(w, http.StatusBadGateway, fmt.Sprintf("backend PUT returned %d: %s", code, strings.TrimSpace(string(respBody))))
 		return
 	}
@@ -1703,12 +1706,12 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 		davPutError(w, ierr)
 		return
 	}
-	// Overwrite: the new file is live first, then the old row is
-	// soft-deleted — a failed upload leaves the old file intact.
-	now := time.Now().Unix()
-	if existing != nil {
-		store.SoftDelete(existing.file.ID, now)
-	}
+	// Overwrite (v0.14.6): the intent reused the live row (same
+	// file id, version bumped), so there is no old row to trash —
+	// the previous version is replaced in place. A failed PUT
+	// above already rolled the row back when the object was
+	// provably untouched; a failed complete is left initiated so
+	// davLazyComplete can still publish it.
 	f, err := store.GetFile(intent.FileID)
 	if err != nil {
 		davError(w, http.StatusInternalServerError, err.Error())
@@ -1719,7 +1722,7 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 		Backend: intent.Backend, ObjKey: intent.Key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d}`, size)})
 	w.Header().Set("ETag", davEtag(&davTarget{isFile: true, file: f}))
-	if existing != nil {
+	if intent.Reused {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

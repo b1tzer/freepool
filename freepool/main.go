@@ -298,6 +298,9 @@ func main() {
 	// Sweep expired password sessions (v0.14.0); the API token and
 	// OAuth cookies are unaffected by restarts either way.
 	startPasswordSessionJanitor()
+	// Sweep expired trash in the background (v0.14.6): the 7-day
+	// purge used to run only inside a manual POST /api/reconcile.
+	startTrashPurgeLoop()
 	fmt.Printf("FreePool listening on %s:%s (%d backends, verify_on_complete=%v, github_oauth=%v, google_oauth=%v, webdav=%v)\n",
 		host, port, len(backends), getSettings().VerifyOnComplete, getSettings().GitHubEnabled, getSettings().GoogleEnabled, st.DavEnabled)
 	log.Fatal(http.ListenAndServe(host+":"+port, mux))

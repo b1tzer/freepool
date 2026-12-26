@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -21,6 +22,18 @@ import (
 // trash and purge rows, so they must never run against each other.
 // Single-file purge does not take it — ClaimForPurge is atomic.
 var reconcileMu sync.Mutex
+
+// uploadMu serializes upload-intent row resolution (the live /
+// pending lookup plus BeginOverwrite / CreateFile) across the
+// single-PUT, multipart-start and relay paths. Without it, two
+// concurrent uploads to the same path could both win a row — the
+// first flipping the live row to initiated, the second seeing no
+// live file and creating a fresh row — and publish two live files
+// at one path. The critical section is all fast store reads plus
+// one conditional write (no backend network calls), so holding it
+// for a whole intent creation is cheap. It is a leaf lock: no
+// other lock is held while taking it.
+var uploadMu sync.Mutex
 
 // --- helpers ---
 
@@ -767,10 +780,12 @@ func handleUploadRelay(w http.ResponseWriter, r *http.Request) {
 	// streams without buffering (same as the WebDAV relay).
 	code, respBody, err := signedPutStream(r.Context(), ak, sk, b.Endpoint, s3URI(b.Bucket, intent.Key), b.Region, ctype, r.Body, size)
 	if err != nil {
+		rollbackOverwriteIfIntact(intent)
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	if code != 200 {
+		rollbackOverwriteIfIntact(intent)
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend PUT returned %d: %s", code, strings.TrimSpace(string(respBody))))
 		return
 	}
@@ -851,6 +866,12 @@ type uploadIntent struct {
 	FileID, Backend, Bucket, Key, UploadURL string
 	ExpiresAt                               int64
 	Dedup                                   bool
+	// Reused reports that the intent reuses a live row at the
+	// target path (same file id, new version) instead of a fresh
+	// row. Old is that row as it was before BeginOverwrite, so a
+	// failed relayed upload can roll it back.
+	Reused bool
+	Old    *fileRecord
 }
 
 // intentError carries the HTTP status the REST handler reports for
@@ -862,10 +883,46 @@ type intentError struct {
 
 func (e *intentError) Error() string { return e.msg }
 
+// overwriteTarget resolves a live file at (folderID, basename)
+// for an overwrite upload (v0.14.6): the file stays on its
+// current backend, and the room check counts the old object's
+// space as freed (free + old size >= new size — a same-size
+// overwrite must pass on a full backend). It returns
+// (nil, nil, nil) when no live file is there (fresh upload); a
+// non-nil intentError is a hard failure (507/500). A trashed
+// file at the path does not block: deleting then re-creating is
+// a new file, and the trash keeps the old one.
+func overwriteTarget(folderID, basename string, size int64) (*fileRecord, *Backend, *intentError) {
+	live, err := store.LiveFileByPath(folderID, basename)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, &intentError{http.StatusInternalServerError, err.Error()}
+	}
+	b, err := store.BackendByName(live.Backend)
+	if err != nil {
+		return nil, nil, &intentError{http.StatusInternalServerError, err.Error()}
+	}
+	free, err := effectiveFree(store, *b)
+	if err != nil {
+		return nil, nil, &intentError{http.StatusInternalServerError, err.Error()}
+	}
+	if free+live.Size < size {
+		return nil, nil, &intentError{507, fmt.Sprintf("backend %s has no room (%.0f%% write-stop)", b.Name, writeStopFraction()*100)}
+	}
+	return live, b, nil
+}
+
 // createUploadIntent runs the shared single-PUT intent flow:
 // folder resolution, size checks, dedup (when SHA256 is given),
 // backend placement, presigned URL, the initiated row, audit.
+// The whole call runs under uploadMu (see above): the live /
+// pending lookup and the row write must be one atomic decision,
+// or two concurrent uploads to the same path publish two rows.
 func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
+	uploadMu.Lock()
+	defer uploadMu.Unlock()
 	// Folder target: folder_id wins; a legacy name with "/" is split
 	// and the folders auto-created. The stored name is the basename.
 	folderID, basename, err := resolveUploadTarget(req.Name, req.FolderID)
@@ -886,6 +943,57 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, &intentError{http.StatusInternalServerError, err.Error()}
 		}
+	}
+	now := time.Now().Unix()
+	// Overwrite (v0.14.6): a live file at the target path is
+	// reused — same row (same file id, same object key), new
+	// version — instead of a second live row. The PUT overwrites
+	// the object in place (S3 PUT semantics, RFC 4918 §9.7); a
+	// backend pin is ignored for overwrites because the file
+	// stays where it is. The web UI prompts first (POST
+	// /api/files/check-conflicts); the API itself overwrites,
+	// like PUT to an existing URI must.
+	if live, b, ierr := overwriteTarget(folderID, basename, req.Size); ierr != nil {
+		return nil, ierr
+	} else if live != nil {
+		ak, sk := backendCreds(b.Name)
+		if ak == "" {
+			return nil, &intentError{http.StatusInternalServerError, "no credentials for " + b.Name}
+		}
+		lease := int64(UploadExpires)
+		if req.LeaseSeconds > 0 {
+			lease = req.LeaseSeconds
+		}
+		expires := now + lease
+		if err := store.BeginOverwrite(live.ID, "initiated", req.Size, req.SHA256, req.ContentType, expires); err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
+				// Lost a race (deleted, or a concurrent overwrite
+				// began): fall through to a fresh row below — the
+				// pending check there turns the concurrent case
+				// into a 409 instead of a second row.
+			} else {
+				return nil, &intentError{http.StatusInternalServerError, err.Error()}
+			}
+		} else {
+			endpoint := b.clientEndpoint()
+			if req.ServerEndpoint {
+				endpoint = b.Endpoint
+			}
+			url := presignURL(ak, sk, "PUT", endpoint, s3URI(b.Bucket, live.ObjKey), b.Region, int(lease), req.ContentType, nil)
+			recordAuditReq(req.R, req.Endpoint, AuditEntry{Action: "upload-intent", FileID: live.ID, Name: displayName(FileRow{ID: live.ID, Name: basename, FolderID: folderID}),
+				Backend: b.Name, ObjKey: live.ObjKey, Result: "ok",
+				Detail: fmt.Sprintf(`{"size":%d,"overwrite":true,"old_size":%d}`, req.Size, live.Size)})
+			return &uploadIntent{FileID: live.ID, Backend: b.Name, Bucket: b.Bucket, Key: live.ObjKey, UploadURL: url, ExpiresAt: expires, Reused: true, Old: live}, nil
+		}
+	}
+	// No live file: a pending upload to this path still blocks a
+	// fresh row, or two concurrent uploads would publish two live
+	// files at one path. An expired lease does not block
+	// (reconcile sweeps it; the row is dead).
+	if _, perr := store.PendingFileByPath(folderID, basename); perr == nil {
+		return nil, &intentError{http.StatusConflict, "an upload to this path is already in progress; retry"}
+	} else if !errors.Is(perr, ErrNotFound) {
+		return nil, &intentError{http.StatusInternalServerError, perr.Error()}
 	}
 	var b *Backend
 	if req.BackendName != "" {
@@ -926,7 +1034,6 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 		lease = req.LeaseSeconds
 	}
 	url := presignURL(ak, sk, "PUT", endpoint, s3URI(b.Bucket, key), b.Region, int(lease), req.ContentType, nil)
-	now := time.Now().Unix()
 	expires := now + lease
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
 		ID: fid, Name: basename, FolderID: folderID, Size: req.Size, SHA256: req.SHA256, ContentType: req.ContentType,
@@ -964,6 +1071,42 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+}
+
+// rollbackOverwriteIfIntact restores a reused row after a failed
+// relayed PUT (DAV relay, upload-relay): the intent flipped the
+// live row to initiated, so without a rollback the previous file
+// would vanish from the listing when the lease expires. The
+// rollback only runs when the backend object is provably
+// untouched — HEAD size still equals the old size — so a partial
+// PUT (a backend that stores partial bodies) never gets old
+// metadata pointed at new bytes. A failed /api/complete is NOT
+// rolled back: the object may already be the new bytes, and
+// davLazyComplete can still publish it from the initiated row.
+func rollbackOverwriteIfIntact(intent *uploadIntent) {
+	if intent == nil || !intent.Reused || intent.Old == nil {
+		return
+	}
+	b, err := store.BackendByName(intent.Backend)
+	if err != nil {
+		return
+	}
+	ak, sk := backendCreds(b.Name)
+	if ak == "" {
+		return
+	}
+	code, headers, _, err := signedRequest(ak, sk, "HEAD", b.Endpoint, s3URI(b.Bucket, intent.Key), "", b.Region, nil, "")
+	if err != nil || code != 200 {
+		return
+	}
+	cl := headers.Get("Content-Length")
+	if cl == "" {
+		return
+	}
+	if n, _ := strconv.ParseInt(cl, 10, 64); n != intent.Old.Size {
+		return
+	}
+	store.CancelOverwrite(intent.FileID, intent.Old)
 }
 
 // completeUpload runs the shared /api/complete flow for one file:
@@ -1059,33 +1202,62 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "size, parts>=2 required")
 		return
 	}
-	// v0.11.0: optional backend pin (device-view uploads), same
-	// room check as createUploadIntent; absent = best-fit.
+	// Overwrite (v0.14.6): same-row reuse as single-PUT intents
+	// (see overwriteTarget): the multipart upload lands on the
+	// live row's backend/key, and the row flips to multipart. The
+	// resolution runs under uploadMu; the row write below
+	// re-checks under the same mutex, because the backend
+	// CreateMultipartUpload call in between takes time and a
+	// concurrent upload may have reused the row first.
+	var reuse *fileRecord
 	var b *Backend
-	if backendName := strField(data, "backend"); backendName != "" {
-		var err error
-		b, err = store.BackendByName(backendName)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if free, err := effectiveFree(store, *b); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		} else if free < size {
-			writeErr(w, 507, fmt.Sprintf("backend %s has no room (%.0f%% write-stop)", b.Name, writeStopFraction()*100))
-			return
-		}
-	} else {
-		var err error
-		b, err = pickBackend(store, size)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if b == nil {
-			writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
-			return
+	uploadMu.Lock()
+	live, lb, ierr := overwriteTarget(folderID, basename, size)
+	if ierr != nil {
+		uploadMu.Unlock()
+		writeErr(w, ierr.status, ierr.msg)
+		return
+	}
+	if live != nil {
+		reuse, b = live, lb
+	} else if _, perr := store.PendingFileByPath(folderID, basename); perr == nil {
+		uploadMu.Unlock()
+		writeErr(w, http.StatusConflict, "an upload to this path is already in progress; retry")
+		return
+	} else if !errors.Is(perr, ErrNotFound) {
+		uploadMu.Unlock()
+		writeErr(w, http.StatusInternalServerError, perr.Error())
+		return
+	}
+	uploadMu.Unlock()
+	if b == nil {
+		// v0.11.0: optional backend pin (device-view uploads), same
+		// room check as createUploadIntent; absent = best-fit.
+		if backendName := strField(data, "backend"); backendName != "" {
+			var err error
+			b, err = store.BackendByName(backendName)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if free, err := effectiveFree(store, *b); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			} else if free < size {
+				writeErr(w, 507, fmt.Sprintf("backend %s has no room (%.0f%% write-stop)", b.Name, writeStopFraction()*100))
+				return
+			}
+		} else {
+			var err error
+			b, err = pickBackend(store, size)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if b == nil {
+				writeErr(w, 507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100))
+				return
+			}
 		}
 	}
 	ak, sk := backendCreds(b.Name)
@@ -1096,8 +1268,12 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	fid := randomID()
 	// Flat object key (v0.5.0): the file id itself, same as
 	// single-PUT intents — no more encoding split between the two
-	// upload paths.
+	// upload paths. An overwrite reuses the live row's id/key.
 	key := fid
+	if reuse != nil {
+		fid = reuse.ID
+		key = reuse.ObjKey
+	}
 	uri := s3URI(b.Bucket, key)
 	code, _, body, err := signedRequest(ak, sk, "POST", b.Endpoint, uri, "uploads", b.Region, nil, ctype)
 	if err != nil {
@@ -1129,17 +1305,66 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 	// stay at 15 min; only the DB lease is longer.
 	now := time.Now().Unix()
 	expires := now + MultipartLeaseSeconds
-	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
-		ID: fid, Name: basename, FolderID: folderID, Size: size, SHA256: sha, ContentType: ctype,
-		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "multipart",
-		CreatedAt: now, Version: 1,
-	}, ExpiresAt: &expires}); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	// The row write re-checks under uploadMu: the backend call
+	// above took time, and a concurrent upload may have reused
+	// the row (or started one) since the first check. On a
+	// mismatch the backend upload is aborted (best effort — the
+	// backend's own lifecycle cleans it up otherwise) and the
+	// caller retries the start.
+	abortBackendUpload := func() {
+		signedRequest(ak, sk, "DELETE", b.Endpoint, s3URI(b.Bucket, key), "uploadId="+url.QueryEscape(result.UploadID), b.Region, nil, "")
+	}
+	uploadMu.Lock()
+	if reuse != nil {
+		cur, gerr := store.GetFile(reuse.ID)
+		if gerr != nil || cur.Status != "completed" || cur.Version != reuse.Version {
+			uploadMu.Unlock()
+			abortBackendUpload()
+			writeErr(w, http.StatusConflict, "file changed concurrently; retry")
+			return
+		}
+		if err := store.BeginOverwrite(reuse.ID, "multipart", size, sha, ctype, expires); err != nil {
+			uploadMu.Unlock()
+			abortBackendUpload()
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
+				writeErr(w, http.StatusConflict, "file changed concurrently; retry")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		uploadMu.Unlock()
+	} else {
+		if _, perr := store.PendingFileByPath(folderID, basename); perr == nil {
+			uploadMu.Unlock()
+			abortBackendUpload()
+			writeErr(w, http.StatusConflict, "an upload to this path is already in progress; retry")
+			return
+		} else if !errors.Is(perr, ErrNotFound) {
+			uploadMu.Unlock()
+			abortBackendUpload()
+			writeErr(w, http.StatusInternalServerError, perr.Error())
+			return
+		}
+		if err := store.CreateFile(&fileRecord{FileRow: FileRow{
+			ID: fid, Name: basename, FolderID: folderID, Size: size, SHA256: sha, ContentType: ctype,
+			Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "multipart",
+			CreatedAt: now, Version: 1,
+		}, ExpiresAt: &expires}); err != nil {
+			uploadMu.Unlock()
+			abortBackendUpload()
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		uploadMu.Unlock()
+	}
+	detail := fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)
+	if reuse != nil {
+		detail = fmt.Sprintf(`{"size":%d,"parts":%d,"overwrite":true,"old_size":%d}`, size, parts, reuse.Size)
 	}
 	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "multipart-start", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
-		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)})
+		Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file_id": fid, "upload_id": result.UploadID, "backend": b.Name, "part_urls": urls,
 		"howto": "PUT each part to its URL, collect ETags, then complete via the S3 CompleteMultipartUpload call (client-side; see MVP-DESIGN.md)"})
@@ -1589,6 +1814,63 @@ type purgeResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+// purgeExpiredTrash expires stale upload intents and physically
+// purges trash older than the retention, with the same purgeOne
+// safety sequence reconcile uses (claim, backend DELETE, HEAD
+// verify, row delete + audit). It takes reconcileMu, so it never
+// runs against a manual reconcile or purge-all.
+func purgeExpiredTrash() (purged, failed int) {
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+	now := time.Now().Unix()
+	if _, err := store.ExpireIntents(now); err != nil {
+		log.Printf("trash purge: ExpireIntents: %v", err)
+		return 0, 0
+	}
+	cands, err := store.TrashCandidates(now - trashRetentionSeconds())
+	if err != nil {
+		log.Printf("trash purge: TrashCandidates: %v", err)
+		return 0, 0
+	}
+	for _, c := range cands {
+		if _, err := purgeOne(nil, "background trash purge", c.ID); err != nil {
+			failed++
+			continue
+		}
+		purged++
+	}
+	return purged, failed
+}
+
+// trashPurgeInterval is the background trash sweep cadence.
+const trashPurgeInterval = time.Hour
+
+// startTrashPurgeLoop sweeps expired trash (and stale intents) in
+// the background: the 7-day purge used to run only inside a manual
+// POST /api/reconcile, and the last manual run was 2026-12-17 — a
+// file deleted Dec 18 was still restorable Dec 26. The first run
+// is 1 minute after startup so a deploy clears the backlog
+// promptly, then hourly. It never runs during a migration
+// (freezeActive) and never fails startup: a failed sweep is
+// logged and retried next hour.
+func startTrashPurgeLoop() {
+	go func() {
+		timer := time.NewTimer(time.Minute)
+		defer timer.Stop()
+		for {
+			<-timer.C
+			timer.Reset(trashPurgeInterval)
+			if _, ok := freezeActive(); ok {
+				continue
+			}
+			purged, failed := purgeExpiredTrash()
+			if purged > 0 || failed > 0 {
+				log.Printf("trash purge: purged=%d failed=%d", purged, failed)
+			}
+		}
+	}()
+}
+
 // purgeAll purges every trashed file, one by one, and returns the
 // per-file outcome. Failures stay in trash.
 func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []purgeResult) {
@@ -1613,37 +1895,157 @@ func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []
 	return purged, failed
 }
 
-// restoreAll restores every trashed file, one by one, and returns the
-// per-file outcome. A trashed file whose folder was deleted while it
-// sat in trash comes back to the root, like the single-file restore.
-// Failures stay in trash.
-func restoreAll() (restored []purgeResult, failed []purgeResult) {
+// conflictExisting is the live file an overwrite prompt names:
+// the file an upload or a restore would overwrite.
+type conflictExisting struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+}
+
+// restoreResult is one file restore-all brought back. Overwrote is
+// the live file id displaced to trash when the restore overwrote
+// it (only with overwrite=true).
+type restoreResult struct {
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	Overwrote string `json:"overwrote,omitempty"`
+}
+
+// restoreSkipped is one trashed file restore-all deliberately left
+// in trash: Reason names why ("duplicate": a newer trashed copy of
+// the same path was restored instead).
+type restoreSkipped struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	Reason string `json:"reason"`
+}
+
+// restoreConflict is one trashed file whose target path already
+// holds a live file. Path is the virtual target path the UI lists
+// in the overwrite prompt; Existing is the live file.
+type restoreConflict struct {
+	ID       string           `json:"id"`
+	Name     string           `json:"name,omitempty"`
+	Path     string           `json:"path"`
+	Existing conflictExisting `json:"existing"`
+}
+
+// checkConflict is one entry of POST /api/files/check-conflicts: a
+// target (folder_id, name) that already holds a live file. Path is
+// the virtual path of the live file, for the prompt.
+type checkConflict struct {
+	FolderID string           `json:"folder_id"`
+	Name     string           `json:"name"`
+	Path     string           `json:"path"`
+	Existing conflictExisting `json:"existing"`
+}
+
+// restoreAll restores every trashed file, one by one, and returns
+// the per-file outcome. A trashed file whose folder was deleted
+// while it sat in trash comes back to the root, like the
+// single-file restore. Two rules keep a restore from ever
+// manufacturing a second live file at one path (v0.14.6):
+//
+//   - Within the trash, only the newest copy of each (folder,
+//     name) comes back; older copies stay in trash (skipped).
+//   - A target path that already holds a live file blocks the
+//     whole batch unless overwrite is true: the call returns the
+//     conflicts and restores nothing, so the UI can prompt once
+//     and retry with overwrite=true. With overwrite, the live
+//     file is soft-deleted to trash first (the displaced version
+//     stays recoverable), then the trashed file is restored.
+//
+// Failures stay in trash. All four lists are non-nil.
+func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkipped, failed []purgeResult, conflicts []restoreConflict) {
+	restored = []restoreResult{}
+	skipped = []restoreSkipped{}
+	failed = []purgeResult{}
 	trash, err := store.ListFiles(true)
 	if err != nil {
-		return nil, []purgeResult{{Error: err.Error()}}
+		return restored, skipped, []purgeResult{{Error: err.Error()}}, nil
 	}
+	// Newest first: the newest trashed copy of a path is the one
+	// that comes back (it was deleted last, so it is the latest
+	// version that existed).
+	sort.Slice(trash, func(i, j int) bool {
+		di, dj := trash[i].DeletedAt, trash[j].DeletedAt
+		if di != nil && dj != nil && *di != *dj {
+			return *di > *dj
+		}
+		if trash[i].CreatedAt != trash[j].CreatedAt {
+			return trash[i].CreatedAt > trash[j].CreatedAt
+		}
+		return trash[i].ID > trash[j].ID
+	})
+	// Resolve each item's target folder (dangling -> root) and
+	// detect live conflicts + intra-trash duplicates before
+	// restoring anything.
+	seen := map[string]bool{}
+	type item struct {
+		f      FileRow
+		target string
+		live   *fileRecord
+	}
+	var items []item
 	for _, f := range trash {
-		// A trashed file whose folder was deleted while it sat in
-		// trash comes back to the root: its folder_id would dangle
-		// otherwise (folders have no trash state of their own).
-		if f.FolderID != "" {
-			if _, err := store.GetFolder(f.FolderID); err != nil {
-				store.MoveFile(f.ID, "")
+		target := f.FolderID
+		if target != "" {
+			if _, err := store.GetFolder(target); err != nil {
+				target = ""
 			}
+		}
+		key := target + "\x00" + f.Name
+		if seen[key] {
+			skipped = append(skipped, restoreSkipped{ID: f.ID, Name: f.Name, Reason: "duplicate"})
+			continue
+		}
+		seen[key] = true
+		var live *fileRecord
+		if l, err := store.LiveFileByPath(target, f.Name); err == nil {
+			live = l
+		}
+		items = append(items, item{f: f, target: target, live: live})
+	}
+	for _, it := range items {
+		if it.live == nil {
+			continue
+		}
+		conflicts = append(conflicts, restoreConflict{
+			ID: it.f.ID, Name: it.f.Name, Path: displayName(it.f),
+			Existing: conflictExisting{ID: it.live.ID, Name: it.live.Name, Size: it.live.Size, CreatedAt: it.live.CreatedAt},
+		})
+	}
+	if !overwrite && len(conflicts) > 0 {
+		// Nothing restored: the retry after the prompt sees the
+		// same trash.
+		return []restoreResult{}, []restoreSkipped{}, []purgeResult{}, conflicts
+	}
+	now := time.Now().Unix()
+	for _, it := range items {
+		f := it.f
+		if it.target != f.FolderID {
+			store.MoveFile(f.ID, it.target)
+		}
+		overwrote := ""
+		if it.live != nil {
+			// The live file is displaced to trash first, so a
+			// crash between the two writes leaves both versions
+			// in trash — never two live files at one path.
+			if err := store.SoftDelete(it.live.ID, now); err != nil {
+				failed = append(failed, purgeResult{ID: f.ID, Name: f.Name, Error: err.Error()})
+				continue
+			}
+			overwrote = it.live.ID
 		}
 		if err := store.Restore(f.ID); err != nil {
 			failed = append(failed, purgeResult{ID: f.ID, Name: f.Name, Error: err.Error()})
 			continue
 		}
-		restored = append(restored, purgeResult{ID: f.ID, Name: f.Name})
+		restored = append(restored, restoreResult{ID: f.ID, Name: f.Name, Overwrote: overwrote})
 	}
-	if restored == nil {
-		restored = []purgeResult{}
-	}
-	if failed == nil {
-		failed = []purgeResult{}
-	}
-	return restored, failed
+	return restored, skipped, failed, nil
 }
 
 // handleReconcile now does real reconciliation work (serialized by
@@ -2136,6 +2538,50 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "file or folder not found")
 		return
 	}
+	// Overwrite pre-check for the web UI (v0.14.6): which of these
+	// (folder_id, name) targets already hold a live file. The UI
+	// calls it before an upload batch, lists the conflicts once,
+	// and only uploads the rest when the user cancels. POST
+	// /api/files/check-conflicts {"files":[{"folder_id","name"}]}.
+	if len(parts) == 1 && parts[0] == "check-conflicts" && r.Method == http.MethodPost {
+		data, err := readBody(r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		rawFiles, _ := data["files"].([]any)
+		conflicts := []checkConflict{}
+		for _, rf := range rawFiles {
+			m, _ := rf.(map[string]any)
+			if m == nil {
+				writeErr(w, http.StatusBadRequest, "files must be [{folder_id, name}]")
+				return
+			}
+			folderID := strings.TrimSpace(strField(m, "folder_id"))
+			name := strings.TrimSpace(strField(m, "name"))
+			if err := validateFileName(name); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if folderID != "" {
+				if _, err := store.GetFolder(folderID); err != nil {
+					writeErr(w, http.StatusBadRequest, "folder not found")
+					return
+				}
+			}
+			if live, err := store.LiveFileByPath(folderID, name); err == nil {
+				conflicts = append(conflicts, checkConflict{
+					FolderID: folderID, Name: name, Path: displayName(live.FileRow),
+					Existing: conflictExisting{ID: live.ID, Name: live.Name, Size: live.Size, CreatedAt: live.CreatedAt},
+				})
+			} else if !errors.Is(err, ErrNotFound) {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"conflicts": conflicts})
+		return
+	}
 	// Empty the trash: purge every trashed file, report per-file
 	// outcomes. Serialized with reconcile by the same mutex.
 	if len(parts) == 1 && parts[0] == "purge-all" && r.Method == http.MethodPost {
@@ -2150,15 +2596,39 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	}
 	// Restore the whole trash: every trashed file back to completed,
 	// dangling folders re-parented to the root. Serialized with
-	// reconcile by the same mutex.
+	// reconcile by the same mutex. A target path that already holds
+	// a live file is a 409 with the conflict list (nothing
+	// restored) unless the body carries {"overwrite": true} — the
+	// UI prompts on the 409 and retries with the flag.
 	if len(parts) == 1 && parts[0] == "restore-all" && r.Method == http.MethodPost {
+		overwrite := false
+		if data, err := readBody(r); err == nil {
+			if v, ok := data["overwrite"].(bool); ok {
+				overwrite = v
+			}
+		}
 		reconcileMu.Lock()
-		restored, failed := restoreAll()
+		restored, skipped, failed, conflicts := restoreAll(overwrite)
 		reconcileMu.Unlock()
+		if len(conflicts) > 0 {
+			recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore-all", Result: "failed",
+				Error:   "target already has a live file with this name",
+				Detail:  fmt.Sprintf(`{"conflicts":%d}`, len(conflicts))})
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     "some files already exist at their target location",
+				"conflicts": conflicts})
+			return
+		}
+		overwritten := 0
+		for _, r := range restored {
+			if r.Overwrote != "" {
+				overwritten++
+			}
+		}
 		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore-all", Result: "ok",
-			Detail: fmt.Sprintf(`{"restored":%d,"failed":%d}`, len(restored), len(failed))})
+			Detail: fmt.Sprintf(`{"restored":%d,"skipped":%d,"failed":%d,"overwritten":%d}`, len(restored), len(skipped), len(failed), overwritten)})
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "restored": restored, "failed": failed})
+			"ok": true, "restored": restored, "skipped": skipped, "failed": failed})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "purge" && r.Method == http.MethodPost {
@@ -2227,6 +2697,12 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "file is not in trash")
 			return
 		}
+		overwrite := false
+		if data, err := readBody(r); err == nil {
+			if v, ok := data["overwrite"].(bool); ok {
+				overwrite = v
+			}
+		}
 		// A trashed file whose folder was deleted while it sat in
 		// trash comes back to the root: its folder_id would dangle
 		// otherwise (folders have no trash state of their own).
@@ -2234,6 +2710,32 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			if _, err := store.GetFolder(f.FolderID); err != nil {
 				store.MoveFile(fid, "")
 			}
+		}
+		// Restoring onto a live file at the same path would make
+		// two live files (v0.14.6): without {"overwrite": true}
+		// it is a 409 with the conflict, and the UI prompts and
+		// retries; with it, the live file is displaced to trash
+		// first, so the displaced version stays recoverable.
+		now := time.Now().Unix()
+		overwrote := ""
+		if live, err := store.LiveFileByPath(f.FolderID, f.Name); err == nil && live.ID != fid {
+			if !overwrite {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": "target already has a live file with this name",
+					"conflict": map[string]any{
+						"file_id": live.ID, "name": live.Name, "size": live.Size,
+						"path": displayName(live.FileRow)},
+				})
+				return
+			}
+			if err := store.SoftDelete(live.ID, now); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			overwrote = live.ID
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 		if err := store.Restore(fid); err != nil {
 			if errors.Is(err, ErrWrongState) {
@@ -2243,9 +2745,17 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		detail := ""
+		if overwrote != "" {
+			detail = fmt.Sprintf(`{"overwrote":%q}`, overwrote)
+		}
 		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
-			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
+			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok", Detail: detail})
+		resp := map[string]any{"ok": true, "file_id": fid}
+		if overwrote != "" {
+			resp["overwrote"] = overwrote
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if len(parts) == 2 && parts[1] == "rename" && r.Method == http.MethodPost {
@@ -2270,6 +2780,15 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		oldName := f.Name
+		// Renaming onto a live file at the same path would make
+		// two live files (v0.14.6): the rename is a 409 instead.
+		if live, err := store.LiveFileByPath(f.FolderID, name); err == nil && live.ID != fid {
+			writeErr(w, http.StatusConflict, "a file with this name already exists here")
+			return
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		if err := store.SetFileFolderAndName(fid, f.FolderID, name); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -2296,6 +2815,19 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		if folderID != "" {
 			if _, err := store.GetFolder(folderID); err != nil {
 				writeErr(w, http.StatusBadRequest, "target folder not found")
+				return
+			}
+		}
+		// Moving a live file onto a live file at the same path
+		// would make two live files (v0.14.6): the move is a 409
+		// instead. (DAV MOVE is unaffected: it soft-deletes the
+		// destination first, like a replace.)
+		if f.Status == "completed" {
+			if live, err := store.LiveFileByPath(folderID, f.Name); err == nil && live.ID != fid {
+				writeErr(w, http.StatusConflict, "a file with this name already exists in the target folder")
+				return
+			} else if err != nil && !errors.Is(err, ErrNotFound) {
+				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
 		}

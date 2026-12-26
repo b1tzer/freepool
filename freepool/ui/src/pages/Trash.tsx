@@ -18,12 +18,22 @@ import {
   FileToolbar,
   fileItemFromRow,
   folderItemFromEntry,
+  formatConflictItem,
   type FileBulkAction,
   type FileItem,
   type FileMenuAction,
   type FileSortKey,
 } from "@/components/file-manager";
-import { fetchFolder, purgeAll, purgeFile, restoreAll, restoreFile, starItem } from "@/lib/api";
+import {
+  ApiError,
+  fetchFolder,
+  purgeAll,
+  purgeFile,
+  restoreAll,
+  restoreFile,
+  starItem,
+  type RestoreConflict,
+} from "@/lib/api";
 import type { FolderView } from "@/lib/types";
 
 export function TrashPage({
@@ -96,25 +106,145 @@ export function TrashPage({
     return [...items].sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
   }, [items, sortKey, sortDesc]);
 
+  // Overwrite confirmation for restores (v0.14.6): a 409 from the
+  // backend means the target path already holds a live file.
+  // `restoreConflicts` covers single + bulk restores (ids to retry
+  // with overwrite); `restoreAllConflicts` covers restore-all.
+  const [restoreConflicts, setRestoreConflicts] = useState<{ ids: string[]; conflicts: RestoreConflict[] } | null>(null);
+  const [restoreAllConflicts, setRestoreAllConflicts] = useState<RestoreConflict[] | null>(null);
+
+  // The single-restore 409 carries one `conflict` (the live file);
+  // normalise it to the RestoreConflict shape the dialog uses.
+  const conflictFromBody = (trashedId: string, body: unknown): RestoreConflict | null => {
+    const c = (body as { conflict?: { file_id?: string; name?: string; size?: number; path?: string } } | null)?.conflict;
+    if (!c || !c.file_id || !c.name || !c.path) return null;
+    return {
+      id: trashedId,
+      name: c.name,
+      path: c.path,
+      existing: { id: c.file_id, name: c.name, size: c.size ?? 0 },
+    };
+  };
+
   const doRestore = async (id: string) => {
     try {
       await restoreFile(id);
       toast.success("已恢复");
       void load();
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        const conflict = conflictFromBody(id, e.body);
+        if (conflict) {
+          setRestoreConflicts({ ids: [id], conflicts: [conflict] });
+          return;
+        }
+      }
       toast.error(`恢复失败：${(e as Error).message}`);
     }
   };
 
   const doBulkRestore = async (targets: FileItem[]) => {
+    const conflicts: RestoreConflict[] = [];
+    const conflictIds: string[] = [];
+    let ok = 0;
+    for (const t of targets) {
+      try {
+        await restoreFile(t.id);
+        ok += 1;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          const conflict = conflictFromBody(t.id, e.body);
+          if (conflict) {
+            conflicts.push(conflict);
+            conflictIds.push(t.id);
+            continue;
+          }
+        }
+        toast.error(`恢复「${t.name}」失败：${(e as Error).message}`);
+      }
+    }
+    if (ok > 0) toast.success(`已恢复 ${ok} 个文件`);
+    if (conflicts.length > 0) setRestoreConflicts({ ids: conflictIds, conflicts });
+    void load();
+  };
+
+  const confirmRestoreConflicts = async () => {
+    if (!restoreConflicts) return;
+    const ids = restoreConflicts.ids;
+    setRestoreConflicts(null);
+    let ok = 0;
+    for (const id of ids) {
+      try {
+        await restoreFile(id, { overwrite: true });
+        ok += 1;
+      } catch (e) {
+        toast.error(`恢复失败：${(e as Error).message}`);
+      }
+    }
+    if (ok > 0) toast.success(`已覆盖恢复 ${ok} 个文件`);
+    void load();
+  };
+
+  const cancelRestoreConflicts = () => {
+    setRestoreConflicts(null);
+    toast.info("已取消恢复冲突文件。");
+  };
+
+  const restoreAllSuccessToast = (d: {
+    restored?: Array<{ overwrote?: string }>;
+    skipped?: unknown[];
+    failed?: unknown[];
+  }) => {
+    const ok = (d.restored || []).length;
+    const overwritten = (d.restored || []).filter((r) => r.overwrote).length;
+    const skipped = (d.skipped || []).length;
+    const bad = (d.failed || []).length;
+    toast.success(
+      `已恢复 ${ok} 个文件${overwritten ? `，覆盖 ${overwritten} 个` : ""}${skipped ? `，跳过 ${skipped} 个重复文件` : ""}${bad ? `，失败 ${bad} 个` : ""}`,
+    );
+  };
+
+  // v0.14.6: restore-all prompts on conflict instead of silently
+  // overwriting. Restoring deletes nothing, but overwriting a
+  // live file does — so a 409 lists every conflict and restores
+  // nothing; confirming retries the whole batch with overwrite.
+  const doRestoreAll = async () => {
+    if (items.length === 0) {
+      toast("回收站为空");
+      return;
+    }
     try {
-      for (const t of targets) await restoreFile(t.id);
-      toast.success(`已恢复 ${targets.length} 个文件`);
+      const d = await restoreAll();
+      restoreAllSuccessToast(d);
+      void load();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        const conflicts = (e.body as { conflicts?: RestoreConflict[] } | null)?.conflicts;
+        if (conflicts && conflicts.length > 0) {
+          setRestoreAllConflicts(conflicts);
+          return;
+        }
+      }
+      toast.error(`恢复失败：${(e as Error).message}`);
+      void load();
+    }
+  };
+
+  const confirmRestoreAllConflicts = async () => {
+    setRestoreAllConflicts(null);
+    try {
+      const d = await restoreAll({ overwrite: true });
+      restoreAllSuccessToast(d);
       void load();
     } catch (e) {
       toast.error(`恢复失败：${(e as Error).message}`);
       void load();
     }
+  };
+
+  const cancelRestoreAllConflicts = () => {
+    setRestoreAllConflicts(null);
+    toast.info("已取消全部恢复。");
   };
 
   const doPurge = async () => {
@@ -153,25 +283,6 @@ export function TrashPage({
       void load();
     } catch (e) {
       toast.error(`清空失败：${(e as Error).message}`);
-    }
-  };
-
-  // v0.14.2: restore everything at once. No confirm dialog —
-  // restoring deletes nothing and a mistaken restore can be undone.
-  const doRestoreAll = async () => {
-    if (items.length === 0) {
-      toast("回收站为空");
-      return;
-    }
-    try {
-      const d = await restoreAll();
-      const ok = (d.restored || []).length;
-      const bad = (d.failed || []).length;
-      toast.success(`已恢复 ${ok} 个文件${bad ? `，失败 ${bad} 个` : ""}`);
-      void load();
-    } catch (e) {
-      toast.error(`恢复失败：${(e as Error).message}`);
-      void load();
     }
   };
 
@@ -288,6 +399,30 @@ export function TrashPage({
         confirmLabel="清空"
         onConfirm={() => void doPurgeAll()}
         onClose={() => setPurgeAllOpen(false)}
+      />
+
+      {/* Overwrite confirmation (v0.14.6): the target location
+      already holds a live file with the same name. Confirming
+      restores with overwrite (the live file moves to trash);
+      cancelling leaves the conflicting file in trash. */}
+      <ConfirmDialog
+        open={restoreConflicts !== null}
+        title="目标位置已存在同名文件"
+        description="恢复将覆盖已有文件，旧版本将被移入回收站。确认覆盖恢复以下文件？"
+        confirmLabel="覆盖恢复"
+        items={(restoreConflicts?.conflicts ?? []).map((c) => formatConflictItem(c.path, c.existing.size))}
+        onConfirm={() => void confirmRestoreConflicts()}
+        onClose={cancelRestoreConflicts}
+      />
+
+      <ConfirmDialog
+        open={restoreAllConflicts !== null}
+        title="目标位置已存在同名文件"
+        description="恢复将覆盖已有文件，旧版本将被移入回收站。确认覆盖恢复以下文件？"
+        confirmLabel="覆盖恢复"
+        items={(restoreAllConflicts ?? []).map((c) => formatConflictItem(c.path, c.existing.size))}
+        onConfirm={() => void confirmRestoreAllConflicts()}
+        onClose={cancelRestoreAllConflicts}
       />
     </div>
   );

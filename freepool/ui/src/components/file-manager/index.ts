@@ -14,6 +14,7 @@ export {
   FolderDeletedDialog,
   MoveDialog,
   RenameDialog,
+  formatConflictItem,
   validateFolderName,
 } from "./FileDialogs";
 export { FileTypeIcon, FolderBadge, fileType } from "./FileIcon";
