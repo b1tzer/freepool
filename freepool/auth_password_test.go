@@ -11,6 +11,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -287,6 +288,113 @@ func TestPasswordChangeUsername(t *testing.T) {
 	pw, _ := cfg["password_login"].(map[string]any)
 	if pw["username"] != "ken" || pw["password_set"] != false {
 		t.Fatalf("auth-config password_login wrong: %+v", pw)
+	}
+}
+
+// cookieSession builds an OAuth-style signed session cookie
+// (github/b1tzer) and returns it with the CSRF token GET /api/csrf
+// issues for that session — the same pair a browser logged in via
+// OAuth holds.
+func cookieSession(t *testing.T) (*http.Cookie, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	setSessionCookie(rec, httptest.NewRequest("GET", "/", nil), "github", "b1tzer")
+	var session *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			session = c
+		}
+	}
+	if session == nil {
+		t.Fatal("no session cookie issued")
+	}
+	req := httptest.NewRequest("GET", "/api/csrf", nil)
+	req.AddCookie(session)
+	rec2 := httptest.NewRecorder()
+	handleCSRF(rec2, req)
+	if rec2.Code != 200 {
+		t.Fatalf("GET /api/csrf: %d", rec2.Code)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode csrf: %v", err)
+	}
+	csrf, _ := out["csrf_token"].(string)
+	if csrf == "" {
+		t.Fatal("empty csrf token for session caller")
+	}
+	return session, csrf
+}
+
+// doCookieRequest calls a handler as a cookie-session user,
+// optionally with extra headers (e.g. X-CSRF-Token).
+func doCookieRequest(h http.HandlerFunc, method, target, body string, session *http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	if session != nil {
+		req.AddCookie(session)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
+func TestPasswordChangeCSRF(t *testing.T) {
+	// v0.14.1: the frontend change-username / change-password
+	// calls shipped without the CSRF header, so every OAuth
+	// (cookie-session) user got 403 "missing or invalid CSRF
+	// token" from Settings → 账号安全 while Bearer callers were
+	// unaffected. The backend already enforces the check; this
+	// test pins the contract both calls must satisfy.
+	setupPasswordTest(t)
+	session, csrf := cookieSession(t)
+	csrfHeaders := map[string]string{"X-CSRF-Token": csrf}
+	wrongHeaders := map[string]string{"X-CSRF-Token": "wrong"}
+
+	// change-username, cookie session, no CSRF header -> 403.
+	rec := doCookieRequest(handleAuthChangeUsername, "POST", "/api/auth/change-username",
+		fmt.Sprintf(`{"username":"ken","password":%q}`, token), session, nil)
+	if rec.Code != 403 {
+		t.Fatalf("username change without CSRF: %d, want 403", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "CSRF") {
+		t.Fatalf("403 should name CSRF: %s", rec.Body.String())
+	}
+	// Wrong CSRF token -> 403.
+	rec = doCookieRequest(handleAuthChangeUsername, "POST", "/api/auth/change-username",
+		fmt.Sprintf(`{"username":"ken","password":%q}`, token), session, wrongHeaders)
+	if rec.Code != 403 {
+		t.Fatalf("username change with wrong CSRF: %d, want 403", rec.Code)
+	}
+	// Correct CSRF token -> 200, username renamed.
+	rec = doCookieRequest(handleAuthChangeUsername, "POST", "/api/auth/change-username",
+		fmt.Sprintf(`{"username":"ken","password":%q}`, token), session, csrfHeaders)
+	if rec.Code != 200 {
+		t.Fatalf("username change with CSRF: %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// change-password, cookie session, no CSRF header -> 403.
+	rec = doCookieRequest(handleAuthChangePassword, "POST", "/api/auth/change-password",
+		fmt.Sprintf(`{"current_password":%q,"new_password":"new-password-123"}`, token), session, nil)
+	if rec.Code != 403 {
+		t.Fatalf("password change without CSRF: %d, want 403", rec.Code)
+	}
+	// Wrong CSRF token -> 403.
+	rec = doCookieRequest(handleAuthChangePassword, "POST", "/api/auth/change-password",
+		fmt.Sprintf(`{"current_password":%q,"new_password":"new-password-123"}`, token), session, wrongHeaders)
+	if rec.Code != 403 {
+		t.Fatalf("password change with wrong CSRF: %d, want 403", rec.Code)
+	}
+	// Correct CSRF token -> 200; the new password works.
+	rec = doCookieRequest(handleAuthChangePassword, "POST", "/api/auth/change-password",
+		fmt.Sprintf(`{"current_password":%q,"new_password":"new-password-123"}`, token), session, csrfHeaders)
+	if rec.Code != 200 {
+		t.Fatalf("password change with CSRF: %d: %s", rec.Code, rec.Body.String())
+	}
+	if tok := loginSession(t, "ken", "new-password-123"); tok == "" {
+		t.Fatal("login with the new password failed")
 	}
 }
 

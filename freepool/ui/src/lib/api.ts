@@ -56,6 +56,26 @@ function postJSON<T>(path: string, body: unknown, extraHeaders: Record<string, s
   });
 }
 
+// v0.14.1: cookie sessions (OAuth) need the double-submit CSRF
+// token on state-changing calls; Bearer callers are exempt (the
+// token itself is the credential, and GET /api/csrf returns no
+// token for them). The header is only attached when a token comes
+// back, so a CSRF fetch failure degrades to the server's own 403
+// instead of failing the call here.
+async function csrfHeaders(): Promise<Record<string, string>> {
+  if (token) return {};
+  try {
+    const c = await request<{ csrf_token?: string }>("/api/csrf");
+    return c.csrf_token ? { "X-CSRF-Token": c.csrf_token } : {};
+  } catch {
+    return {};
+  }
+}
+
+async function postJSONWithCSRF<T>(path: string, body: unknown): Promise<T> {
+  return postJSON<T>(path, body, await csrfHeaders());
+}
+
 // ---- auth / boot ----
 
 export function fetchAuthConfig(): Promise<AuthConfig> {
@@ -100,15 +120,15 @@ export async function login(username: string, password: string): Promise<string>
   return t;
 }
 
-export function changePassword(currentPassword: string, newPassword: string): Promise<unknown> {
-  return postJSON("/api/auth/change-password", {
+export async function changePassword(currentPassword: string, newPassword: string): Promise<unknown> {
+  return postJSONWithCSRF("/api/auth/change-password", {
     current_password: currentPassword,
     new_password: newPassword,
   });
 }
 
-export function changeUsername(username: string, password: string): Promise<unknown> {
-  return postJSON("/api/auth/change-username", { username, password });
+export async function changeUsername(username: string, password: string): Promise<unknown> {
+  return postJSONWithCSRF("/api/auth/change-username", { username, password });
 }
 
 export function fetchQuota(): Promise<QuotaResponse> {
@@ -318,12 +338,7 @@ export function fetchSettings(): Promise<SettingsResponse> {
 
 export async function saveSettings(body: unknown): Promise<SettingsResponse> {
   // Cookie sessions need a CSRF token; Bearer callers are exempt.
-  const headers: Record<string, string> = {};
-  if (!token) {
-    const c = await request<{ csrf_token?: string }>("/api/csrf");
-    if (c.csrf_token) headers["X-CSRF-Token"] = c.csrf_token;
-  }
-  return postJSON<SettingsResponse>("/api/settings", body, headers);
+  return postJSON<SettingsResponse>("/api/settings", body, await csrfHeaders());
 }
 
 // ---- upload: intent -> PUT (direct to backend) -> complete ----
