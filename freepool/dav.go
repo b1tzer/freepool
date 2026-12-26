@@ -543,7 +543,9 @@ func davLazyComplete(folderID, name string) (*fileRecord, error) {
 			}
 		}
 	}
-	if _, ierr := completeUpload(best.ID); ierr != nil {
+	// No request in scope here (davResolve has none): the entry
+	// is written without source fields, like the migration worker.
+	if _, ierr := completeUpload(nil, "", best.ID); ierr != nil {
 		return nil, nil
 	}
 	// Overwrite: an older completed file at this path is trashed.
@@ -1670,6 +1672,7 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 		Name: name, FolderID: parentID, Size: size, ContentType: ctype,
 		BackendName: st.DavBackend, ServerEndpoint: true,
 		LeaseSeconds: int64(MultipartLeaseSeconds),
+		R:            r, Endpoint: "DAV PUT",
 	})
 	if ierr != nil {
 		davPutError(w, ierr)
@@ -1696,7 +1699,7 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 		davError(w, http.StatusBadGateway, fmt.Sprintf("backend PUT returned %d: %s", code, strings.TrimSpace(string(respBody))))
 		return
 	}
-	if _, ierr := completeUpload(intent.FileID); ierr != nil {
+	if _, ierr := completeUpload(r, "DAV PUT", intent.FileID); ierr != nil {
 		davPutError(w, ierr)
 		return
 	}
@@ -1711,7 +1714,7 @@ func davHandlePutRelay(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 		davError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "dav-put", FileID: intent.FileID,
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-put", FileID: intent.FileID,
 		Name:    displayName(FileRow{ID: intent.FileID, Name: name, FolderID: parentID}),
 		Backend: intent.Backend, ObjKey: intent.Key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d}`, size)})
@@ -1758,7 +1761,7 @@ func davHandleDelete(w http.ResponseWriter, r *http.Request, p davParsedPath, st
 			return
 		}
 		store.DeletePropsFor("file", t.file.ID)
-		recordAudit(AuditEntry{Action: "dav-delete", FileID: t.file.ID, Name: displayName(t.file.FileRow),
+		recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-delete", FileID: t.file.ID, Name: displayName(t.file.FileRow),
 			Backend: t.file.Backend, ObjKey: t.file.ObjKey, Result: "ok"})
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1790,7 +1793,7 @@ func davHandleDelete(w http.ResponseWriter, r *http.Request, p davParsedPath, st
 	for _, id := range fileIDs {
 		store.DeletePropsFor("file", id)
 	}
-	recordAudit(AuditEntry{Action: "dav-delete", Name: t.vpath, Result: "ok",
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-delete", Name: t.vpath, Result: "ok",
 		Detail: fmt.Sprintf(`{"files_trashed":%d}`, filesTrashed)})
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1843,7 +1846,7 @@ func davHandleMkcol(w http.ResponseWriter, r *http.Request, p davParsedPath, st 
 		davError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "dav-mkcol", Name: "/" + strings.Join(p.segments, "/"), Result: "ok"})
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-mkcol", Name: "/" + strings.Join(p.segments, "/"), Result: "ok"})
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -1985,7 +1988,7 @@ func davHandleMove(w http.ResponseWriter, r *http.Request, p davParsedPath, st S
 		}
 	}
 	if isCopy {
-		if code, err := davCopyResource(src, dstParentID, dstName, st); err != nil {
+		if code, err := davCopyResource(r, src, dstParentID, dstName, st); err != nil {
 			davError(w, code, err.Error())
 			return
 		}
@@ -1995,7 +1998,7 @@ func davHandleMove(w http.ResponseWriter, r *http.Request, p davParsedPath, st S
 			return
 		}
 	}
-	recordAudit(AuditEntry{Action: "dav-" + strings.ToLower(action), Name: src.vpath + " -> " + "/" + strings.Join(dstSegs, "/"), Result: "ok"})
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-" + strings.ToLower(action), Name: src.vpath + " -> " + "/" + strings.Join(dstSegs, "/"), Result: "ok"})
 	if created {
 		w.WriteHeader(http.StatusCreated)
 		return
@@ -2058,13 +2061,15 @@ func davMoveResource(src *davTarget, dstParentID, dstName string) (int, error) {
 // davCopyResource copies a resolved source to (dstParentID, dstName).
 // Files are same-backend only: the destination row is created on
 // the source file's backend, so a dav_backend pin to a different
-// backend is a 502. Folders copy recursively.
-func davCopyResource(src *davTarget, dstParentID, dstName string, st Settings) (int, error) {
+// backend is a 502. Folders copy recursively. r names the
+// triggering COPY request for the audit entries completeUpload
+// writes for each copied file.
+func davCopyResource(r *http.Request, src *davTarget, dstParentID, dstName string, st Settings) (int, error) {
 	if src.isFile {
 		if st.DavBackend != "" && st.DavBackend != src.file.Backend {
 			return http.StatusBadGateway, fmt.Errorf("COPY is same-backend only: source is on %s, WebDAV is pinned to %s", src.file.Backend, st.DavBackend)
 		}
-		return davCopyFile(src.file, dstParentID, dstName)
+		return davCopyFile(r, src.file, dstParentID, dstName)
 	}
 	now := time.Now().Unix()
 	dst := &Folder{ID: randomID(), ParentID: dstParentID, Name: dstName, CreatedAt: now, UpdatedAt: now}
@@ -2081,7 +2086,7 @@ func davCopyResource(src *davTarget, dstParentID, dstName string, st Settings) (
 	}
 	for _, sub := range subs {
 		s := sub
-		if code, err := davCopyResource(&davTarget{folder: &s, folderID: s.ID, name: s.Name}, dst.ID, s.Name, st); err != nil {
+		if code, err := davCopyResource(r, &davTarget{folder: &s, folderID: s.ID, name: s.Name}, dst.ID, s.Name, st); err != nil {
 			return code, err
 		}
 	}
@@ -2094,7 +2099,7 @@ func davCopyResource(src *davTarget, dstParentID, dstName string, st Settings) (
 			continue
 		}
 		fr := f
-		if code, err := davCopyFile(&fileRecord{FileRow: fr}, dst.ID, fr.Name); err != nil {
+		if code, err := davCopyFile(r, &fileRecord{FileRow: fr}, dst.ID, fr.Name); err != nil {
 			return code, err
 		}
 	}
@@ -2127,7 +2132,7 @@ func davBackendHeadSize(b *Backend, ak, sk, key string) (int64, bool) {
 // backend without CopyObject (pool-agent) answers 200 while
 // storing an empty body, so the copied object's size is HEAD-checked
 // first and a mismatch falls through to the relayed copy.
-func davCopyFile(src *fileRecord, dstParentID, dstName string) (int, error) {
+func davCopyFile(r *http.Request, src *fileRecord, dstParentID, dstName string) (int, error) {
 	now := time.Now().Unix()
 	expires := now + int64(MultipartLeaseSeconds)
 	fid := randomID()
@@ -2149,7 +2154,7 @@ func davCopyFile(src *fileRecord, dstParentID, dstName string) (int, error) {
 	code, _, err := signedCopyObject(ak, sk, b.Endpoint, src.Bucket, src.Bucket, src.ObjKey, fid, b.Region)
 	if err == nil && code == 200 {
 		if n, ok := davBackendHeadSize(b, ak, sk, fid); ok && n == src.Size {
-			if _, ierr := completeUpload(fid); ierr != nil {
+			if _, ierr := completeUpload(r, "DAV COPY", fid); ierr != nil {
 				return davIntentStatus(ierr), fmt.Errorf("completing copy: %s", ierr.msg)
 			}
 			return 0, nil
@@ -2176,7 +2181,7 @@ func davCopyFile(src *fileRecord, dstParentID, dstName string) (int, error) {
 	if putCode != 200 {
 		return http.StatusBadGateway, fmt.Errorf("backend PUT for copy returned %d: %s", putCode, strings.TrimSpace(string(putBody)))
 	}
-	if _, ierr := completeUpload(fid); ierr != nil {
+	if _, ierr := completeUpload(r, "DAV COPY", fid); ierr != nil {
 		return davIntentStatus(ierr), fmt.Errorf("completing copy: %s", ierr.msg)
 	}
 	return 0, nil
@@ -2267,7 +2272,7 @@ func davHandleLock(w http.ResponseWriter, r *http.Request, p davParsedPath, st S
 		davError(w, 423, "already locked by "+conflict.Token)
 		return
 	}
-	recordAudit(AuditEntry{Action: "dav-lock", Name: t.vpath, Result: "ok"})
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-lock", Name: t.vpath, Result: "ok"})
 	davWriteLockResponse(w, l)
 }
 
@@ -2313,7 +2318,7 @@ func davHandleUnlock(w http.ResponseWriter, r *http.Request, p davParsedPath, st
 		return
 	}
 	davLocks.release(tok)
-	recordAudit(AuditEntry{Action: "dav-unlock", Name: t.vpath, Result: "ok"})
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-unlock", Name: t.vpath, Result: "ok"})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -2440,7 +2445,7 @@ func davHandleProppatch(w http.ResponseWriter, r *http.Request, p davParsedPath,
 		b.WriteString(davPropstat(props, status, nsIndex, &nsCounter))
 	}
 	b.WriteString(`</D:response></D:multistatus>`)
-	recordAudit(AuditEntry{Action: "dav-proppatch", Name: t.vpath, Result: "ok"})
+	recordAuditReq(r, davEndpoint(r), AuditEntry{Action: "dav-proppatch", Name: t.vpath, Result: "ok"})
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(207)
 	fmt.Fprint(w, b.String())

@@ -116,6 +116,16 @@ export interface AuditEntry {
   detail?: string;
   result: string;
   error?: string;
+  // ---- request source (v0.14.3; see freepool/store.go) ----
+  // Raw request values + labels derived from the User-Agent.
+  // Entries written without an HTTP request (e.g. the background
+  // migration worker) leave these empty.
+  client_ip?: string;
+  user_agent?: string;
+  client?: string;
+  platform?: string;
+  endpoint?: string;
+  actor?: string;
 }
 
 export interface ProviderSettings {

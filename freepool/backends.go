@@ -334,11 +334,19 @@ func saveBackendList(all []Backend) error {
 // the backend holds no files (plain delete) or moved/discarded them
 // (migration / force-delete). It never touches the remote node.
 func deleteBackendInternal(name string) error {
+	return deleteBackendInternalReq(nil, "", name)
+}
+
+// deleteBackendInternalReq is deleteBackendInternal for an HTTP
+// trigger: r/endpoint name the request for the audit entry. A nil
+// request (the migration worker finishing a migrate-then-delete)
+// writes the entry without source fields.
+func deleteBackendInternalReq(r *http.Request, endpoint string, name string) error {
 	if err := store.DeleteBackend(name); err != nil {
 		return err
 	}
 	deleteBackendCreds(name)
-	recordAudit(AuditEntry{Action: "backend-delete", Backend: name, Result: "ok"})
+	recordAuditReq(r, endpoint, AuditEntry{Action: "backend-delete", Backend: name, Result: "ok"})
 	return nil
 }
 
@@ -439,7 +447,7 @@ func handleBackendAdd(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "backend-add", Backend: name, Result: "ok",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "backend-add", Backend: name, Result: "ok",
 			Detail: fmt.Sprintf(`{"kind":"disk","endpoint":%q,"reachable":%v}`, endpoint, reachable)})
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"backend":        b,
@@ -493,7 +501,7 @@ func handleBackendAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "backend-add", Backend: name, Result: "ok",
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "backend-add", Backend: name, Result: "ok",
 		Detail: fmt.Sprintf(`{"kind":"s3","endpoint":%q,"bucket":%q}`, endpoint, bucket)})
 	writeJSON(w, http.StatusCreated, map[string]any{"backend": b})
 }
@@ -688,7 +696,7 @@ func handleBackendCheck(w http.ResponseWriter, r *http.Request, b Backend) {
 				if err := saveBackendList(all); err == nil {
 					changed = true
 					b.CapacityBytes = detected
-					recordAudit(AuditEntry{Action: "backend-check", Backend: b.Name, Result: "ok",
+					recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "backend-check", Backend: b.Name, Result: "ok",
 						Detail: fmt.Sprintf(`{"capacity_bytes":%d}`, detected)})
 				}
 			}
@@ -778,7 +786,7 @@ func handleBackendDelete(w http.ResponseWriter, r *http.Request, b Backend) {
 		return
 	}
 	if total == 0 {
-		if err := deleteBackendInternal(b.Name); err != nil {
+		if err := deleteBackendInternalReq(r, restEndpoint(r), b.Name); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -803,7 +811,7 @@ func handleBackendDelete(w http.ResponseWriter, r *http.Request, b Backend) {
 		return
 	}
 	deleteBackendCreds(b.Name)
-	recordAudit(AuditEntry{Action: "backend-force-delete", Backend: b.Name, Result: "ok",
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "backend-force-delete", Backend: b.Name, Result: "ok",
 		Detail: fmt.Sprintf(`{"live":%d,"trash":%d,"intents":%d}`, dLive, dTrash, dIntents)})
 	writeJSON(w, http.StatusOK, deleteResponse(b, dLive, dTrash, dIntents, true))
 }
