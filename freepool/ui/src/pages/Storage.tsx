@@ -619,11 +619,11 @@ export function StoragePage({
   };
 
   return (
-    <div className="flex flex-col gap-[14px]">
+    <div className="flex flex-col gap-3">
       {/* Page header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">存储</h1>
+          <h1 className="text-xl font-semibold tracking-tight">存储</h1>
           <p className="mt-1 text-sm text-muted-foreground">容量、后端与节点状态</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -648,7 +648,7 @@ export function StoragePage({
           padding is exactly the design's 16px 24px at every width
           (v0.14.9: card padding no longer changes at the
           breakpoint). */}
-      <Card aria-label="存储概览" className="mt-[10px] py-0">
+      <Card aria-label="存储概览" className="mt-2 py-0">
         <CardContent className="px-6 py-4">
           {loading ? (
             <div className="flex flex-col gap-3">
@@ -705,12 +705,12 @@ export function StoragePage({
       {/* Devices */}
       <h3 className="text-base font-semibold tracking-tight">设备</h3>
       {loading ? (
-        <div className="mt-[10px] grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1">
+        <div className="mt-1 grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1">
           <Skeleton className="h-44 w-full" />
           <Skeleton className="h-44 w-full" />
         </div>
       ) : backends.length === 0 ? (
-        <div className="mt-[10px] flex flex-col items-center gap-2 rounded-xl border bg-card py-12 text-center">
+        <div className="mt-1 flex flex-col items-center gap-2 rounded-xl border bg-card py-12 text-center">
           <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
             <HardDrive className="size-7 text-primary" />
           </span>
@@ -732,7 +732,7 @@ export function StoragePage({
         </div>
       ) : (
         <div
-          className="mt-[10px] grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1"
+          className="mt-1 grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1"
           aria-label="设备列表"
         >
           {backends.map((b) => {
@@ -749,7 +749,7 @@ export function StoragePage({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") openDetail(b);
                 }}
-                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-5 shadow-sm transition-colors hover:bg-accent/40"
+                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40"
               >
                 <div className="flex items-start gap-3">
                   <span

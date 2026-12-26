@@ -698,7 +698,7 @@ export function SettingsPage({
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+        <h1 className="text-xl font-semibold tracking-tight">设置</h1>
         <p className="mt-1 text-sm text-muted-foreground">账号安全、接入方式与存储策略</p>
       </div>
       <div className="grid gap-6 lg:grid-cols-2">
