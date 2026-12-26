@@ -177,8 +177,8 @@ export function StoragePage({
   const [addName, setAddName] = useState("");
   const [addEndpoint, setAddEndpoint] = useState("");
   const [addCapacityGiB, setAddCapacityGiB] = useState("");
-  const [addBucket, setAddBucket] = useState("");
-  const [addRegion, setAddRegion] = useState("");
+  const [addBucket, setAddBucket] = useState("freepool");
+  const [addRegion, setAddRegion] = useState("auto");
   const [addAccessKey, setAddAccessKey] = useState("");
   const [addSecret, setAddSecret] = useState("");
   const [addSaving, setAddSaving] = useState(false);
@@ -293,8 +293,8 @@ export function StoragePage({
     setAddName("");
     setAddEndpoint("");
     setAddCapacityGiB("");
-    setAddBucket("");
-    setAddRegion("");
+    setAddBucket("freepool");
+    setAddRegion("auto");
     setAddAccessKey("");
     setAddSecret("");
     setAddError("");
@@ -317,9 +317,10 @@ export function StoragePage({
   const nameError = (): string => {
     const n = addName.trim();
     if (!n) return "";
-    if (!NAME_RE.test(n)) return "名称只能用小写字母、数字和 -，首尾必须是字母或数字，1–64 个字符。";
+    if (!NAME_RE.test(n)) return "名称不合法：仅限小写字母、数字与连字符，长度 1–64。";
     if (addKind === "disk" && !n.endsWith("-disk")) return "服务器后端名称必须以 -disk 结尾。";
     if (addKind === "s3" && n.endsWith("-disk")) return "S3 后端名称不能以 -disk 结尾。";
+    if (backends.some((b) => b.name === n)) return "已存在同名后端。";
     return "";
   };
 
@@ -374,11 +375,6 @@ export function StoragePage({
       setAddError("请填写地址。");
       return;
     }
-    const capGiB = addCapacityGiB.trim() === "" ? 0 : Number(addCapacityGiB);
-    if (Number.isNaN(capGiB) || capGiB < 0) {
-      setAddError("容量必须是大于等于 0 的数字（GiB）。");
-      return;
-    }
     if (addKind === "s3") {
       if (!addBucket.trim()) {
         setAddError("请填写桶名。");
@@ -388,10 +384,15 @@ export function StoragePage({
         setAddError("S3 需要填写 Access Key 和 Secret。");
         return;
       }
-      if (capGiB <= 0) {
-        setAddError("S3 需要填写容量（GiB），这是要强制执行的配额。");
-        return;
-      }
+    }
+    const capGiB = addCapacityGiB.trim() === "" ? 0 : Number(addCapacityGiB);
+    if (Number.isNaN(capGiB) || capGiB < 0) {
+      setAddError("容量必须是大于等于 0 的数字（GiB）。");
+      return;
+    }
+    if (addKind === "s3" && capGiB <= 0) {
+      setAddError("S3 后端必须填写总容量。");
+      return;
     }
     setAddSaving(true);
     setAddError("");
@@ -942,21 +943,41 @@ export function StoragePage({
       >
         <DialogContent className="max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>
-              添加设备
-              <span className="ml-2 text-sm font-normal text-muted-foreground">
-                {addStep === 1 ? "选择类型" : addStep === 2 ? "填写信息" : "完成"}
-              </span>
-            </DialogTitle>
+            <DialogTitle>添加设备</DialogTitle>
           </DialogHeader>
+          <ol className="flex flex-wrap items-center gap-2 text-sm">
+            {(
+              [
+                { n: 1, label: "选择类型" },
+                { n: 2, label: "填写信息" },
+                { n: 3, label: "完成" },
+              ] as const
+            ).map((s, i) => (
+              <li key={s.n} className="flex items-center gap-2">
+                {i > 0 && <span className="text-muted-foreground">→</span>}
+                <span
+                  className={cn(
+                    "flex size-5 items-center justify-center rounded-full border text-xs",
+                    addStep === s.n
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : s.n < addStep
+                        ? "border-primary/50 text-primary"
+                        : "text-muted-foreground",
+                  )}
+                >
+                  {s.n < addStep ? <Check className="size-3.5" /> : s.n}
+                </span>
+                <span className={addStep === s.n ? "font-medium text-foreground" : "text-muted-foreground"}>
+                  {s.label}
+                </span>
+              </li>
+            ))}
+          </ol>
           {addStep === 1 && (
             <div className="grid gap-3 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => {
-                  setAddKind("disk");
-                  setAddStep(2);
-                }}
+                onClick={() => setAddKind("disk")}
                 className={cn(
                   "flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/50",
                   addKind === "disk" && "border-primary/50",
@@ -964,47 +985,44 @@ export function StoragePage({
               >
                 <Server className="size-6 text-primary" />
                 <span className="font-medium">服务器</span>
-                <span className="text-sm text-muted-foreground">pool-agent 节点，磁盘直连</span>
+                <span className="text-sm text-muted-foreground">运行 pool-agent 的本地磁盘</span>
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setAddKind("s3");
-                  setAddStep(2);
-                }}
+                onClick={() => setAddKind("s3")}
                 className={cn(
                   "flex flex-col items-start gap-2 rounded-xl border p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/50",
                   addKind === "s3" && "border-primary/50",
                 )}
               >
                 <Cloud className="size-6 text-teal-600 dark:text-teal-400" />
-                <span className="font-medium">S3 兼容对象存储</span>
-                <span className="text-sm text-muted-foreground">R2、U3、Oracle 等 S3 桶</span>
+                <span className="font-medium">S3 对象存储</span>
+                <span className="text-sm text-muted-foreground">兼容 S3 的对象存储（R2、Oracle、U3）</span>
               </button>
             </div>
           )}
           {addStep === 2 && (
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-2">
-                <Label htmlFor="add-name">名称</Label>
+                <Label htmlFor="add-name">后端名称</Label>
                 <Input
                   id="add-name"
                   value={addName}
                   onChange={(e) => setAddName(e.target.value)}
-                  placeholder={addKind === "disk" ? "例如：gaia-disk" : "例如：u3-backup"}
+                  placeholder={addKind === "disk" ? "例如：home-disk" : "例如：backup-s3"}
                 />
                 <p className="text-xs text-muted-foreground">
-                  1–64 个字符，小写字母、数字和 -，首尾是字母或数字；
-                  {addKind === "disk" ? "服务器名称必须以 -disk 结尾。" : "S3 名称不能以 -disk 结尾。"}
+                  1–64 个字符，仅限小写字母、数字与连字符，
+                  {addKind === "disk" ? "且必须以 -disk 结尾。" : "且不能以 -disk 结尾。"}
                 </p>
               </div>
               <div className="flex flex-col gap-2">
-                <Label htmlFor="add-endpoint">{addKind === "disk" ? "服务器地址" : "S3 地址"}</Label>
+                <Label htmlFor="add-endpoint">{addKind === "disk" ? "pool-agent 地址" : "服务地址（Endpoint）"}</Label>
                 <Input
                   id="add-endpoint"
                   value={addEndpoint}
                   onChange={(e) => setAddEndpoint(e.target.value)}
-                  placeholder={addKind === "disk" ? "例如：100.112.17.123" : "https://s3.example.com"}
+                  placeholder={addKind === "disk" ? "http://192.168.1.10:3900" : "https://…"}
                 />
                 <p className="text-xs text-muted-foreground">
                   {addKind === "disk"
@@ -1015,12 +1033,11 @@ export function StoragePage({
               {addKind === "s3" && (
                 <>
                   <div className="flex flex-col gap-2">
-                    <Label htmlFor="add-bucket">桶名</Label>
+                    <Label htmlFor="add-bucket">存储桶</Label>
                     <Input
                       id="add-bucket"
                       value={addBucket}
                       onChange={(e) => setAddBucket(e.target.value)}
-                      placeholder="例如：my-bucket"
                     />
                   </div>
                   <div className="flex flex-col gap-2">
@@ -1029,11 +1046,10 @@ export function StoragePage({
                       id="add-region"
                       value={addRegion}
                       onChange={(e) => setAddRegion(e.target.value)}
-                      placeholder="auto（留空为 auto）"
                     />
                   </div>
                   <div className="flex flex-col gap-2">
-                    <Label htmlFor="add-access-key">Access Key</Label>
+                    <Label htmlFor="add-access-key">Access Key ID</Label>
                     <Input
                       id="add-access-key"
                       value={addAccessKey}
@@ -1042,7 +1058,7 @@ export function StoragePage({
                     />
                   </div>
                   <div className="flex flex-col gap-2">
-                    <Label htmlFor="add-secret">Secret</Label>
+                    <Label htmlFor="add-secret">Secret Access Key</Label>
                     <Input
                       id="add-secret"
                       type="password"
@@ -1054,14 +1070,20 @@ export function StoragePage({
                 </>
               )}
               <div className="flex flex-col gap-2">
-                <Label htmlFor="add-capacity">容量（GiB）</Label>
+                <Label htmlFor="add-capacity">
+                  总容量（GiB）{addKind === "disk" ? "（可选）" : ""}
+                </Label>
                 <Input
                   id="add-capacity"
-                  inputMode="decimal"
+                  type="number"
+                  min={1}
                   value={addCapacityGiB}
                   onChange={(e) => setAddCapacityGiB(e.target.value)}
-                  placeholder={addKind === "disk" ? "留空 = 整块磁盘" : "必填，强制执行的配额"}
+                  placeholder="例如：10"
                 />
+                <p className="text-xs text-muted-foreground">
+                  {addKind === "disk" ? "留空表示使用整块磁盘" : "S3 无配额查询接口，必须填写总容量。"}
+                </p>
               </div>
               {addKind === "s3" && testResult && (
                 <p className={testResult.reachable ? "text-sm text-muted-foreground" : "text-sm text-destructive"}>
@@ -1077,18 +1099,16 @@ export function StoragePage({
           )}
           {addStep === 3 && addResult && (
             <div className="flex flex-col gap-3">
-              <p className="text-sm">
-                已添加后端 <span className="font-medium">{addResult.backend.name}</span>
-                {addResult.reachable ? "，节点已在线。" : "。"}
-              </p>
               {addResult.note && <p className="text-sm text-muted-foreground">{addResult.note}</p>}
-              {addResult.docker_command && (
-                <div className="flex flex-col gap-2">
-                  <Label>在新服务器上运行（包含该节点的密钥，不要外发；可随时在存储页重新获取）</Label>
-                  <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-relaxed whitespace-pre-wrap break-all">
-                    {addResult.docker_command}
-                  </pre>
-                  <div>
+              {addResult.docker_command ? (
+                <>
+                  <div className="flex flex-col gap-2">
+                    <Label>在目标服务器上执行：</Label>
+                    <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs leading-relaxed whitespace-pre-wrap break-all">
+                      {addResult.docker_command}
+                    </pre>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -1097,22 +1117,61 @@ export function StoragePage({
                       <Copy className="size-3.5" />
                       复制命令
                     </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
+                        检查连接
+                      </Button>
+                      {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          setAddOpen(false);
+                          resetAddForm();
+                        }}
+                      >
+                        完成
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-center gap-2 py-4 text-center">
+                  <span className="flex size-12 items-center justify-center rounded-full bg-primary/10 text-primary">
+                    <Check className="size-6" />
+                  </span>
+                  <p className="font-medium">后端 {addResult.backend.name} 已添加</p>
+                  <p className="text-sm text-muted-foreground">
+                    总容量 {Math.round(addResult.backend.capacity_bytes / GiB)} GiB
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                    <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
+                      检查连接
+                    </Button>
+                    {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setAddOpen(false);
+                        resetAddForm();
+                      }}
+                    >
+                      完成
+                    </Button>
                   </div>
                 </div>
               )}
-              <div className="flex flex-wrap items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
-                  检查连接
-                </Button>
-                {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
-              </div>
             </div>
           )}
           <DialogFooter>
             {addStep === 1 && (
-              <Button variant="outline" onClick={() => setAddOpen(false)}>
-                取消
-              </Button>
+              <>
+                <Button variant="outline" onClick={() => setAddOpen(false)}>
+                  取消
+                </Button>
+                <Button onClick={() => setAddStep(2)} disabled={!addKind}>
+                  下一步
+                </Button>
+              </>
             )}
             {addStep === 2 && (
               <>
@@ -1125,19 +1184,9 @@ export function StoragePage({
                   </Button>
                 )}
                 <Button onClick={() => void doAdd()} disabled={addSaving}>
-                  {addSaving ? "保存中…" : "保存"}
+                  {addSaving ? "保存中…" : addKind === "disk" ? "生成部署命令" : "添加后端"}
                 </Button>
               </>
-            )}
-            {addStep === 3 && (
-              <Button
-                onClick={() => {
-                  setAddOpen(false);
-                  resetAddForm();
-                }}
-              >
-                完成
-              </Button>
             )}
           </DialogFooter>
         </DialogContent>
