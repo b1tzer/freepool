@@ -551,36 +551,6 @@ export function FilesPage({
         dropTargetId={dropTargetId}
       />
 
-      {/* Drop zone: full-width, ~198px tall on desktop, clickable
-          and keyboard-selectable; files can also be dropped
-          anywhere on the list below. */}
-      <div
-        role="button"
-        tabIndex={0}
-        aria-label="上传文件：拖放文件到此处，或按 Enter 选择文件"
-        onClick={() => {
-          if (!readOnly) fileInputRef.current?.click();
-        }}
-        onKeyDown={(e) => {
-          if ((e.key === "Enter" || e.key === " ") && !readOnly) {
-            e.preventDefault();
-            fileInputRef.current?.click();
-          }
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          handleDropFiles(Array.from(e.dataTransfer.files || []));
-        }}
-        className="flex h-32 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-muted-foreground/30 transition-colors hover:border-primary/50 hover:bg-primary/5 md:h-[198px]"
-      >
-        <Upload className="size-7 text-muted-foreground" />
-        <p className="text-sm font-medium">拖放文件到此处上传</p>
-        <p className="text-xs text-muted-foreground">或点击选择文件</p>
-      </div>
-
       <FileList
         items={items}
         variant="files"
@@ -615,6 +585,36 @@ export function FilesPage({
         dropTargetId={dropTargetId}
         preselect={preselect}
       />
+
+      {/* Drop zone: full-width, ~198px tall on desktop, clickable
+          and keyboard-selectable; files can also be dropped
+          anywhere on the list above. */}
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="上传文件：拖放文件到此处，或按 Enter 选择文件"
+        onClick={() => {
+          if (!readOnly) fileInputRef.current?.click();
+        }}
+        onKeyDown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && !readOnly) {
+            e.preventDefault();
+            fileInputRef.current?.click();
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          handleDropFiles(Array.from(e.dataTransfer.files || []));
+        }}
+        className="flex h-32 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-muted-foreground/30 transition-colors hover:border-primary/50 hover:bg-primary/5 md:h-[198px]"
+      >
+        <Upload className="size-7 text-muted-foreground" />
+        <p className="text-sm font-medium">拖放文件到此处上传</p>
+        <p className="text-xs text-muted-foreground">或点击选择文件</p>
+      </div>
 
       <CreateFolderDialog
         open={createOpen}
