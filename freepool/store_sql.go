@@ -17,6 +17,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -80,6 +81,7 @@ func (d sqlDialect) ddl() []string {
 				starred TINYINT NOT NULL DEFAULT 0,
 				created_at BIGINT, version INT DEFAULT 1,
 				expires_at BIGINT, deleted_at BIGINT,
+				overwrite_snapshot TEXT,
 				INDEX idx_files_backend_status (backend, status),
 				INDEX idx_files_sha (sha256, size),
 				INDEX idx_files_deleted (status, deleted_at),
@@ -118,7 +120,8 @@ func (d sqlDialect) ddl() []string {
 				bucket TEXT, obj_key TEXT, status TEXT,
 				starred BOOLEAN NOT NULL DEFAULT FALSE,
 				created_at BIGINT, version INTEGER DEFAULT 1,
-				expires_at BIGINT, deleted_at BIGINT)`,
+				expires_at BIGINT, deleted_at BIGINT,
+				overwrite_snapshot TEXT)`,
 			`CREATE INDEX IF NOT EXISTS idx_files_backend_status
 				ON files (backend, status)`,
 			`CREATE INDEX IF NOT EXISTS idx_files_sha
@@ -162,6 +165,7 @@ func (d sqlDialect) ddl() []string {
 				status TEXT, starred INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER, version INTEGER DEFAULT 1,
 				expires_at INTEGER, deleted_at INTEGER,
+				overwrite_snapshot TEXT,
 				FOREIGN KEY(backend) REFERENCES backends(name));
 			CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
 			CREATE TABLE IF NOT EXISTS folders(
@@ -268,6 +272,11 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 	ensureStarredColumns(db, dialect)
 	// Databases created before v0.14.3 get the audit source columns.
 	ensureAuditSourceColumns(db)
+	// Databases created before v0.14.6 get the overwrite snapshot
+	// column (see BeginOverwrite): a pending overwrite must be
+	// able to restore the previous file after a restart, so the
+	// snapshot has to live in the row, not in process memory.
+	ensureOverwriteSnapshotColumn(db)
 	if dialect == dialectSQLite {
 		if err := migrateSQLite(db); err != nil {
 			db.Close()
@@ -330,6 +339,20 @@ func ensureAuditSourceColumns(db *sql.DB) {
 	}
 }
 
+// ensureOverwriteSnapshotColumn adds the v0.14.6 overwrite
+// snapshot column (files.overwrite_snapshot, JSON) to databases
+// created before it existed. Same probe-then-ALTER pattern as
+// ensurePublicEndpointColumn; TEXT on every dialect, existing
+// rows read back NULL (no pending overwrite to restore).
+func ensureOverwriteSnapshotColumn(db *sql.DB) {
+	rows, err := db.Query("SELECT overwrite_snapshot FROM files LIMIT 0")
+	if err == nil {
+		rows.Close()
+		return
+	}
+	_, _ = db.Exec("ALTER TABLE files ADD COLUMN overwrite_snapshot TEXT")
+}
+
 // ensureFolderIDColumn adds files.folder_id to databases created
 // before v0.5.0. Same probe-then-ALTER pattern as
 // ensurePublicEndpointColumn; the folders table itself comes from
@@ -379,7 +402,7 @@ func migrateSQLite(db *sql.DB) error {
 }
 
 const backendColumns = "name, endpoint, bucket, region, capacity_bytes, public_endpoint"
-const fileColumns = "id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, version, expires_at, deleted_at"
+const fileColumns = "id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, version, expires_at, deleted_at, overwrite_snapshot"
 const fileListColumns = "id, name, folder_id, size, content_type, backend, bucket, obj_key, status, starred, created_at, version, deleted_at"
 const folderColumns = "id, parent_id, name, starred, created_at, updated_at"
 
@@ -574,13 +597,27 @@ func (s *sqlStore) BackendUsage(name string) (used, reserved int64, err error) {
 	return used, reserved, nil
 }
 
+// parseOverwriteSnapshot decodes the JSON snapshot stored in
+// files.overwrite_snapshot. A NULL / empty / corrupt value means
+// "no pending overwrite" — never fail a row read for it.
+func parseOverwriteSnapshot(raw sql.NullString) *overwriteSnapshot {
+	if !raw.Valid || raw.String == "" {
+		return nil
+	}
+	var snap overwriteSnapshot
+	if err := json.Unmarshal([]byte(raw.String), &snap); err != nil {
+		return nil
+	}
+	return &snap
+}
+
 func scanFileRow(rows *sql.Rows) (fileRecord, error) {
 	var f fileRecord
 	var deletedAt, expiresAt sql.NullInt64
-	var sha sql.NullString
+	var sha, snap sql.NullString
 	err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt,
-		&f.Version, &expiresAt, &deletedAt)
+		&f.Version, &expiresAt, &deletedAt, &snap)
 	if err != nil {
 		return f, err
 	}
@@ -595,6 +632,7 @@ func scanFileRow(rows *sql.Rows) (fileRecord, error) {
 		v := deletedAt.Int64
 		f.DeletedAt = &v
 	}
+	f.OverwriteSnapshot = parseOverwriteSnapshot(snap)
 	return f, nil
 }
 
@@ -603,10 +641,10 @@ func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
 		"SELECT "+fileColumns+" FROM files WHERE id=?"), id)
 	var f fileRecord
 	var deletedAt, expiresAt sql.NullInt64
-	var sha sql.NullString
+	var sha, snap sql.NullString
 	err := row.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt,
-		&f.Version, &expiresAt, &deletedAt)
+		&f.Version, &expiresAt, &deletedAt, &snap)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -624,6 +662,7 @@ func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
 		v := deletedAt.Int64
 		f.DeletedAt = &v
 	}
+	f.OverwriteSnapshot = parseOverwriteSnapshot(snap)
 	return &f, nil
 }
 
@@ -644,6 +683,99 @@ func (s *sqlStore) FileByHash(sha256 string, size int64) (*fileRecord, error) {
 		return nil, err
 	}
 	return &f, rows.Err()
+}
+
+// fileByPathQuery is the shared lookup for LiveFileByPath /
+// PendingFileByPath: one row at an exact (folder_id, name), with
+// the caller's status predicate. ORDER BY created_at DESC picks
+// the newest row when pre-existing duplicates hold the same path
+// (created before v0.14.6); LIMIT 1 keeps it a point lookup.
+func (s *sqlStore) fileByPathQuery(folderID, name, statusPred string, args ...any) (*fileRecord, error) {
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT "+fileColumns+" FROM files "+
+			"WHERE folder_id=? AND name=? AND "+statusPred+" "+
+			"ORDER BY created_at DESC, id DESC LIMIT 1"),
+		append([]any{folderID, name}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, ErrNotFound
+	}
+	f, err := scanFileRow(rows)
+	if err != nil {
+		return nil, err
+	}
+	return &f, rows.Err()
+}
+
+func (s *sqlStore) LiveFileByPath(folderID, name string) (*fileRecord, error) {
+	return s.fileByPathQuery(folderID, name, "status='completed' AND deleted_at IS NULL")
+}
+
+func (s *sqlStore) PendingFileByPath(folderID, name string) (*fileRecord, error) {
+	return s.fileByPathQuery(folderID, name,
+		"status IN ('initiated','multipart') AND expires_at IS NOT NULL AND expires_at > ?",
+		time.Now().Unix())
+}
+
+func (s *sqlStore) BeginOverwrite(id, status string, size int64, sha256, contentType string, expiresAt int64) error {
+	// Read the live row first: its metadata is the overwrite
+	// snapshot, persisted in the same conditional UPDATE below
+	// so the rollback survives restarts and other requests.
+	// The UPDATE is guarded on status='completed' AND the
+	// version just read, so a concurrent overwrite loses here
+	// instead of overwriting the snapshot of another cycle.
+	old, err := s.GetFile(id)
+	if err != nil {
+		return err // ErrNotFound
+	}
+	if old.Status != "completed" {
+		return ErrWrongState
+	}
+	snap, err := json.Marshal(overwriteSnapshot{
+		Size: old.Size, SHA256: old.SHA256, ContentType: old.ContentType, Version: old.Version,
+	})
+	if err != nil {
+		return err
+	}
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status=?, size=?, sha256=?, content_type=?, expires_at=?, version=version+1, overwrite_snapshot=? "+
+			"WHERE id=? AND status='completed' AND version=?",
+		status, size, nullableString(sha256), contentType, expiresAt, string(snap), id, old.Version)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	return ErrWrongState
+}
+
+func (s *sqlStore) CancelOverwrite(id string, old *fileRecord) error {
+	// Guarded on the bumped version as well as the pending
+	// status: a late cancel must not clobber a newer overwrite
+	// cycle that already began on the same row. The snapshot
+	// goes away with the rollback — a completed row never
+	// carries one.
+	applied, err := s.conditionalUpdate(
+		"UPDATE files SET status='completed', size=?, sha256=?, content_type=?, expires_at=NULL, version=?, overwrite_snapshot=NULL "+
+			"WHERE id=? AND status IN ('initiated','multipart') AND version=?",
+		old.Size, nullableString(old.SHA256), old.ContentType, old.Version, id, old.Version+1)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	if _, err := s.GetFile(id); err != nil {
+		return err // ErrNotFound
+	}
+	return ErrWrongState
 }
 
 func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
@@ -731,8 +863,10 @@ func (s *sqlStore) conditionalUpdate(query string, args ...any) (applied bool, e
 }
 
 func (s *sqlStore) CompleteFile(id string) (bool, error) {
+	// Publishing the new version clears the overwrite snapshot:
+	// there is no previous file to restore any more.
 	applied, err := s.conditionalUpdate(
-		"UPDATE files SET status='completed', expires_at=NULL "+
+		"UPDATE files SET status='completed', expires_at=NULL, overwrite_snapshot=NULL "+
 			"WHERE id=? AND status IN ('initiated','multipart')", id)
 	if err != nil {
 		return false, err
@@ -747,20 +881,73 @@ func (s *sqlStore) CompleteFile(id string) (bool, error) {
 }
 
 func (s *sqlStore) ExpireFile(id string) error {
-	_, err := s.conditionalUpdate(
+	// A row carrying an overwrite snapshot is a live file whose
+	// replacement never arrived: roll it back to the previous
+	// file instead of expiring it. The snapshot supplies the old
+	// metadata, and CancelOverwrite's version guard means a
+	// newer overwrite cycle (or a completed row) is left alone —
+	// those report ErrWrongState, which is "nothing to expire"
+	// here, not an error. A plain intent has no snapshot and
+	// expires as before.
+	f, err := s.GetFile(id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil // ExpireFile was always lenient about missing rows
+		}
+		return err
+	}
+	if f.OverwriteSnapshot != nil {
+		snap := f.OverwriteSnapshot
+		old := &fileRecord{FileRow: FileRow{
+			Size: snap.Size, SHA256: snap.SHA256, ContentType: snap.ContentType, Version: snap.Version,
+		}}
+		if err := s.CancelOverwrite(id, old); err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	_, err = s.conditionalUpdate(
 		"UPDATE files SET status='expired' "+
 			"WHERE id=? AND status IN ('initiated','multipart')", id)
 	return err
 }
 
 func (s *sqlStore) ExpireIntents(now int64) (int64, error) {
-	res, err := s.db.Exec(s.dialect.q(
-		"UPDATE files SET status='expired' WHERE status IN ('initiated','multipart') "+
+	// Per-row, through ExpireFile: an expired overwrite intent
+	// rolls its row back to the previous file instead of
+	// expiring it (a bulk UPDATE cannot read the snapshot). The
+	// count is the intents swept — expired or rolled back — so a
+	// second sweep at the same time finds nothing.
+	rows, err := s.db.Query(s.dialect.q(
+		"SELECT id FROM files WHERE status IN ('initiated','multipart') "+
 			"AND expires_at IS NOT NULL AND expires_at < ?"), now)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, id := range ids {
+		if err := s.ExpireFile(id); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 func (s *sqlStore) SoftDelete(id string, now int64) error {

@@ -25,6 +25,7 @@ import {
   RenameDialog,
   fileItemFromRow,
   folderItemFromEntry,
+  formatConflictItem,
   validateFolderName,
   type FileBulkAction,
   type FileItem,
@@ -34,6 +35,7 @@ import {
 } from "@/components/file-manager";
 import {
   MAX_UPLOAD_BYTES,
+  checkConflicts,
   createFolder,
   deleteFolder,
   downloadUrl,
@@ -48,6 +50,7 @@ import {
   softDeleteFile,
   starItem,
   subscribeUploadTasks,
+  type FileConflict,
 } from "@/lib/api";
 import type { FileRow, FolderView, TreeFolder } from "@/lib/types";
 import { validateMove } from "./fileActions";
@@ -348,7 +351,13 @@ export function FilesPage({
   // tasks; valid ones enqueue and run in order. A backend scope
   // pins the upload to that backend (same relay path the old
   // per-device view used).
-  const enqueueFiles = (files: File[]) => {
+  // Overwrite confirmation for uploads (v0.14.6): the pre-check
+  // lists the files that would overwrite a live file in this
+  // folder; confirming uploads everything, cancelling uploads
+  // only the files without a conflict.
+  const [uploadConflicts, setUploadConflicts] = useState<{ files: File[]; conflicts: FileConflict[] } | null>(null);
+
+  const enqueueFiles = async (files: File[]) => {
     const valid: File[] = [];
     for (const f of files) {
       if (f.size > MAX_UPLOAD_BYTES) {
@@ -359,9 +368,42 @@ export function FilesPage({
         valid.push(f);
       }
     }
-    if (valid.length > 0) {
-      enqueueUploads(valid, { folderId, ...(backendScope ? { backendPin: backendScope } : {}) });
+    if (valid.length === 0) return;
+    // Pre-check before any upload starts. The check is advisory:
+    // if it fails, upload anyway — the backend overwrites by path
+    // regardless, and a file created in between is covered by the
+    // same rule.
+    let conflicts: FileConflict[] = [];
+    try {
+      const res = await checkConflicts(valid.map((f) => ({ folder_id: folderId, name: f.name })));
+      conflicts = res.conflicts ?? [];
+    } catch {
+      conflicts = [];
     }
+    if (conflicts.length > 0) {
+      setUploadConflicts({ files: valid, conflicts });
+      return;
+    }
+    enqueueUploads(valid, { folderId, ...(backendScope ? { backendPin: backendScope } : {}) });
+  };
+
+  const confirmUploadConflicts = () => {
+    if (!uploadConflicts) return;
+    enqueueUploads(uploadConflicts.files, { folderId, ...(backendScope ? { backendPin: backendScope } : {}) });
+    setUploadConflicts(null);
+  };
+
+  const cancelUploadConflicts = () => {
+    if (!uploadConflicts) return;
+    const conflicted = new Set(uploadConflicts.conflicts.map((c) => c.name));
+    const rest = uploadConflicts.files.filter((f) => !conflicted.has(f.name));
+    if (rest.length > 0) {
+      enqueueUploads(rest, { folderId, ...(backendScope ? { backendPin: backendScope } : {}) });
+      toast.info(`已跳过 ${uploadConflicts.conflicts.length} 个同名文件，只上传其余 ${rest.length} 个文件。`);
+    } else {
+      toast.info("已取消上传。");
+    }
+    setUploadConflicts(null);
   };
 
   const q = search.trim().toLowerCase();
@@ -631,6 +673,20 @@ export function FilesPage({
         confirmLabel="删除"
         onConfirm={() => void doBulkDelete()}
         onClose={() => setBulkDeleteTargets(null)}
+      />
+
+      {/* Overwrite confirmation (v0.14.6): the target folder
+      already holds a live file with the same name. Confirming
+      uploads everything (conflicted files overwrite); cancelling
+      uploads only the files without a conflict. */}
+      <ConfirmDialog
+        open={uploadConflicts !== null}
+        title="已存在同名文件"
+        description="上传将覆盖已有文件，旧版本将被替换。确认覆盖以下文件？"
+        confirmLabel="覆盖上传"
+        items={(uploadConflicts?.conflicts ?? []).map((c) => formatConflictItem(c.path, c.existing.size))}
+        onConfirm={confirmUploadConflicts}
+        onClose={cancelUploadConflicts}
       />
 
       {/* Folder deleted notice (v0.5: files went to trash) */}

@@ -23,6 +23,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { TreeFolder } from "@/lib/types";
+import { fmtSize } from "@/lib/utils";
 
 export function validateFolderName(name: string, existingNames: string[]): string {
   const n = name.trim();
@@ -204,6 +205,15 @@ export function MoveDialog({
 
 // Destructive confirm (delete file/folder, purge, purge-all,
 // discard upload) — same dialog, different copy.
+// formatConflictItem renders one conflicting file for the
+// overwrite confirmation dialogs (v0.14.6): the path plus the
+// existing file's size, so the user can tell what would be
+// replaced. Shared by the upload and restore dialogs so both
+// lists read the same way.
+export function formatConflictItem(path: string, size?: number): string {
+  return size === undefined ? path : `${path}（${fmtSize(size)}）`;
+}
+
 export function ConfirmDialog({
   open,
   title,
@@ -211,6 +221,7 @@ export function ConfirmDialog({
   confirmLabel,
   onConfirm,
   onClose,
+  items,
 }: {
   open: boolean;
   title: string;
@@ -218,6 +229,9 @@ export function ConfirmDialog({
   confirmLabel: string;
   onConfirm: () => void;
   onClose: () => void;
+  // Optional list rendered under the description, e.g. the files
+  // an overwrite confirmation covers (v0.14.6).
+  items?: string[];
 }) {
   return (
     <AlertDialog open={open} onOpenChange={(o) => !o && onClose()}>
@@ -226,6 +240,13 @@ export function ConfirmDialog({
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
+        {items && items.length > 0 ? (
+          <ul className="max-h-48 list-disc overflow-y-auto pl-5 text-sm text-muted-foreground">
+            {items.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        ) : null}
         <AlertDialogFooter>
           <AlertDialogCancel>取消</AlertDialogCancel>
           <AlertDialogAction

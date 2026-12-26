@@ -157,6 +157,17 @@ func parseRedisFile(id string, m map[string]string) *fileRecord {
 		n := parseRedisInt(v)
 		f.DeletedAt = &n
 	}
+	// The overwrite snapshot (v0.14.6): four hash fields written
+	// by beginOverwriteScript, cleared by cancel/complete. The
+	// presence of old_size is what marks a pending overwrite.
+	if v, ok := m["old_size"]; ok && v != "" {
+		f.OverwriteSnapshot = &overwriteSnapshot{
+			Size:        parseRedisInt(v),
+			SHA256:      m["old_sha256"],
+			ContentType: m["old_content_type"],
+			Version:     int(parseRedisInt(m["old_version"])),
+		}
+	}
 	return f
 }
 
@@ -460,6 +471,79 @@ func (s *redisStore) FileByHash(sha256 string, size int64) (*fileRecord, error) 
 	return f, nil
 }
 
+// allFileRecords scans every file row (full records, sha intact).
+// ListAllFiles and the path lookups share it; at personal scale
+// (hundreds of rows) a full scan is the same cost the list API
+// already pays. Redis has no (folder_id, name) index for files
+// (only folders have one), so path lookups filter in Go.
+func (s *redisStore) allFileRecords() ([]*fileRecord, error) {
+	ctx := context.Background()
+	ids, err := s.client.ZRange(ctx, redisPrefix+"files:all", 0, -1).Result()
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []*fileRecord{}, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make([]*fileRecord, 0, len(ids))
+	for i, id := range ids {
+		m, err := cmds[i].Result()
+		if err != nil {
+			return nil, err
+		}
+		if f := parseRedisFile(id, m); f != nil {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// fileByPath picks the newest row at (folderID, name) matching
+// pred (created_at desc, id desc — the SQL ORDER BY). It returns
+// ErrNotFound when no row matches.
+func (s *redisStore) fileByPath(folderID, name string, pred func(*fileRecord) bool) (*fileRecord, error) {
+	recs, err := s.allFileRecords()
+	if err != nil {
+		return nil, err
+	}
+	var best *fileRecord
+	for _, f := range recs {
+		if f.FolderID != folderID || f.Name != name || !pred(f) {
+			continue
+		}
+		if best == nil || f.CreatedAt > best.CreatedAt ||
+			(f.CreatedAt == best.CreatedAt && f.ID > best.ID) {
+			best = f
+		}
+	}
+	if best == nil {
+		return nil, ErrNotFound
+	}
+	return best, nil
+}
+
+func (s *redisStore) LiveFileByPath(folderID, name string) (*fileRecord, error) {
+	return s.fileByPath(folderID, name, func(f *fileRecord) bool {
+		return f.Status == "completed" && f.DeletedAt == nil
+	})
+}
+
+func (s *redisStore) PendingFileByPath(folderID, name string) (*fileRecord, error) {
+	now := time.Now().Unix()
+	return s.fileByPath(folderID, name, func(f *fileRecord) bool {
+		return (f.Status == "initiated" || f.Status == "multipart") &&
+			f.ExpiresAt != nil && *f.ExpiresAt > now
+	})
+}
+
 func (s *redisStore) ListFiles(trash bool) ([]FileRow, error) {
 	ctx := context.Background()
 	key := redisPrefix + "files:all"
@@ -551,6 +635,7 @@ local size = redis.call('HGET', KEYS[1], 'size')
 local sha = redis.call('HGET', KEYS[1], 'sha256')
 redis.call('HSET', KEYS[1], 'status', 'completed')
 redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('HDEL', KEYS[1], 'old_size', 'old_sha256', 'old_content_type', 'old_version')
 redis.call('ZREM', KEYS[2], ARGV[1])
 redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
 redis.call('INCRBY', 'fp:used:' .. backend, size)
@@ -560,13 +645,92 @@ end
 return 1
 `)
 
-// Returns 1 = expired, 2 = not an active intent, 0 = not found.
+// Returns 1 = reused, 3 = wrong state (only completed files may
+// be reused for an overwrite), 0 = not found. The row's previous
+// metadata is persisted as four old_* hash fields in the same
+// script, so a later discard / abort / lease expiry can restore
+// the previous file without the caller remembering it (see
+// expireFileScript).
+var beginOverwriteScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status ~= 'completed' then return 3 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local oldSize = redis.call('HGET', KEYS[1], 'size')
+local oldSha = redis.call('HGET', KEYS[1], 'sha256')
+local oldCtype = redis.call('HGET', KEYS[1], 'content_type')
+local oldVersion = redis.call('HGET', KEYS[1], 'version')
+redis.call('HSET', KEYS[1], 'status', ARGV[1], 'size', ARGV[2],
+  'sha256', ARGV[3], 'content_type', ARGV[4], 'expires_at', ARGV[5],
+  'old_size', oldSize, 'old_sha256', oldSha or '',
+  'old_content_type', oldCtype or '', 'old_version', oldVersion)
+redis.call('HINCRBY', KEYS[1], 'version', 1)
+-- Only completed files reach here, so the old size leaves 'used'
+-- and the new size enters 'reserved'; the dedup index drops the
+-- old hash until the new upload completes.
+redis.call('INCRBY', 'fp:used:' .. backend, -tonumber(oldSize))
+redis.call('INCRBY', 'fp:reserved:' .. backend, tonumber(ARGV[2]))
+if oldSha and oldSha ~= '' then
+  redis.call('DEL', 'fp:hash:' .. oldSha .. ':' .. oldSize)
+end
+redis.call('ZADD', KEYS[2], ARGV[5], ARGV[6])
+return 1
+`)
+
+// Returns 1 = rolled back, 3 = wrong state (already completed /
+// expired, or a newer overwrite cycle began — the version guard
+// is what tells a stale cancel from the current one), 0 = not found.
+var cancelOverwriteScript = redis.NewScript(`
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then return 0 end
+if status ~= 'initiated' and status ~= 'multipart' then return 3 end
+local version = tonumber(redis.call('HGET', KEYS[1], 'version'))
+if version ~= tonumber(ARGV[4]) + 1 then return 3 end
+local backend = redis.call('HGET', KEYS[1], 'backend')
+local curSize = redis.call('HGET', KEYS[1], 'size')
+redis.call('HSET', KEYS[1], 'status', 'completed', 'size', ARGV[1],
+  'sha256', ARGV[2], 'content_type', ARGV[3], 'version', ARGV[4])
+redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('HDEL', KEYS[1], 'old_size', 'old_sha256', 'old_content_type', 'old_version')
+redis.call('ZREM', KEYS[2], ARGV[5])
+redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(curSize))
+redis.call('INCRBY', 'fp:used:' .. backend, tonumber(ARGV[1]))
+if ARGV[2] ~= '' then
+  redis.call('SET', 'fp:hash:' .. ARGV[2] .. ':' .. ARGV[1], ARGV[5])
+end
+return 1
+`)
+
+// Returns 1 = expired, 2 = not an active intent, 4 = rolled back
+// to the pre-overwrite file, 0 = not found. A row carrying the
+// old_* snapshot fields is a live file whose replacement never
+// arrived: expiring it would lose the previous file, so the
+// snapshot is restored instead (status completed, old metadata
+// and version, usage back to used, dedup index restored). The
+// script is atomic, so a concurrent complete or newer overwrite
+// cycle cannot interleave with the rollback.
 var expireFileScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
 if status ~= 'initiated' and status ~= 'multipart' then return 2 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local size = redis.call('HGET', KEYS[1], 'size')
+local oldSize = redis.call('HGET', KEYS[1], 'old_size')
+if oldSize then
+  local oldSha = redis.call('HGET', KEYS[1], 'old_sha256')
+  local oldCtype = redis.call('HGET', KEYS[1], 'old_content_type')
+  local oldVersion = redis.call('HGET', KEYS[1], 'old_version')
+  redis.call('HSET', KEYS[1], 'status', 'completed', 'size', oldSize,
+    'sha256', oldSha or '', 'content_type', oldCtype or '', 'version', oldVersion)
+  redis.call('HDEL', KEYS[1], 'expires_at', 'old_size', 'old_sha256', 'old_content_type', 'old_version')
+  redis.call('ZREM', KEYS[2], ARGV[1])
+  redis.call('INCRBY', 'fp:reserved:' .. backend, -tonumber(size))
+  redis.call('INCRBY', 'fp:used:' .. backend, tonumber(oldSize))
+  if oldSha and oldSha ~= '' then
+    redis.call('SET', 'fp:hash:' .. oldSha .. ':' .. oldSize, ARGV[1])
+  end
+  return 4
+end
 redis.call('HSET', KEYS[1], 'status', 'expired')
 redis.call('HDEL', KEYS[1], 'expires_at')
 redis.call('ZREM', KEYS[2], ARGV[1])
@@ -680,8 +844,47 @@ func (s *redisStore) CompleteFile(id string) (bool, error) {
 	}
 }
 
+func (s *redisStore) BeginOverwrite(id, status string, size int64, sha256, contentType string, expiresAt int64) error {
+	ctx := context.Background()
+	res, err := beginOverwriteScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "intents"},
+		status, size, sha256, contentType, expiresAt, id).Int()
+	if err != nil {
+		return err
+	}
+	switch res {
+	case 0:
+		return ErrNotFound
+	case 3:
+		return ErrWrongState
+	default:
+		return nil
+	}
+}
+
+func (s *redisStore) CancelOverwrite(id string, old *fileRecord) error {
+	ctx := context.Background()
+	res, err := cancelOverwriteScript.Run(ctx, s.client,
+		[]string{fileKey(id), redisPrefix + "intents"},
+		old.Size, old.SHA256, old.ContentType, old.Version, id).Int()
+	if err != nil {
+		return err
+	}
+	switch res {
+	case 0:
+		return ErrNotFound
+	case 3:
+		return ErrWrongState
+	default:
+		return nil
+	}
+}
+
 func (s *redisStore) ExpireFile(id string) error {
 	ctx := context.Background()
+	// 1 = expired, 2 = not an active intent, 4 = rolled back to
+	// the pre-overwrite file (see expireFileScript): all three
+	// leave nothing pending, so all three are success here.
 	res, err := expireFileScript.Run(ctx, s.client,
 		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
 	if err != nil {
@@ -707,7 +910,9 @@ func (s *redisStore) ExpireIntents(now int64) (int64, error) {
 		if err != nil {
 			return expired, err
 		}
-		if res == 1 {
+		// 1 = expired, 4 = rolled back to the previous file:
+		// both swept the intent out of the pending set.
+		if res == 1 || res == 4 {
 			expired++
 		}
 	}
@@ -1053,34 +1258,20 @@ func (s *redisStore) DeleteFolderRow(id string) error {
 }
 
 func (s *redisStore) ListAllFiles() ([]FileRow, error) {
-	ctx := context.Background()
-	ids, err := s.client.ZRange(ctx, redisPrefix+"files:all", 0, -1).Result()
+	recs, err := s.allFileRecords()
 	if err != nil {
 		return nil, err
 	}
-	if len(ids) == 0 {
+	if len(recs) == 0 {
 		return []FileRow{}, nil
 	}
-	pipe := s.client.Pipeline()
-	cmds := make([]*redis.MapStringStringCmd, len(ids))
-	for i, id := range ids {
-		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, err
-	}
-	var out []FileRow
-	for i, id := range ids {
-		m, err := cmds[i].Result()
-		if err != nil {
-			return nil, err
-		}
-		f := parseRedisFile(id, m)
-		if f == nil {
-			continue
-		}
-		f.SHA256 = ""
-		out = append(out, f.FileRow)
+	out := make([]FileRow, 0, len(recs))
+	for _, f := range recs {
+		// The list API never exposed sha256 (the SQL list query does
+		// not select it); keep the Redis response byte-identical.
+		fr := f.FileRow
+		fr.SHA256 = ""
+		out = append(out, fr)
 	}
 	return out, nil
 }

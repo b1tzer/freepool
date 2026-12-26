@@ -961,6 +961,231 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("LiveFileByPathAndOverwrite", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c15", Endpoint: "https://c15.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		if _, err := s.LiveFileByPath("", "a.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("empty path should be ErrNotFound, got %v", err)
+		}
+		if _, err := s.PendingFileByPath("", "a.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("empty pending path should be ErrNotFound, got %v", err)
+		}
+		f := newFile("c15-f1", "c15", 100, "completed", now, nil)
+		f.Name = "a.txt"
+		f.SHA256 = "oldsha"
+		if err := s.CreateFile(f); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		live, err := s.LiveFileByPath("", "a.txt")
+		if err != nil || live.ID != "c15-f1" {
+			t.Fatalf("LiveFileByPath: got %+v err %v", live, err)
+		}
+		// A trashed file does not hold its path; neither does an
+		// initiated one.
+		if err := s.SoftDelete("c15-f1", now); err != nil {
+			t.Fatalf("SoftDelete: %v", err)
+		}
+		if _, err := s.LiveFileByPath("", "a.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("trashed file should not be live, got %v", err)
+		}
+		if err := s.Restore("c15-f1"); err != nil {
+			t.Fatalf("Restore: %v", err)
+		}
+		// BeginOverwrite flips the live row to initiated with the
+		// new metadata and version+1; usage moves used -> reserved.
+		if err := s.BeginOverwrite("c15-f1", "initiated", 150, "newsha", "text/plain", now+900); err != nil {
+			t.Fatalf("BeginOverwrite: %v", err)
+		}
+		got, err := s.GetFile("c15-f1")
+		if err != nil || got.Status != "initiated" || got.Size != 150 || got.SHA256 != "newsha" ||
+			got.Version != 2 || got.ExpiresAt == nil || *got.ExpiresAt != now+900 {
+			t.Fatalf("after BeginOverwrite: %+v err %v", got, err)
+		}
+		used, reserved, err := s.BackendUsage("c15")
+		if err != nil || used != 0 || reserved != 150 {
+			t.Fatalf("after BeginOverwrite: used=%d reserved=%d err=%v (want 0, 150)", used, reserved, err)
+		}
+		// While in flight the path has no live file, but the
+		// pending row is visible — and a second overwrite is a
+		// conflict, not a second row.
+		if _, err := s.LiveFileByPath("", "a.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("in-flight row should not be live, got %v", err)
+		}
+		pend, err := s.PendingFileByPath("", "a.txt")
+		if err != nil || pend.ID != "c15-f1" {
+			t.Fatalf("PendingFileByPath: got %+v err %v", pend, err)
+		}
+		if err := s.BeginOverwrite("c15-f1", "initiated", 10, "", "text/plain", now+900); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("second BeginOverwrite should be ErrWrongState, got %v", err)
+		}
+		// Completing publishes the new version; dedup follows the
+		// new hash, not the old one.
+		if applied, err := s.CompleteFile("c15-f1"); err != nil || !applied {
+			t.Fatalf("CompleteFile: applied=%v err=%v", applied, err)
+		}
+		used, reserved, err = s.BackendUsage("c15")
+		if err != nil || used != 150 || reserved != 0 {
+			t.Fatalf("after complete: used=%d reserved=%d err=%v (want 150, 0)", used, reserved, err)
+		}
+		if dup, err := s.FileByHash("newsha", 150); err != nil || dup.ID != "c15-f1" {
+			t.Fatalf("new hash should dedup: %+v err %v", dup, err)
+		}
+		if _, err := s.FileByHash("oldsha", 100); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("old hash should not dedup, got %v", err)
+		}
+		if _, err := s.PendingFileByPath("", "a.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("completed row should not be pending, got %v", err)
+		}
+		// Cancelling a completed overwrite is a no-op conflict.
+		old, _ := s.GetFile("c15-f1")
+		if err := s.CancelOverwrite("c15-f1", old); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("CancelOverwrite on completed should be ErrWrongState, got %v", err)
+		}
+		// A second overwrite, then a cancel, restores the old
+		// metadata (size, hash, version) and the usage counters.
+		if err := s.BeginOverwrite("c15-f1", "initiated", 200, "thirdsha", "text/plain", now+900); err != nil {
+			t.Fatalf("second BeginOverwrite: %v", err)
+		}
+		if err := s.CancelOverwrite("c15-f1", old); err != nil {
+			t.Fatalf("CancelOverwrite: %v", err)
+		}
+		got, err = s.GetFile("c15-f1")
+		if err != nil || got.Status != "completed" || got.Size != 150 || got.SHA256 != "newsha" ||
+			got.Version != 2 || got.ExpiresAt != nil {
+			t.Fatalf("after CancelOverwrite: %+v err %v", got, err)
+		}
+		used, reserved, err = s.BackendUsage("c15")
+		if err != nil || used != 150 || reserved != 0 {
+			t.Fatalf("after cancel: used=%d reserved=%d err=%v (want 150, 0)", used, reserved, err)
+		}
+		if _, err := s.LiveFileByPath("", "a.txt"); err != nil {
+			t.Fatalf("cancelled file should be live again: %v", err)
+		}
+		// BeginOverwrite on a missing row is ErrNotFound; on a
+		// trashed row, ErrWrongState.
+		if err := s.BeginOverwrite("c15-nope", "initiated", 10, "", "text/plain", now+900); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("BeginOverwrite missing should be ErrNotFound, got %v", err)
+		}
+		if err := s.SoftDelete("c15-f1", now); err != nil {
+			t.Fatalf("SoftDelete: %v", err)
+		}
+		if err := s.BeginOverwrite("c15-f1", "initiated", 10, "", "text/plain", now+900); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("BeginOverwrite trashed should be ErrWrongState, got %v", err)
+		}
+	})
+
+	t.Run("OverwriteAbandonRestoresOldFile", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c16", Endpoint: "https://c16.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		f := newFile("c16-f1", "c16", 100, "completed", now, nil)
+		f.Name = "a.txt"
+		f.SHA256 = "oldsha"
+		f.ContentType = "text/plain"
+		if err := s.CreateFile(f); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		assertOld := func(t *testing.T, where string) {
+			t.Helper()
+			got, err := s.GetFile("c16-f1")
+			if err != nil || got.Status != "completed" || got.Size != 100 || got.SHA256 != "oldsha" ||
+				got.ContentType != "text/plain" || got.Version != 1 || got.ExpiresAt != nil {
+				t.Fatalf("%s: %+v err %v", where, got, err)
+			}
+			if got.OverwriteSnapshot != nil {
+				t.Fatalf("%s: snapshot must be cleared, got %+v", where, got.OverwriteSnapshot)
+			}
+			if used, reserved, err := s.BackendUsage("c16"); err != nil || used != 100 || reserved != 0 {
+				t.Fatalf("%s: used=%d reserved=%d err=%v (want 100, 0)", where, used, reserved, err)
+			}
+			if dup, err := s.FileByHash("oldsha", 100); err != nil || dup.ID != "c16-f1" {
+				t.Fatalf("%s: old hash should dedup again: %+v err %v", where, dup, err)
+			}
+			if _, err := s.LiveFileByPath("", "a.txt"); err != nil {
+				t.Fatalf("%s: file should be live again: %v", where, err)
+			}
+		}
+		// Discarding a single-PUT overwrite intent restores the
+		// previous file instead of expiring the row.
+		if err := s.BeginOverwrite("c16-f1", "initiated", 150, "newsha", "text/html", now+900); err != nil {
+			t.Fatalf("BeginOverwrite: %v", err)
+		}
+		if got, _ := s.GetFile("c16-f1"); got.OverwriteSnapshot == nil {
+			t.Fatalf("BeginOverwrite must persist the snapshot, got %+v", got)
+		}
+		if err := s.ExpireFile("c16-f1"); err != nil {
+			t.Fatalf("ExpireFile (discard): %v", err)
+		}
+		assertOld(t, "after discard")
+		// Aborting a multipart overwrite intent does the same.
+		if err := s.BeginOverwrite("c16-f1", "multipart", 200, "thirdsha", "text/html", now+900); err != nil {
+			t.Fatalf("BeginOverwrite multipart: %v", err)
+		}
+		if err := s.ExpireFile("c16-f1"); err != nil {
+			t.Fatalf("ExpireFile (abort): %v", err)
+		}
+		assertOld(t, "after abort")
+		// A lease expiry sweep rolls the overwrite back too — it
+		// must never turn the previous file into an expired row —
+		// and counts the swept intent, exactly once.
+		if err := s.BeginOverwrite("c16-f1", "initiated", 150, "newsha", "text/html", now+10); err != nil {
+			t.Fatalf("BeginOverwrite expiring: %v", err)
+		}
+		if n, err := s.ExpireIntents(now + 20); err != nil || n != 1 {
+			t.Fatalf("ExpireIntents: n=%d err=%v (want 1)", n, err)
+		}
+		assertOld(t, "after lease expiry")
+		if n, _ := s.ExpireIntents(now + 20); n != 0 {
+			t.Fatalf("second ExpireIntents: n=%d, want 0", n)
+		}
+		// A plain intent (no overwrite snapshot) still expires
+		// as before — the rollback only applies to overwrites.
+		if err := s.CreateFile(newFile("c16-f2", "c16", 50, "initiated", now, ptrInt64(now+10))); err != nil {
+			t.Fatalf("CreateFile plain intent: %v", err)
+		}
+		if err := s.ExpireFile("c16-f2"); err != nil {
+			t.Fatalf("ExpireFile plain: %v", err)
+		}
+		if got, _ := s.GetFile("c16-f2"); got.Status != "expired" {
+			t.Fatalf("plain intent must expire, got %s", got.Status)
+		}
+		// Completing an overwrite clears the snapshot, so a
+		// later expiry can never resurrect the old metadata.
+		if err := s.BeginOverwrite("c16-f1", "initiated", 150, "newsha", "text/html", now+900); err != nil {
+			t.Fatalf("BeginOverwrite for complete: %v", err)
+		}
+		if applied, err := s.CompleteFile("c16-f1"); err != nil || !applied {
+			t.Fatalf("CompleteFile: applied=%v err=%v", applied, err)
+		}
+		if got, _ := s.GetFile("c16-f1"); got.OverwriteSnapshot != nil || got.Size != 150 || got.Version != 2 {
+			t.Fatalf("after complete: %+v", got)
+		}
+		// A stale cancel must not clobber a newer overwrite
+		// cycle: cancel with the first cycle's old record while
+		// a second cycle is in flight is ErrWrongState, and the
+		// second cycle's row is untouched.
+		old, _ := s.GetFile("c16-f1") // completed v2
+		if err := s.BeginOverwrite("c16-f1", "initiated", 300, "fourthsha", "text/html", now+900); err != nil {
+			t.Fatalf("BeginOverwrite second cycle: %v", err)
+		}
+		stale := &fileRecord{FileRow: FileRow{Size: 100, SHA256: "oldsha", ContentType: "text/plain", Version: 1}}
+		if err := s.CancelOverwrite("c16-f1", stale); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("stale cancel should be ErrWrongState, got %v", err)
+		}
+		if got, _ := s.GetFile("c16-f1"); got.Status != "initiated" || got.Size != 300 || got.Version != 3 {
+			t.Fatalf("stale cancel must not touch the new cycle: %+v", got)
+		}
+		// Cancelling the current cycle with its own old record
+		// restores the v2 file.
+		if err := s.CancelOverwrite("c16-f1", old); err != nil {
+			t.Fatalf("CancelOverwrite current cycle: %v", err)
+		}
+		if got, _ := s.GetFile("c16-f1"); got.Status != "completed" || got.Size != 150 || got.SHA256 != "newsha" || got.Version != 2 {
+			t.Fatalf("after cancel: %+v", got)
+		}
+	})
+
 	t.Run("AuditCount", func(t *testing.T) {
 		s := newStore(t)
 		now := time.Now().Unix()

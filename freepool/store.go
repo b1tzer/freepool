@@ -156,6 +156,29 @@ type FileRow struct {
 type fileRecord struct {
 	FileRow
 	ExpiresAt *int64 `json:"expires_at,omitempty"`
+	// OverwriteSnapshot is the pre-overwrite metadata BeginOverwrite
+	// persisted on the row (see overwriteSnapshot): the size, hash,
+	// content type and version the row had while it was completed.
+	// It is what lets an abandoned overwrite (discard, abort, lease
+	// expiry) restore the previous file instead of losing it — the
+	// snapshot lives in the store, so any request or background
+	// sweep can roll back, not just the request that began the
+	// overwrite. It is nil on rows that are not a pending
+	// overwrite. Never exposed by the list API (json:"-").
+	OverwriteSnapshot *overwriteSnapshot `json:"-"`
+}
+
+// overwriteSnapshot is the metadata a live file had before
+// BeginOverwrite reused its row for a new upload. The old object
+// is still on the backend until the new upload's PUT replaces it,
+// so restoring these values brings the previous file back intact.
+// Stored as one JSON column (SQL) or four hash fields (Redis);
+// the shape is internal to the stores.
+type overwriteSnapshot struct {
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	ContentType string `json:"content_type"`
+	Version     int    `json:"version"`
 }
 
 // TrashEntry is one row of the 7-day trash, as /api/reconcile reports it.
@@ -220,6 +243,47 @@ type Store interface {
 	BackendUsage(name string) (used, reserved int64, err error)
 	GetFile(id string) (*fileRecord, error)
 	FileByHash(sha256 string, size int64) (*fileRecord, error)
+	// LiveFileByPath returns the live (completed, not deleted)
+	// file row at (folderID, name) — the path-identity lookup
+	// behind overwrite and restore-conflict checks. Any other
+	// state at that path (an in-flight upload, a trashed file)
+	// does not count: it returns ErrNotFound.
+	LiveFileByPath(folderID, name string) (*fileRecord, error)
+	// PendingFileByPath returns the unexpired initiated/multipart
+	// row at (folderID, name), if one is in flight there — an
+	// upload to this path is already running, so a second upload
+	// must wait instead of creating a second row. An expired
+	// lease does not count (reconcile sweeps it; the caller may
+	// expire it on the spot). ErrNotFound otherwise.
+	PendingFileByPath(folderID, name string) (*fileRecord, error)
+	// BeginOverwrite reuses a live row for a new upload of the
+	// same path: atomically (conditional on status='completed')
+	// it stores the new size/sha256/content-type, flips the row
+	// to status ('initiated' or 'multipart'), sets the lease and
+	// bumps the version. The object key stays the file id, so
+	// the PUT overwrites the old object in place (S3 PUT
+	// semantics, RFC 4918 §9.7 — the same as an OS overwriting
+	// a file). A row that is not completed (a concurrent
+	// overwrite already in flight) returns ErrWrongState; a
+	// missing row returns ErrNotFound. Usage counters move with
+	// the row: the old size leaves 'used', the new size enters
+	// 'reserved', and the dedup index drops the old hash until
+	// the new upload completes. The row's previous metadata is
+	// persisted on the row as an overwrite snapshot (see
+	// fileRecord.OverwriteSnapshot) in the same write, so a
+	// later discard / abort / lease expiry can restore the
+	// previous file without the caller remembering it.
+	BeginOverwrite(id, status string, size int64, sha256, contentType string, expiresAt int64) error
+	// CancelOverwrite rolls a BeginOverwrite back: a row still
+	// in its overwrite-pending state (initiated/multipart, with
+	// the version BeginOverwrite bumped it to) returns to
+	// completed with the old metadata the caller passes in, so
+	// a failed relayed upload leaves the previous file intact.
+	// The persisted snapshot is cleared with the rollback. A
+	// row that already completed (or expired) is left alone
+	// and returns ErrWrongState — completing wins over
+	// cancelling. A missing row returns ErrNotFound.
+	CancelOverwrite(id string, old *fileRecord) error
 	ListFiles(trash bool) ([]FileRow, error)
 	// ListBackendFiles returns every row for one backend that may
 	// have an object on it (completed, deleted, initiated,
@@ -235,7 +299,18 @@ type Store interface {
 	// handler re-reads it: completed -> idempotent success, anything
 	// else -> 409). Missing rows still return ErrNotFound.
 	CompleteFile(id string) (applied bool, err error)
+	// ExpireFile expires one unfinished intent (initiated/
+	// multipart). A row carrying an overwrite snapshot is a live
+	// file whose replacement never arrived, so it is rolled back
+	// to the previous file (completed, old metadata) instead of
+	// expiring — abandoning an overwrite (discard, abort, lease
+	// expiry) must never lose the file. A missing row is nil.
 	ExpireFile(id string) error
+	// ExpireIntents sweeps every intent whose lease passed at
+	// now and returns how many rows left the pending state:
+	// plain intents expire, overwrite intents roll back to the
+	// previous file (see ExpireFile). A rolled-back row counts,
+	// so a second sweep finds nothing to do.
 	ExpireIntents(now int64) (int64, error)
 	// SoftDelete moves completed -> deleted only; any other state
 	// (including initiated/multipart) returns ErrWrongState.
