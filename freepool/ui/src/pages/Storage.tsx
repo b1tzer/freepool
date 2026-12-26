@@ -1,21 +1,21 @@
-// Storage page (v0.14.0): replaces the old 概览 Dashboard and
-// the old Devices page. Capacity + backends in one place.
-//
-// Top focus line: 可用容量 X GiB, with the sub-line
-// "N 个后端全部在线 · 已用容量 Y GiB / 总容量 Z GiB" (real
-// numbers from the quota API). Per-backend rows show only the
-// name, a type icon (server vs cloud — no "服务器"/"S3" text),
-// the usage bar and the available capacity; address / bucket /
-// region / agent version / file counts live in the detail drawer
-// (connection info collapsed by default). Offline backends show
-// a red 离线 line under the name. The drawer holds the actions:
-// 查看文件 / 检查连接 / Docker 命令 (disk) / 删除.
+// Storage page (v0.14.0, layout redone v0.14.5 per the design
+// draft): page header （存储 / 容量、后端与节点状态） with 上传文件
+// + 添加设备； a single 总概览 panel (gauge icon, node-status
+// badge, available-capacity figure, used/total + bar); then a
+// 设备 card grid (44px type icon, name + online dot + 只读 badge,
+// available figure + 已用% badge, bar, used/total); a card click
+// opens the detail drawer (capacity, collapsible connection info,
+// vertical actions). The drawer holds the actions: 查看文件 /
+// 检查连接 / Docker 命令 (disk) / 删除后端.
 //
 // Add-device is a 3-step dialog (type → details → done; S3
 // inline test-connection prefills capacity by provider; the disk
 // done-step shows the Docker command). Delete keeps the three
 // modes' exact semantics. The migration section is one line when
 // empty. API calls are the same as the old Devices page.
+//
+// All numbers come from the quota/backends APIs (effective_free
+// = 85% write-stop capacity − used). No demo numbers anywhere.
 import {
   ArrowRightLeft,
   Check,
@@ -23,6 +23,7 @@ import {
   Cloud,
   Copy,
   FolderOpen,
+  Gauge,
   HardDrive,
   MoreHorizontal,
   Plus,
@@ -30,6 +31,7 @@ import {
   Server,
   Terminal,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -50,6 +52,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -149,6 +152,7 @@ export function StoragePage({
   addOpenRequest,
   onAddOpenConsumed,
   onViewFiles,
+  onUpload,
 }: {
   refreshTick: number;
   onLoaded: () => void;
@@ -157,6 +161,9 @@ export function StoragePage({
   addOpenRequest?: boolean;
   onAddOpenConsumed?: () => void;
   onViewFiles: (backend: string) => void;
+  // v0.14.5: header 上传文件 — same flow as the Files page
+  // (App navigates to Files and opens the file picker).
+  onUpload: () => void;
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
@@ -552,6 +559,18 @@ export function StoragePage({
     (deleteMode === "force" && forceName.trim() !== deleteTarget?.name);
 
   const onlineCount = backends.filter((b) => b.is_up).length;
+  const allOnline = backends.length > 0 && onlineCount === backends.length;
+  const totalPct = totalCap ? (totalUsed / totalCap) * 100 : 0;
+  const backendPct = (b: BackendInfo) =>
+    b.capacity_bytes ? Math.min(100, (b.used_bytes / b.capacity_bytes) * 100) : 0;
+  // Read-only = the API says no writes, or usage hit the write-stop
+  // fraction (same rule the old rows used for the 只读 badge).
+  const isReadOnlyBackend = (b: BackendInfo) => !b.write_allowed || backendPct(b) >= stopPct;
+  const readOnlyCount = backends.filter(isReadOnlyBackend).length;
+  // Live nodes report version as "pool-agent 1.1.0" already; don't
+  // double the prefix when the API ever returns a bare number.
+  const versionLabel = (b: BackendInfo) =>
+    b.version ? (b.version.startsWith("pool-agent") ? b.version : `pool-agent ${b.version}`) : "";
 
   const openDetail = (b: BackendInfo) => {
     setDetail(b);
@@ -560,19 +579,19 @@ export function StoragePage({
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Focus line */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      {/* Page header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className="text-2xl font-semibold tracking-tight tabular-nums sm:text-[28px]">
-            可用容量 {loading ? "…" : fmtGiB(totalFree)}
-          </p>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {loading
-              ? "加载中…"
-              : `${backends.length} 个后端${onlineCount === backends.length ? "全部在线" : `，${onlineCount} 个在线`} · 已用容量 ${fmtGiB(totalUsed)} / 总容量 ${fmtGiB(totalCap)}`}
-          </p>
+          <h1 className="text-2xl font-semibold tracking-tight">存储</h1>
+          <p className="mt-1 text-sm text-muted-foreground">容量、后端与节点状态</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <RoButton readOnly={readOnly}>
+            <Button variant="outline" disabled={readOnly} onClick={onUpload}>
+              <Upload className="size-4" />
+              上传文件
+            </Button>
+          </RoButton>
           <RoButton readOnly={readOnly}>
             <Button
               disabled={readOnly}
@@ -585,134 +604,212 @@ export function StoragePage({
               添加设备
             </Button>
           </RoButton>
-          <Button variant="outline" onClick={() => void load()}>
-            <RefreshCw className="size-4" />
-            刷新
-          </Button>
         </div>
       </div>
 
-      {/* Backend list */}
+      {/* Total overview */}
       <Card>
-        <CardHeader>
-          <CardTitle>后端</CardTitle>
-        </CardHeader>
-        <CardContent>
+        <CardContent className="flex flex-col gap-5 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+              <Gauge className="size-5 text-primary" />
+              总概览
+            </h2>
+            {loading ? (
+              <Skeleton className="h-6 w-32" />
+            ) : (
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
+                  allOnline
+                    ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+                )}
+              >
+                节点状态 {onlineCount} / {backends.length} 在线
+                {readOnlyCount > 0 && ` · ${readOnlyCount} 个只读`}
+              </span>
+            )}
+          </div>
           {loading ? (
             <div className="flex flex-col gap-3">
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-            </div>
-          ) : backends.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-12 text-center">
-              <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
-                <HardDrive className="size-7 text-primary" />
-              </span>
-              <p className="font-medium tracking-tight">还没有添加设备</p>
-              <p className="text-sm text-muted-foreground">加一台服务器或一个 S3 桶，文件才有地方放。</p>
-              <RoButton readOnly={readOnly}>
-                <Button
-                  disabled={readOnly}
-                  className="mt-2"
-                  onClick={() => {
-                    resetAddForm();
-                    setAddOpen(true);
-                  }}
-                >
-                  <Plus className="size-4" />
-                  添加设备
-                </Button>
-              </RoButton>
+              <Skeleton className="h-12 w-48" />
+              <Skeleton className="h-3 w-full" />
             </div>
           ) : (
-            <div className="flex flex-col">
-              {backends.map((b) => {
-                const pct = b.capacity_bytes
-                  ? Math.min(100, (b.used_bytes / b.capacity_bytes) * 100)
-                  : 0;
-                const overLimit = !b.write_allowed || pct >= stopPct;
-                const KindIcon = b.kind === "disk" ? Server : Cloud;
-                return (
-                  <div
-                    key={b.name}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => openDetail(b)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") openDetail(b);
-                    }}
-                    className="flex cursor-pointer items-center gap-4 border-b px-2 py-4 transition-colors last:border-b-0 hover:bg-accent/40"
-                  >
-                    <span
-                      className={cn(
-                        "flex size-9 shrink-0 items-center justify-center rounded-lg",
-                        b.kind === "disk"
-                          ? "bg-primary/10 text-primary"
-                          : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
-                      )}
-                    >
-                      <KindIcon className="size-4.5" />
-                    </span>
-                    <span className="flex min-w-0 flex-1 flex-col gap-1.5">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="truncate font-medium tracking-tight">{b.name}</span>
-                        {overLimit && (
-                          <Badge variant="destructive">只读</Badge>
-                        )}
-                      </span>
-                      {!b.is_up && (
-                        <span className="text-xs font-medium text-destructive">离线</span>
-                      )}
-                      <CapacityBar pct={pct} className="max-w-md" />
-                    </span>
-                    <span className="shrink-0 text-right text-sm tabular-nums">
-                      <span className="block text-muted-foreground">可用容量</span>
-                      <span className="block font-medium">
-                        {b.capacity_bytes ? fmtSize(b.effective_free_bytes) : "—"}
-                      </span>
-                    </span>
-                    <span onClick={(e) => e.stopPropagation()}>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label={`${b.name} 的操作`}>
-                            <MoreHorizontal className="size-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem
-                            onClick={() => onViewFiles(b.name)}
-                          >
-                            <FolderOpen className="size-4" />
-                            查看文件
-                          </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => void doCheck(b)} disabled={checkBusy === b.name}>
-                            <RefreshCw className="size-4" />
-                            {checkBusy === b.name ? "检查中…" : "检查连接"}
-                          </DropdownMenuItem>
-                          {b.kind === "disk" && (
-                            <DropdownMenuItem onClick={() => void openDockerCommand(b.name)}>
-                              <Terminal className="size-4" />
-                              Docker 命令
-                            </DropdownMenuItem>
-                          )}
-                          <DropdownMenuItem
-                            variant="destructive"
-                            onClick={() => openDelete(b)}
-                            disabled={readOnly}
-                          >
-                            <Trash2 className="size-4" />
-                            删除
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </span>
-                  </div>
-                );
-              })}
+            <div className="grid grid-cols-[minmax(0,230px)_minmax(0,1fr)] items-center gap-6 max-[860px]:grid-cols-1 max-[860px]:gap-5">
+              <div className="flex min-w-0 flex-col gap-1">
+                <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                  <HardDrive className="size-4" />
+                  可用容量
+                </span>
+                <span className="text-[46px] leading-none font-semibold text-primary tabular-nums max-[860px]:text-[38px]">
+                  {fmtGiB(totalFree)}
+                </span>
+                <span className="text-sm text-muted-foreground">{backends.length} 个后端</span>
+              </div>
+              <div className="flex min-w-0 flex-col gap-2 max-[860px]:border-t max-[860px]:pt-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                  <span className="text-[21px] font-medium tabular-nums">已用容量 {fmtGiB(totalUsed)}</span>
+                  <span className="text-[21px] font-medium tabular-nums">总容量 {Math.round(totalCap / GiB)} GiB</span>
+                </div>
+                <CapacityBar
+                  pct={totalPct}
+                  heightClassName="h-3"
+                  ariaLabel={`已用容量占比 ${totalPct.toFixed(1)}%`}
+                />
+                <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-sm">
+                  <span>
+                    已用 <span className="font-semibold tabular-nums">{totalPct.toFixed(1)}%</span>
+                  </span>
+                  <span className="text-muted-foreground tabular-nums">
+                    可用容量 {fmtGiB(totalFree)} / 总容量 {fmtGiB(totalCap)}
+                  </span>
+                </div>
+              </div>
             </div>
           )}
         </CardContent>
       </Card>
+
+      {/* Devices */}
+      <h3 className="text-base font-semibold tracking-tight">设备</h3>
+      {loading ? (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1">
+          <Skeleton className="h-44 w-full" />
+          <Skeleton className="h-44 w-full" />
+        </div>
+      ) : backends.length === 0 ? (
+        <div className="flex flex-col items-center gap-2 rounded-xl border bg-card py-12 text-center">
+          <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
+            <HardDrive className="size-7 text-primary" />
+          </span>
+          <p className="font-medium tracking-tight">还没有添加设备</p>
+          <p className="text-sm text-muted-foreground">加一台服务器或一个 S3 桶，文件才有地方放。</p>
+          <RoButton readOnly={readOnly}>
+            <Button
+              disabled={readOnly}
+              className="mt-2"
+              onClick={() => {
+                resetAddForm();
+                setAddOpen(true);
+              }}
+            >
+              <Plus className="size-4" />
+              添加设备
+            </Button>
+          </RoButton>
+        </div>
+      ) : (
+        <div
+          className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1"
+          aria-label="设备列表"
+        >
+          {backends.map((b) => {
+            const pct = backendPct(b);
+            const overLimit = isReadOnlyBackend(b);
+            const KindIcon = b.kind === "disk" ? Server : Cloud;
+            const version = versionLabel(b);
+            return (
+              <div
+                key={b.name}
+                role="button"
+                tabIndex={0}
+                title={`查看 ${b.name} 详情`}
+                onClick={() => openDetail(b)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") openDetail(b);
+                }}
+                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-5 shadow-sm transition-colors hover:bg-accent/40 max-[860px]:p-4"
+              >
+                <div className="flex items-start gap-3">
+                  <span
+                    className={cn(
+                      "flex size-11 shrink-0 items-center justify-center rounded-lg",
+                      b.kind === "disk"
+                        ? "bg-primary/10 text-primary"
+                        : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
+                    )}
+                  >
+                    <KindIcon className="size-5" />
+                  </span>
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate text-[15px] font-semibold tracking-tight">{b.name}</span>
+                      <span
+                        className={cn(
+                          "size-2 shrink-0 rounded-full",
+                          b.is_up ? "bg-green-500" : "bg-red-500",
+                        )}
+                      />
+                      {overLimit && <Badge variant="destructive">只读</Badge>}
+                    </span>
+                    <span
+                      className={cn(
+                        "truncate text-xs",
+                        b.is_up ? "text-muted-foreground" : "font-semibold text-destructive",
+                      )}
+                    >
+                      {b.kind === "disk" ? "服务器" : "S3 对象存储"} · {b.is_up ? "在线" : "离线"}
+                      {b.kind === "disk" && version ? ` · ${version}` : ""}
+                    </span>
+                  </span>
+                  <span onClick={(e) => e.stopPropagation()}>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="icon" className="size-8" aria-label={`${b.name} 的操作`}>
+                          <MoreHorizontal className="size-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem onClick={() => onViewFiles(b.name)}>
+                          <FolderOpen className="size-4" />
+                          查看文件
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => void doCheck(b)} disabled={checkBusy === b.name}>
+                          <RefreshCw className="size-4" />
+                          {checkBusy === b.name ? "检查中…" : "检查连接"}
+                        </DropdownMenuItem>
+                        {b.kind === "disk" && (
+                          <DropdownMenuItem onClick={() => void openDockerCommand(b.name)}>
+                            <Terminal className="size-4" />
+                            Docker 命令
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          variant="destructive"
+                          onClick={() => openDelete(b)}
+                          disabled={readOnly}
+                        >
+                          <Trash2 className="size-4" />
+                          删除
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </span>
+                </div>
+                <div className="flex items-end justify-between gap-2">
+                  <span className="min-w-0">
+                    <span className="block text-xs text-muted-foreground">可用容量</span>
+                    <span className="block truncate text-[25px] leading-tight font-semibold tabular-nums">
+                      {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
+                    </span>
+                  </span>
+                  <Badge variant="secondary" className="shrink-0 tabular-nums">
+                    已用 {pct.toFixed(1)}%
+                  </Badge>
+                </div>
+                <CapacityBar pct={pct} />
+                <div className="flex flex-wrap justify-between gap-2 text-sm tabular-nums">
+                  <span>已用容量 {fmtGiB(b.used_bytes)}</span>
+                  <span className="text-muted-foreground">总容量 {fmtGiB(b.capacity_bytes)}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Migrations: one line when empty. */}
       {jobs.length === 0 ? (
@@ -819,20 +916,59 @@ export function StoragePage({
           if (!o) setDetail(null);
         }}
       >
-        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-md">
+        <SheetContent side="right" className="w-[min(430px,94vw)] overflow-y-auto sm:max-w-[430px]">
           {detail && (
             <>
               <SheetHeader>
-                <SheetTitle className="flex items-center gap-2">
+                <SheetTitle className="flex flex-wrap items-center gap-2 pr-8">
                   {detail.kind === "disk" ? <Server className="size-5 text-primary" /> : <Cloud className="size-5 text-teal-600 dark:text-teal-400" />}
-                  {detail.name}
+                  <span className="truncate">{detail.name}</span>
+                  <Badge
+                    variant={detail.is_up ? "secondary" : "destructive"}
+                    className={
+                      detail.is_up
+                        ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
+                        : ""
+                    }
+                  >
+                    {detail.is_up ? "在线" : "离线"}
+                  </Badge>
+                  {isReadOnlyBackend(detail) && <Badge variant="destructive">只读</Badge>}
                 </SheetTitle>
                 <SheetDescription>
-                  {detail.is_up ? "在线" : "离线"}
-                  {!detail.write_allowed && " · 只读：已达到写入上限"}
+                  {detail.kind === "disk" ? "服务器后端" : "S3 对象存储后端"}
                 </SheetDescription>
               </SheetHeader>
               <div className="flex flex-col gap-5 px-4 pb-6">
+                {/* Capacity */}
+                <div className="flex flex-col gap-2">
+                  <p className="text-sm font-medium">容量</p>
+                  <span className="text-xs text-muted-foreground">可用容量</span>
+                  <p className="-mt-1 text-[28px] leading-tight font-semibold tabular-nums">
+                    {detail.capacity_bytes ? fmtGiB(detail.effective_free_bytes) : "—"}
+                  </p>
+                  <CapacityBar pct={backendPct(detail)} />
+                  <dl className="flex flex-col gap-1.5 text-sm">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">已用容量</dt>
+                      <dd className="tabular-nums">
+                        {fmtGiB(detail.used_bytes)} ({backendPct(detail).toFixed(1)}%)
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">总容量</dt>
+                      <dd className="tabular-nums">{fmtGiB(detail.capacity_bytes)}</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">写入上限</dt>
+                      <dd className="tabular-nums">{fmtGiB(detail.effective_capacity_bytes)} (85%)</dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-muted-foreground">写入状态</dt>
+                      <dd>{detail.write_allowed ? "可写入" : "只读：已达到写入上限"}</dd>
+                    </div>
+                  </dl>
+                </div>
                 {/* Connection info (collapsed by default) */}
                 <div className="flex flex-col gap-2">
                   <button
@@ -851,46 +987,23 @@ export function StoragePage({
                         <dd className="min-w-0 truncate font-mono text-xs">{detail.endpoint}</dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-muted-foreground">桶</dt>
-                        <dd className="font-mono text-xs">{detail.bucket}</dd>
+                        <dt className="text-muted-foreground">{detail.kind === "disk" ? "存储池" : "存储桶"}</dt>
+                        <dd className="font-mono text-xs">{detail.bucket || "—"}</dd>
                       </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-muted-foreground">区域</dt>
-                        <dd className="font-mono text-xs">{detail.region}</dd>
-                      </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-muted-foreground">版本</dt>
-                        <dd>{detail.version || "—"}</dd>
-                      </div>
+                      {detail.region && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-muted-foreground">区域</dt>
+                          <dd className="font-mono text-xs">{detail.region}</dd>
+                        </div>
+                      )}
+                      {detail.kind === "disk" && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-muted-foreground">版本</dt>
+                          <dd>{versionLabel(detail) || "—"}</dd>
+                        </div>
+                      )}
                     </dl>
                   )}
-                </div>
-                {/* Capacity */}
-                <div className="flex flex-col gap-2">
-                  <p className="text-sm font-medium">容量</p>
-                  <CapacityBar
-                    pct={detail.capacity_bytes ? Math.min(100, (detail.used_bytes / detail.capacity_bytes) * 100) : 0}
-                  />
-                  <p className="flex flex-wrap justify-between gap-2 text-sm tabular-nums">
-                    <span>
-                      已用 {fmtSize(detail.used_bytes)} / 总容量 {fmtSize(detail.capacity_bytes)}
-                    </span>
-                    <span className="text-muted-foreground">可用容量 {fmtSize(detail.effective_free_bytes)}</span>
-                  </p>
-                  {detail.reserved_bytes > 0 && (
-                    <p className="text-xs text-muted-foreground">已预留 {fmtSize(detail.reserved_bytes)}</p>
-                  )}
-                </div>
-                {/* File counts */}
-                <div className="flex flex-col gap-2">
-                  <p className="text-sm font-medium">文件</p>
-                  <p className="text-sm tabular-nums">
-                    {detail.live_files} 个文件
-                    <span className="text-muted-foreground">
-                      {" "}
-                      · 回收站 {detail.trash_files} · 待上传 {detail.intents}
-                    </span>
-                  </p>
                 </div>
                 {/* Actions */}
                 <div className="flex flex-col gap-2">
@@ -918,12 +1031,13 @@ export function StoragePage({
                   )}
                   <RoButton readOnly={readOnly}>
                     <Button
-                      variant="destructive"
+                      variant="ghost"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                       disabled={readOnly}
                       onClick={() => openDelete(detail)}
                     >
                       <Trash2 className="size-4" />
-                      删除
+                      删除后端
                     </Button>
                   </RoButton>
                 </div>
