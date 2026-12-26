@@ -52,6 +52,12 @@ type Folder struct {
 // AuditEntry is one row of the append-only audit log. Detail is a
 // free-form JSON string (counts, backend names); it never carries
 // secrets — only key names / object keys, never credential values.
+// v0.14.3: the source fields record WHERE a request came from —
+// ClientIP / UserAgent are the raw request values, Client /
+// Platform are derived from the User-Agent by substring matching
+// (see audit.go), Endpoint names the capability invoked, and Actor
+// is who did it. Entries written without an HTTP request (e.g. the
+// background migration worker) leave the source fields empty.
 type AuditEntry struct {
 	ID      int64  `json:"id"`
 	Ts      int64  `json:"ts"`
@@ -63,17 +69,26 @@ type AuditEntry struct {
 	Detail  string `json:"detail,omitempty"`
 	Result  string `json:"result"` // ok | failed
 	Error   string `json:"error,omitempty"`
+	// --- request source (v0.14.3) ---
+	ClientIP  string `json:"client_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"` // raw UA, truncated to 512 chars
+	Client    string `json:"client,omitempty"`     // derived label: Web界面 / floccus / rclone / curl / boto3 / ...
+	Platform  string `json:"platform,omitempty"`   // derived OS: Windows / macOS / iOS / Android / Linux / 其他
+	Endpoint  string `json:"endpoint,omitempty"`   // e.g. POST /api/upload-intent, DAV PUT
+	Actor     string `json:"actor,omitempty"`      // password-session username / OAuth identity / "API 令牌" / "WebDAV:<user>"
 }
 
 // AuditFilter narrows ListAudit. All fields are optional; empty
 // means unfiltered. Query is a case-insensitive substring match
 // over action, name (the virtual path), detail and error message.
 // Backend and Result are exact matches; Action is an exact match.
+// Client (v0.14.3) is an exact match on the derived client label.
 type AuditFilter struct {
 	Action  string
 	Query   string
 	Backend string
 	Result  string
+	Client  string
 }
 
 type Backend struct {

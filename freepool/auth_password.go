@@ -33,7 +33,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -179,20 +178,6 @@ func init() {
 	loginLimiter.lockedUntil = map[string]time.Time{}
 }
 
-// clientIP returns the client address: the first X-Forwarded-For
-// entry behind the proxy, else the TCP peer.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if ip := strings.TrimSpace(strings.Split(xff, ",")[0]); ip != "" {
-			return ip
-		}
-	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
 func loginLimitKeys(r *http.Request, username string) []string {
 	return []string{"ip:" + clientIP(r), "user:" + strings.ToLower(username)}
 }
@@ -260,14 +245,14 @@ func handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if username == "" || password == "" || !checkPassword(username, password) {
 		recordLoginFailure(r, username)
-		recordAudit(AuditEntry{Action: "login", Result: "failed",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "login", Result: "failed", Actor: username,
 			Detail: `{"method":"password"}`, Error: "invalid username or password"})
 		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
 	clearLoginFailures(r, username)
 	tok, exp := issuePasswordSession(username)
-	recordAudit(AuditEntry{Action: "login", Result: "ok",
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "login", Result: "ok", Actor: username,
 		Detail: fmt.Sprintf(`{"method":"password","username":%q}`, username)})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": tok, "username": username, "expires_at": exp.Unix()})
@@ -319,7 +304,7 @@ func handleAuthChangePassword(w http.ResponseWriter, r *http.Request) {
 	newPw := strField(data, "new_password")
 	st := getSettings()
 	if !checkPassword(st.AuthUsername, current) {
-		recordAudit(AuditEntry{Action: "password-change", Result: "failed",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "password-change", Result: "failed",
 			Error: "current password is incorrect"})
 		writeErr(w, http.StatusUnauthorized, "current password is incorrect")
 		return
@@ -339,8 +324,10 @@ func handleAuthChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The password changed: every issued session stops working.
+	// (Sessions are invalidated first, so the actor cannot be
+	// derived from the request any more — record it explicitly.)
 	invalidatePasswordSessions()
-	recordAudit(AuditEntry{Action: "password-change", Result: "ok"})
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "password-change", Result: "ok", Actor: st.AuthUsername})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -371,7 +358,7 @@ func handleAuthChangeUsername(w http.ResponseWriter, r *http.Request) {
 	}
 	st := getSettings()
 	if !checkPassword(st.AuthUsername, password) {
-		recordAudit(AuditEntry{Action: "username-change", Result: "failed",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "username-change", Result: "failed",
 			Error: "current password is incorrect"})
 		writeErr(w, http.StatusUnauthorized, "current password is incorrect")
 		return
@@ -382,7 +369,7 @@ func handleAuthChangeUsername(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "username-change", Result: "ok",
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "username-change", Result: "ok",
 		Detail: fmt.Sprintf(`{"old_username":%q,"username":%q}`, old, username)})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "username": username})
 }

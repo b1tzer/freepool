@@ -367,19 +367,21 @@ func handleAuthCallback(w http.ResponseWriter, r *http.Request, p *oauthProvider
 	cfg := oauthConfig(p, st, r)
 	identity, err := fetchIdentity(r.Context(), p, cfg, code)
 	if err != nil {
-		recordAudit(AuditEntry{Action: "login", Result: "failed", Error: p.name + ": " + err.Error()})
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "login", Result: "failed", Error: p.name + ": " + err.Error()})
 		writeAuthError(w, http.StatusBadGateway, "登录失败："+err.Error())
 		return
 	}
 	if !allowlisted(p.name, identity, st) {
-		recordAudit(AuditEntry{Action: "login", Result: "failed",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "login", Result: "failed", Actor: identity,
 			Detail: fmt.Sprintf(`{"provider":%q,"identity":%q}`, p.name, identity),
 			Error:  "not in allowlist"})
 		writeAuthError(w, http.StatusForbidden, "这个账号不在登录白名单里（"+p.name+"："+identity+"）。请联系管理员把账号加进设置里的白名单。")
 		return
 	}
 	setSessionCookie(w, r, p.name, identity)
-	recordAudit(AuditEntry{Action: "login", Result: "ok",
+	// The session cookie is set on the response, not the request,
+	// so the actor cannot be derived from r yet — record it.
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "login", Result: "ok", Actor: identity,
 		Detail: fmt.Sprintf(`{"provider":%q,"identity":%q}`, p.name, identity)})
 	http.Redirect(w, r, "/", http.StatusFound)
 }
@@ -700,6 +702,6 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 		keys, _ := json.Marshal(changed)
 		detail = fmt.Sprintf(`{"keys":%s}`, keys)
 	}
-	recordAudit(AuditEntry{Action: "settings", Result: "ok", Detail: detail})
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "settings", Result: "ok", Detail: detail})
 	writeJSON(w, http.StatusOK, settingsResponse(getSettings()))
 }

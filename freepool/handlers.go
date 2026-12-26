@@ -466,7 +466,7 @@ func handleFolders(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "folder-create", FileID: f.ID,
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "folder-create", FileID: f.ID,
 			Name: name, Result: "ok",
 			Detail: fmt.Sprintf(`{"parent_id":%q}`, parentID)})
 		writeJSON(w, http.StatusCreated, map[string]any{"folder": f})
@@ -506,7 +506,7 @@ func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			recordAudit(AuditEntry{Action: "folder-delete", FileID: id,
+			recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "folder-delete", FileID: id,
 				Name: f.Name, Result: "ok",
 				Detail: fmt.Sprintf(`{"files_trashed":%d,"folders_deleted":%d}`, trashed, deleted)})
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -548,7 +548,7 @@ func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "folder-rename", FileID: id,
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "folder-rename", FileID: id,
 			Name: name, Result: "ok",
 			Detail: fmt.Sprintf(`{"old_name":%q}`, f.Name)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "folder_id": id, "name": name})
@@ -592,7 +592,7 @@ func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "folder-move", FileID: id,
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "folder-move", FileID: id,
 			Name: f.Name, Result: "ok",
 			Detail: fmt.Sprintf(`{"old_parent_id":%q,"parent_id":%q}`, f.ParentID, parentID)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "folder_id": id, "parent_id": parentID})
@@ -614,7 +614,7 @@ func handleFolderByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "star", FileID: id, Result: "ok",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "star", FileID: id, Result: "ok",
 			Detail: fmt.Sprintf(`{"type":"folder","starred":%v}`, starred)})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "id": id, "type": "folder", "starred": starred})
@@ -747,6 +747,7 @@ func handleUploadRelay(w http.ResponseWriter, r *http.Request) {
 		Name: name, FolderID: folderID, Size: size, ContentType: ctype,
 		BackendName: backend, ServerEndpoint: true,
 		LeaseSeconds: int64(MultipartLeaseSeconds),
+		R:            r, Endpoint: restEndpoint(r),
 	})
 	if ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
@@ -773,7 +774,7 @@ func handleUploadRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend PUT returned %d: %s", code, strings.TrimSpace(string(respBody))))
 		return
 	}
-	if _, ierr := completeUpload(intent.FileID); ierr != nil {
+	if _, ierr := completeUpload(r, restEndpoint(r), intent.FileID); ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
 		return
 	}
@@ -801,6 +802,7 @@ func handleUploadIntent(w http.ResponseWriter, r *http.Request) {
 		Name: strField(data, "name"), FolderID: strField(data, "folder_id"),
 		Size: intField(data, "size"), ContentType: ctype, SHA256: strField(data, "sha256"),
 		BackendName: strField(data, "backend"),
+		R:           r, Endpoint: restEndpoint(r),
 	})
 	if ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
@@ -837,6 +839,12 @@ type uploadIntentRequest struct {
 	// WebDAV relay uses the 2-h multipart lease so a slow large
 	// upload cannot expire mid-stream.
 	LeaseSeconds int64
+	// R is the triggering HTTP request (nil in tests / non-HTTP
+	// callers); Endpoint names the capability for the audit entry
+	// (e.g. "POST /api/upload-intent", "DAV PUT"). When R is nil
+	// the audit entry is written without source fields.
+	R        *http.Request
+	Endpoint string
 }
 
 type uploadIntent struct {
@@ -927,7 +935,7 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 	}, ExpiresAt: &expires}); err != nil {
 		return nil, &intentError{http.StatusInternalServerError, err.Error()}
 	}
-	recordAudit(AuditEntry{Action: "upload-intent", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
+	recordAuditReq(req.R, req.Endpoint, AuditEntry{Action: "upload-intent", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d}`, req.Size)})
 	return &uploadIntent{FileID: fid, Backend: b.Name, Bucket: b.Bucket, Key: key, UploadURL: url, ExpiresAt: expires}, nil
@@ -946,7 +954,7 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fid := strField(data, "file_id")
-	already, ierr := completeUpload(fid)
+	already, ierr := completeUpload(r, restEndpoint(r), fid)
 	if ierr != nil {
 		writeErr(w, ierr.status, ierr.msg)
 		return
@@ -963,8 +971,11 @@ func handleComplete(w http.ResponseWriter, r *http.Request) {
 // enabled, the conditional CompleteFile write, audit. It returns
 // alreadyCompleted=true when the file was already completed. The
 // WebDAV relay upload and the server-side copy use it too, so the
-// publish path is one piece of code everywhere.
-func completeUpload(fid string) (bool, *intentError) {
+// publish path is one piece of code everywhere. r/endpoint name
+// the triggering request for the audit entry; both may be nil/"" for
+// callers without a request in scope (davLazyComplete), in which
+// case the entry is written without source fields.
+func completeUpload(r *http.Request, endpoint string, fid string) (bool, *intentError) {
 	f, err := store.GetFile(fid)
 	if err != nil {
 		return false, &intentError{http.StatusNotFound, "file not found"}
@@ -1011,7 +1022,7 @@ func completeUpload(fid string) (bool, *intentError) {
 		}
 		return false, &intentError{http.StatusConflict, "file is " + f2.Status + ", cannot complete"}
 	}
-	recordAudit(AuditEntry{Action: "complete", FileID: fid, Name: displayName(f.FileRow),
+	recordAuditReq(r, endpoint, AuditEntry{Action: "complete", FileID: fid, Name: displayName(f.FileRow),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 	return false, nil
 }
@@ -1126,7 +1137,7 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "multipart-start", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "multipart-start", FileID: fid, Name: displayName(FileRow{ID: fid, Name: basename, FolderID: folderID}),
 		Backend: b.Name, ObjKey: key, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, size, parts)})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1318,12 +1329,12 @@ func handleMultipartComplete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("backend CompleteMultipartUpload returned %d: %s", code, strings.TrimSpace(string(body))))
 		return
 	}
-	already, ierr2 := completeUpload(m.file.ID)
+	already, ierr2 := completeUpload(r, restEndpoint(r), m.file.ID)
 	if ierr2 != nil {
 		writeErr(w, ierr2.status, ierr2.msg)
 		return
 	}
-	recordAudit(AuditEntry{Action: "multipart-complete", FileID: m.file.ID, Name: displayName(FileRow{ID: m.file.ID, Name: m.file.Name, FolderID: m.file.FolderID}),
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "multipart-complete", FileID: m.file.ID, Name: displayName(FileRow{ID: m.file.ID, Name: m.file.Name, FolderID: m.file.FolderID}),
 		Backend: m.file.Backend, ObjKey: m.file.ObjKey, Result: "ok",
 		Detail: fmt.Sprintf(`{"size":%d,"parts":%d}`, m.file.Size, len(parts))})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": m.file.ID, "already_completed": already})
@@ -1388,7 +1399,7 @@ func handleMultipartAbort(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "multipart-abort", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "multipart-abort", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 }
@@ -1470,7 +1481,7 @@ func handleUploadDiscard(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	recordAudit(AuditEntry{Action: "upload-discard", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "upload-discard", FileID: fid, Name: displayName(FileRow{ID: fid, Name: f.Name, FolderID: f.FolderID}),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 }
@@ -1490,7 +1501,7 @@ func handleUploadDiscard(w http.ResponseWriter, r *http.Request) {
 // file stays in trash and the purge can be retried — the row is
 // never deleted while the object might still exist, and the object
 // is never deleted without a row tracking it.
-func purgeOne(id string) (fileRecord, error) {
+func purgeOne(r *http.Request, endpoint string, id string) (fileRecord, error) {
 	var zero fileRecord
 	f, err := store.ClaimForPurge(id)
 	if err != nil {
@@ -1498,7 +1509,7 @@ func purgeOne(id string) (fileRecord, error) {
 	}
 	fail := func(err error) (fileRecord, error) {
 		store.UnclaimPurge(id)
-		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
+		recordAuditReq(r, endpoint, AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed", Error: err.Error()})
 		return zero, err
 	}
@@ -1551,13 +1562,19 @@ func purgeOne(id string) (fileRecord, error) {
 	}
 	entry := AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 		Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok", Detail: detail}
+	// The audit row is written by FinishPurge in the same
+	// transaction as the row delete, so the source fields are
+	// filled here with the same helper recordAuditReq uses — and
+	// the same entry goes to the audit file below, so the file
+	// copy carries the new fields too.
+	fillAuditSource(r, endpoint, &entry)
 	if err := store.FinishPurge(id, entry); err != nil {
 		// The object is already gone but the row is still tracked
 		// as 'purging': roll it back to trash rather than lose the
 		// record — reconcile will surface it as a missing object
 		// and the purge can be retried (DELETE is idempotent).
 		store.UnclaimPurge(id)
-		recordAudit(AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
+		recordAuditReq(r, endpoint, AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "failed",
 			Error: "FinishPurge: " + err.Error()})
 		return zero, err
@@ -1574,13 +1591,13 @@ type purgeResult struct {
 
 // purgeAll purges every trashed file, one by one, and returns the
 // per-file outcome. Failures stay in trash.
-func purgeAll() (purged []purgeResult, failed []purgeResult) {
+func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []purgeResult) {
 	trash, err := store.ListFiles(true)
 	if err != nil {
 		return nil, []purgeResult{{Error: err.Error()}}
 	}
 	for _, f := range trash {
-		rec, err := purgeOne(f.ID)
+		rec, err := purgeOne(r, endpoint, f.ID)
 		if err != nil {
 			failed = append(failed, purgeResult{ID: f.ID, Name: f.Name, Error: err.Error()})
 			continue
@@ -1755,7 +1772,7 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	}
 	var purged, purgeFailed []purgeResult
 	for _, c := range cands {
-		rec, err := purgeOne(c.ID)
+		rec, err := purgeOne(r, restEndpoint(r), c.ID)
 		if err != nil {
 			purgeFailed = append(purgeFailed, purgeResult{ID: c.ID, Name: c.Name, Error: err.Error()})
 			continue
@@ -1777,7 +1794,7 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 	if purgeFailed == nil {
 		purgeFailed = []purgeResult{}
 	}
-	recordAudit(AuditEntry{Action: "reconcile", Result: "ok",
+	recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "reconcile", Result: "ok",
 		Detail: fmt.Sprintf(`{"expired_intents":%d,"missing":%d,"orphans":%d,"dangling_folders":%d,"purged":%d,"purge_failed":%d}`,
 			expired, len(missing), len(orphans), len(dangling), len(purged), len(purgeFailed))})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -1798,6 +1815,7 @@ func handleReconcile(w http.ResponseWriter, r *http.Request) {
 //     path), detail and error message
 //   - backend: exact backend name
 //   - result: ok | failed
+//   - client: exact derived client label (e.g. floccus, Web界面, curl)
 func handleAudit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || !requireAuth(w, r) {
 		return
@@ -1819,6 +1837,7 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 		Query:   r.URL.Query().Get("q"),
 		Backend: r.URL.Query().Get("backend"),
 		Result:  r.URL.Query().Get("result"),
+		Client:  r.URL.Query().Get("client"),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1834,6 +1853,7 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 		Query:   r.URL.Query().Get("q"),
 		Backend: r.URL.Query().Get("backend"),
 		Result:  r.URL.Query().Get("result"),
+		Client:  r.URL.Query().Get("client"),
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -2090,7 +2110,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			recordAudit(AuditEntry{Action: "star", FileID: fid, Result: "ok",
+			recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "star", FileID: fid, Result: "ok",
 				Detail: fmt.Sprintf(`{"type":"file","starred":%v}`, starred)})
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok": true, "id": fid, "type": "file", "starred": starred})
@@ -2104,7 +2124,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			recordAudit(AuditEntry{Action: "star", FileID: fid, Result: "ok",
+			recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "star", FileID: fid, Result: "ok",
 				Detail: fmt.Sprintf(`{"type":"folder","starred":%v}`, starred)})
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok": true, "id": fid, "type": "folder", "starred": starred})
@@ -2120,9 +2140,9 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	// outcomes. Serialized with reconcile by the same mutex.
 	if len(parts) == 1 && parts[0] == "purge-all" && r.Method == http.MethodPost {
 		reconcileMu.Lock()
-		purged, failed := purgeAll()
+		purged, failed := purgeAll(r, restEndpoint(r))
 		reconcileMu.Unlock()
-		recordAudit(AuditEntry{Action: "purge-all", Result: "ok",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "purge-all", Result: "ok",
 			Detail: fmt.Sprintf(`{"purged":%d,"failed":%d}`, len(purged), len(failed))})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "purged": purged, "failed": failed})
@@ -2135,7 +2155,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		reconcileMu.Lock()
 		restored, failed := restoreAll()
 		reconcileMu.Unlock()
-		recordAudit(AuditEntry{Action: "restore-all", Result: "ok",
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore-all", Result: "ok",
 			Detail: fmt.Sprintf(`{"restored":%d,"failed":%d}`, len(restored), len(failed))})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "restored": restored, "failed": failed})
@@ -2151,7 +2171,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "file is not in trash")
 			return
 		}
-		rec, err := purgeOne(fid)
+		rec, err := purgeOne(r, restEndpoint(r), fid)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
 				// Lost the race: re-read to say what happened.
@@ -2189,7 +2209,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "delete", FileID: fid, Name: displayName(f.FileRow),
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "delete", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "file_id": fid, "trashed": true,
@@ -2223,7 +2243,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok"})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid})
 		return
@@ -2254,7 +2274,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		recordAudit(AuditEntry{Action: "file-rename", FileID: fid, Name: displayName(f.FileRow),
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "file-rename", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok",
 			Detail: fmt.Sprintf(`{"old_name":%q,"name":%q}`, oldName, name)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "name": name})
@@ -2293,7 +2313,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "file was moved concurrently; retry")
 			return
 		}
-		recordAudit(AuditEntry{Action: "file-move", FileID: fid, Name: displayName(f.FileRow),
+		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "file-move", FileID: fid, Name: displayName(f.FileRow),
 			Backend: f.Backend, ObjKey: f.ObjKey, Result: "ok",
 			Detail: fmt.Sprintf(`{"old_folder_id":%q,"folder_id":%q}`, f.FolderID, folderID)})
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_id": fid, "folder_id": folderID})

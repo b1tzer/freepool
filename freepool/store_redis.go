@@ -1174,6 +1174,9 @@ func auditFilterMatch(f AuditFilter, e AuditEntry) bool {
 	if f.Result != "" && e.Result != f.Result {
 		return false
 	}
+	if f.Client != "" && e.Client != f.Client {
+		return false
+	}
 	if f.Query != "" {
 		hay := strings.ToLower(e.Action + "\x00" + e.Name + "\x00" + e.Detail + "\x00" + e.Error)
 		if !strings.Contains(hay, strings.ToLower(f.Query)) {

@@ -338,11 +338,13 @@ export function cancelMigration(id: string): Promise<{ job_id: string; state: st
 
 // v0.14.0: filters are passed as query params (q, backend,
 // action, result) and honoured server-side; limit defaults to 100.
+// v0.14.3: client (exact match on the derived client label).
 export function fetchAudit(opts?: {
   q?: string;
   backend?: string;
   action?: string;
   result?: string;
+  client?: string;
   limit?: number;
 }): Promise<{ entries: import("./types").AuditEntry[]; total?: number }> {
   const p = new URLSearchParams({ limit: String(opts?.limit ?? 100) });
@@ -350,6 +352,7 @@ export function fetchAudit(opts?: {
   if (opts?.backend) p.set("backend", opts.backend);
   if (opts?.action) p.set("action", opts.action);
   if (opts?.result) p.set("result", opts.result);
+  if (opts?.client) p.set("client", opts.client);
   return request(`/api/audit?${p.toString()}`);
 }
 

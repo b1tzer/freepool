@@ -4,6 +4,9 @@
 // list endpoint as query params. The header has 返回设置; the
 // sidebar gear stays highlighted while this page is open (see
 // layout.tsx).
+// v0.14.3: three source columns (IP / 客户端 / 接口) plus a client
+// filter; the detail cell also carries the remaining source fields
+// (platform / actor / user_agent) so no field is hidden.
 import { ArrowLeft, ScrollText, Search } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
@@ -45,8 +48,10 @@ export function AuditPage({
   const [backend, setBackend] = useState("");
   const [action, setAction] = useState("");
   const [result, setResult] = useState("");
+  const [client, setClient] = useState("");
   const [backends, setBackends] = useState<string[]>([]);
   const [actions, setActions] = useState<string[]>([]);
+  const [clients, setClients] = useState<string[]>([]);
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -58,6 +63,7 @@ export function AuditPage({
         backend: backend || undefined,
         action: action || undefined,
         result: result || undefined,
+        client: client || undefined,
       });
       setEntries(d.entries || []);
       // The action filter offers the actions seen in this page of
@@ -66,13 +72,22 @@ export function AuditPage({
         const seen = new Set([...prev, ...(d.entries || []).map((e) => e.action)]);
         return [...seen].sort();
       });
+      // Same for the client filter: the client labels seen in this
+      // page of results, plus whatever was typed before.
+      setClients((prev) => {
+        const seen = new Set([
+          ...prev,
+          ...(d.entries || []).map((e) => e.client).filter((c): c is string => !!c),
+        ]);
+        return [...seen].sort();
+      });
       onLoaded();
     } catch (e) {
       toast.error(`加载失败：${(e as Error).message}`);
     } finally {
       setLoading(false);
     }
-  }, [q, backend, action, result, onLoaded]);
+  }, [q, backend, action, result, client, onLoaded]);
 
   useEffect(() => {
     void load();
@@ -148,6 +163,19 @@ export function AuditPage({
                 <SelectItem value="fail">失败</SelectItem>
               </SelectContent>
             </Select>
+            <Select value={client || "all"} onValueChange={(v) => setClient(v === "all" ? "" : v)}>
+              <SelectTrigger className="w-40">
+                <SelectValue placeholder="全部客户端" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部客户端</SelectItem>
+                {clients.map((c) => (
+                  <SelectItem key={c} value={c}>
+                    {c}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <Button onClick={() => void load()}>查询</Button>
           </div>
 
@@ -173,6 +201,9 @@ export function AuditPage({
                   <TableHead>操作</TableHead>
                   <TableHead>文件</TableHead>
                   <TableHead>后端</TableHead>
+                  <TableHead>IP</TableHead>
+                  <TableHead>客户端</TableHead>
+                  <TableHead>接口</TableHead>
                   <TableHead>结果</TableHead>
                   <TableHead>详情</TableHead>
                 </TableRow>
@@ -186,10 +217,23 @@ export function AuditPage({
                     </TableCell>
                     <TableCell className="max-w-48 truncate">{e.name || e.file_id || "-"}</TableCell>
                     <TableCell>{e.backend || "-"}</TableCell>
+                    <TableCell className="whitespace-nowrap tabular-nums">{e.client_ip || "-"}</TableCell>
+                    <TableCell>{e.client || "-"}</TableCell>
+                    <TableCell className="max-w-48 truncate">
+                      {e.endpoint ? (
+                        <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{e.endpoint}</code>
+                      ) : (
+                        "-"
+                      )}
+                    </TableCell>
                     <TableCell>
                       {e.result === "ok" ? <Badge>成功</Badge> : <Badge variant="destructive">失败</Badge>}
                     </TableCell>
-                    <TableCell className="max-w-64 truncate text-muted-foreground">{e.error || e.detail || ""}</TableCell>
+                    <TableCell className="max-w-64 truncate text-muted-foreground">
+                      {[e.error || e.detail, e.platform, e.actor, e.user_agent]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>

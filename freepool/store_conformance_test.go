@@ -668,10 +668,10 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		s := newStore(t)
 		now := time.Now().Unix()
 		seed := []AuditEntry{
-			{Ts: now, Action: "upload-intent", FileID: "a1", Name: "photos/cat.jpg", Backend: "c16-a", Result: "ok"},
-			{Ts: now, Action: "purge", FileID: "a2", Name: "photos/dog.jpg", Backend: "c16-a", Result: "ok"},
-			{Ts: now, Action: "purge", FileID: "a3", Name: "docs/report.pdf", Backend: "c16-b", Result: "failed", Error: "object still present"},
-			{Ts: now, Action: "login", Result: "failed", Error: "invalid username or password"},
+			{Ts: now, Action: "upload-intent", FileID: "a1", Name: "photos/cat.jpg", Backend: "c16-a", Result: "ok", Client: "Web界面"},
+			{Ts: now, Action: "purge", FileID: "a2", Name: "photos/dog.jpg", Backend: "c16-a", Result: "ok", Client: "floccus"},
+			{Ts: now, Action: "purge", FileID: "a3", Name: "docs/report.pdf", Backend: "c16-b", Result: "failed", Error: "object still present", Client: "floccus"},
+			{Ts: now, Action: "login", Result: "failed", Error: "invalid username or password", Client: "curl"},
 		}
 		for _, e := range seed {
 			if err := s.AppendAudit(e); err != nil {
@@ -706,6 +706,93 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		got, err = s.ListAudit(10, AuditFilter{Query: "zzz-no-such-thing"})
 		if err != nil || len(got) != 0 {
 			t.Fatalf("no match: %d entries, err %v", len(got), err)
+		}
+		// Client is an exact match, and ListAudit agrees with CountAudit.
+		got, err = s.ListAudit(10, AuditFilter{Client: "floccus"})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("client=floccus: %d entries, err %v", len(got), err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Client: "floccus"}); err != nil || n != 2 {
+			t.Fatalf("count client=floccus: %d, err %v (want 2)", n, err)
+		}
+		got, err = s.ListAudit(10, AuditFilter{Client: "Web界面"})
+		if err != nil || len(got) != 1 || got[0].FileID != "a1" {
+			t.Fatalf("client=Web界面: %+v err %v", got, err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Client: "Web界面"}); err != nil || n != 1 {
+			t.Fatalf("count client=Web界面: %d, err %v (want 1)", n, err)
+		}
+		// Client combines with other filters (AND), and an unknown
+		// client matches nothing in both list and count.
+		got, err = s.ListAudit(10, AuditFilter{Client: "floccus", Result: "failed"})
+		if err != nil || len(got) != 1 || got[0].FileID != "a3" {
+			t.Fatalf("client+result: %+v err %v", got, err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Client: "floccus", Result: "failed"}); err != nil || n != 1 {
+			t.Fatalf("count client+result: %d, err %v (want 1)", n, err)
+		}
+		got, err = s.ListAudit(10, AuditFilter{Client: "no-such-client"})
+		if err != nil || len(got) != 0 {
+			t.Fatalf("client unknown: %d entries, err %v", len(got), err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Client: "no-such-client"}); err != nil || n != 0 {
+			t.Fatalf("count client unknown: %d, err %v (want 0)", n, err)
+		}
+	})
+
+	// AuditSourceFields (v0.14.3): the six request-source fields
+	// round-trip through AppendAudit/ListAudit, and an entry written
+	// without them reads back empty (old rows / non-HTTP writers).
+	t.Run("AuditSourceFields", func(t *testing.T) {
+		s := newStore(t)
+		now := time.Now().Unix()
+		src := AuditEntry{
+			Ts: now, Action: "upload-intent", FileID: "c17-src", Name: "photos/src.jpg",
+			Backend: "c17", Result: "ok",
+			ClientIP: "203.0.113.7", UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+			Client: "Web界面", Platform: "Windows", Endpoint: "POST /api/upload-intent", Actor: "admin",
+		}
+		if err := s.AppendAudit(src); err != nil {
+			t.Fatalf("AppendAudit src: %v", err)
+		}
+		nosrc := AuditEntry{
+			Ts: now, Action: "purge", FileID: "c17-nosrc", Name: "photos/nosrc.jpg",
+			Backend: "c17", Result: "ok",
+		}
+		if err := s.AppendAudit(nosrc); err != nil {
+			t.Fatalf("AppendAudit nosrc: %v", err)
+		}
+		got, err := s.ListAudit(10, AuditFilter{})
+		if err != nil || len(got) != 2 {
+			t.Fatalf("ListAudit: %d entries, err %v", len(got), err)
+		}
+		byID := map[string]AuditEntry{}
+		for _, e := range got {
+			byID[e.FileID] = e
+		}
+		back, ok := byID["c17-src"]
+		if !ok {
+			t.Fatalf("src entry missing from ListAudit: %+v", got)
+		}
+		for field, pair := range map[string][2]string{
+			"ClientIP":  {src.ClientIP, back.ClientIP},
+			"UserAgent": {src.UserAgent, back.UserAgent},
+			"Client":    {src.Client, back.Client},
+			"Platform":  {src.Platform, back.Platform},
+			"Endpoint":  {src.Endpoint, back.Endpoint},
+			"Actor":     {src.Actor, back.Actor},
+		} {
+			if pair[0] != pair[1] {
+				t.Fatalf("src %s: got %q, want %q", field, pair[1], pair[0])
+			}
+		}
+		plain, ok := byID["c17-nosrc"]
+		if !ok {
+			t.Fatalf("nosrc entry missing from ListAudit: %+v", got)
+		}
+		if plain.ClientIP != "" || plain.UserAgent != "" || plain.Client != "" ||
+			plain.Platform != "" || plain.Endpoint != "" || plain.Actor != "" {
+			t.Fatalf("nosrc source fields must read back empty: %+v", plain)
 		}
 	})
 

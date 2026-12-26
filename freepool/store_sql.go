@@ -95,6 +95,8 @@ func (d sqlDialect) ddl() []string {
 				action VARCHAR(64), file_id VARCHAR(64), name TEXT,
 				backend VARCHAR(255), obj_key TEXT, detail TEXT,
 				result VARCHAR(16), err TEXT,
+				client_ip TEXT, user_agent TEXT, client TEXT,
+				platform TEXT, endpoint TEXT, actor TEXT,
 				INDEX idx_audit_action (action),
 				INDEX idx_audit_ts (ts))`,
 			`CREATE TABLE IF NOT EXISTS settings(
@@ -135,7 +137,9 @@ func (d sqlDialect) ddl() []string {
 			`CREATE TABLE IF NOT EXISTS audit_log(
 				id BIGSERIAL PRIMARY KEY, ts BIGINT, action TEXT,
 				file_id TEXT, name TEXT, backend TEXT, obj_key TEXT,
-				detail TEXT, result TEXT, err TEXT)`,
+				detail TEXT, result TEXT, err TEXT,
+				client_ip TEXT, user_agent TEXT, client TEXT,
+				platform TEXT, endpoint TEXT, actor TEXT)`,
 			`CREATE INDEX IF NOT EXISTS idx_audit_action
 				ON audit_log (action)`,
 			`CREATE INDEX IF NOT EXISTS idx_audit_ts
@@ -169,7 +173,9 @@ func (d sqlDialect) ddl() []string {
 			CREATE TABLE IF NOT EXISTS audit_log(
 				id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
 				action TEXT, file_id TEXT, name TEXT, backend TEXT,
-				obj_key TEXT, detail TEXT, result TEXT, err TEXT);
+				obj_key TEXT, detail TEXT, result TEXT, err TEXT,
+				client_ip TEXT, user_agent TEXT, client TEXT,
+				platform TEXT, endpoint TEXT, actor TEXT);
 			CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
 			CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 			CREATE TABLE IF NOT EXISTS settings(
@@ -260,6 +266,8 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 	ensurePublicEndpointColumn(db)
 	// Databases created before v0.14.0 get the starred columns.
 	ensureStarredColumns(db, dialect)
+	// Databases created before v0.14.3 get the audit source columns.
+	ensureAuditSourceColumns(db)
 	if dialect == dialectSQLite {
 		if err := migrateSQLite(db); err != nil {
 			db.Close()
@@ -303,6 +311,22 @@ func ensureStarredColumns(db *sql.DB, d sqlDialect) {
 			continue
 		}
 		_, _ = db.Exec("ALTER TABLE " + table + " ADD COLUMN starred " + typ)
+	}
+}
+
+// ensureAuditSourceColumns adds the v0.14.3 request-source columns
+// (client_ip, user_agent, client, platform, endpoint, actor) to
+// audit_log on databases created before they existed. Same
+// probe-then-ALTER pattern as ensurePublicEndpointColumn; all six
+// are TEXT on every dialect, and existing rows read back "".
+func ensureAuditSourceColumns(db *sql.DB) {
+	for _, col := range []string{"client_ip", "user_agent", "client", "platform", "endpoint", "actor"} {
+		rows, err := db.Query("SELECT " + col + " FROM audit_log LIMIT 0")
+		if err == nil {
+			rows.Close()
+			continue
+		}
+		_, _ = db.Exec("ALTER TABLE audit_log ADD COLUMN " + col + " TEXT")
 	}
 }
 
@@ -816,9 +840,11 @@ func (s *sqlStore) FinishPurge(id string, e AuditEntry) error {
 		return ErrWrongState
 	}
 	if _, err := tx.Exec(s.dialect.q(
-		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err) "+
-			"VALUES (?,?,?,?,?,?,?,?,?)"),
-		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error); err != nil {
+		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err, "+
+			"client_ip, user_agent, client, platform, endpoint, actor) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error,
+		e.ClientIP, e.UserAgent, e.Client, e.Platform, e.Endpoint, e.Actor); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1105,9 +1131,11 @@ func (s *sqlStore) SetFolderStarred(id string, starred bool) error {
 
 func (s *sqlStore) AppendAudit(e AuditEntry) error {
 	_, err := s.db.Exec(s.dialect.q(
-		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err) "+
-			"VALUES (?,?,?,?,?,?,?,?,?)"),
-		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error)
+		"INSERT INTO audit_log(ts, action, file_id, name, backend, obj_key, detail, result, err, "+
+			"client_ip, user_agent, client, platform, endpoint, actor) "+
+			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		e.Ts, e.Action, e.FileID, e.Name, e.Backend, e.ObjKey, e.Detail, e.Result, e.Error,
+		e.ClientIP, e.UserAgent, e.Client, e.Platform, e.Endpoint, e.Actor)
 	return err
 }
 
@@ -1135,6 +1163,10 @@ func auditFilterConds(f AuditFilter) (conds []string, args []any) {
 		conds = append(conds, "result=?")
 		args = append(args, f.Result)
 	}
+	if f.Client != "" {
+		conds = append(conds, "client=?")
+		args = append(args, f.Client)
+	}
 	if f.Query != "" {
 		like := "%" + escapeLike(f.Query) + "%"
 		conds = append(conds, "(LOWER(action) LIKE LOWER(?) ESCAPE '\\' OR "+
@@ -1151,7 +1183,8 @@ func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 	// dialect (Postgres LIKE is case-sensitive; SQLite/MySQL LIKE
 	// are not, but LOWER is harmless there).
 	conds, args := auditFilterConds(f)
-	query := "SELECT id,ts,action,file_id,name,backend,obj_key,detail,result,err FROM audit_log"
+	query := "SELECT id,ts,action,file_id,name,backend,obj_key,detail,result,err," +
+		"client_ip,user_agent,client,platform,endpoint,actor FROM audit_log"
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -1167,8 +1200,10 @@ func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 		var e AuditEntry
 		var name, backend, objKey, detail, errStr sql.NullString
 		var fileID sql.NullString
+		var clientIP, userAgent, client, platform, endpoint, actor sql.NullString
 		if err := rows.Scan(&e.ID, &e.Ts, &e.Action, &fileID, &name, &backend,
-			&objKey, &detail, &e.Result, &errStr); err != nil {
+			&objKey, &detail, &e.Result, &errStr,
+			&clientIP, &userAgent, &client, &platform, &endpoint, &actor); err != nil {
 			return nil, err
 		}
 		e.FileID = fileID.String
@@ -1177,6 +1212,12 @@ func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 		e.ObjKey = objKey.String
 		e.Detail = detail.String
 		e.Error = errStr.String
+		e.ClientIP = clientIP.String
+		e.UserAgent = userAgent.String
+		e.Client = client.String
+		e.Platform = platform.String
+		e.Endpoint = endpoint.String
+		e.Actor = actor.String
 		out = append(out, e)
 	}
 	return out, rows.Err()
