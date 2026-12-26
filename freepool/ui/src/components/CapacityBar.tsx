@@ -4,8 +4,9 @@
 // decision. Over-limit backends render red with a 只读 badge
 // (see Storage).
 //
-// v0.14.5: heightClassName (overview bar is 12px, cards stay 8px)
-// and ariaLabel (overview bar exposes role="img" + 已用容量占比).
+// v0.14.5: heightClassName and ariaLabel (overview bar exposes
+// role="img" + 已用容量占比). v0.14.9: all bars are 8px (h-2); the
+// overview h-3 override was removed.
 import { cn } from "@/lib/utils";
 
 export function capacityBarClass(pct: number): string {
