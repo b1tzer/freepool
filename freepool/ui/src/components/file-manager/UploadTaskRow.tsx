@@ -61,22 +61,22 @@ export function UploadTaskRow({
         {row.status === "uploading" && <Progress value={row.pct} className="mt-2" />}
       </div>
       {row.canCancel && (
-        <Button size="sm" variant="outline" disabled={readOnly} onClick={() => onCancel(row)}>
+        <Button variant="outline" disabled={readOnly} onClick={() => onCancel(row)}>
           取消
         </Button>
       )}
       {row.canResume && (
-        <Button size="sm" disabled={readOnly} onClick={() => onResume(row)}>
+        <Button disabled={readOnly} onClick={() => onResume(row)}>
           继续上传
         </Button>
       )}
       {row.canRetry && (
-        <Button size="sm" disabled={readOnly} onClick={() => onRetry(row)}>
+        <Button disabled={readOnly} onClick={() => onRetry(row)}>
           重新上传
         </Button>
       )}
       {row.canDiscard && (
-        <Button size="sm" variant="outline" disabled={readOnly} onClick={() => onDiscard(row)}>
+        <Button variant="outline" disabled={readOnly} onClick={() => onDiscard(row)}>
           {row.status === "queued" || row.serverOnly ? "放弃" : "移除"}
         </Button>
       )}

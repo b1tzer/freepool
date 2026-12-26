@@ -165,7 +165,7 @@ export function FileToolbar({
         </Select>
       )}
       {sortDesc !== undefined && onSortDescChange && (
-        <Button variant="outline" size="sm" onClick={() => onSortDescChange(!sortDesc)}>
+        <Button variant="outline" onClick={() => onSortDescChange(!sortDesc)}>
           {sortDesc ? "降序" : "升序"}
         </Button>
       )}
@@ -173,7 +173,6 @@ export function FileToolbar({
         <div className="flex rounded-lg border p-0.5">
           <Button
             variant={viewMode === "list" ? "secondary" : "ghost"}
-            size="sm"
             onClick={() => onViewModeChange("list")}
             className="h-7 px-2"
             title="列表视图"
@@ -183,7 +182,6 @@ export function FileToolbar({
           </Button>
           <Button
             variant={viewMode === "grid" ? "secondary" : "ghost"}
-            size="sm"
             onClick={() => onViewModeChange("grid")}
             className="h-7 px-2"
             title="网格视图"

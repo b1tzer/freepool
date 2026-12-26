@@ -103,7 +103,7 @@ export function AuditPage({
     <div className="flex flex-col gap-4">
       {onBackToSettings && (
         <div>
-          <Button variant="outline" size="sm" onClick={onBackToSettings}>
+          <Button variant="outline" onClick={onBackToSettings}>
             <ArrowLeft className="size-4" />
             返回设置
           </Button>

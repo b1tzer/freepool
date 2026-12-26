@@ -645,10 +645,11 @@ export function StoragePage({
       {/* Total overview (v0.14.7: no title row; node-status badge
           lives in the bar's bottom row; each capacity figure
           written once). Card's own py-6 is zeroed so the rendered
-          padding is exactly the design's 16px 24px (14px 16px on
-          mobile). */}
+          padding is exactly the design's 16px 24px at every width
+          (v0.14.9: card padding no longer changes at the
+          breakpoint). */}
       <Card aria-label="存储概览" className="mt-[10px] py-0">
-        <CardContent className="px-6 py-4 max-[860px]:px-4 max-[860px]:py-3.5">
+        <CardContent className="px-6 py-4">
           {loading ? (
             <div className="flex flex-col gap-3">
               <Skeleton className="h-12 w-48" />
@@ -665,19 +666,18 @@ export function StoragePage({
                   <HardDrive className="size-4" />
                   可用容量
                 </span>
-                <span className="text-[46px] leading-none font-semibold text-primary tabular-nums max-[860px]:text-[38px]">
+                <span className="text-capacity-xl leading-none font-semibold text-primary tabular-nums">
                   {fmtGiB(totalFree)}
                 </span>
                 <span className="text-sm text-muted-foreground">{backends.length} 个后端</span>
               </div>
               <div className="flex min-w-0 flex-col gap-[7px] max-[860px]:border-t max-[860px]:pt-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-                  <span className="text-[21px] font-medium tabular-nums">已用容量 {fmtGiB(totalUsed)}</span>
-                  <span className="text-[21px] font-medium tabular-nums">总容量 {Math.round(totalCap / GiB)} GiB</span>
+                  <span className="text-capacity-md font-medium tabular-nums">已用容量 {fmtGiB(totalUsed)}</span>
+                  <span className="text-capacity-md font-medium tabular-nums">总容量 {Math.round(totalCap / GiB)} GiB</span>
                 </div>
                 <CapacityBar
                   pct={totalPct}
-                  heightClassName="h-3"
                   ariaLabel={`已用容量占比 ${totalPct.toFixed(1)}%`}
                 />
                 <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-sm">
@@ -749,7 +749,7 @@ export function StoragePage({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") openDetail(b);
                 }}
-                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-5 shadow-sm transition-colors hover:bg-accent/40 max-[860px]:p-4"
+                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-5 shadow-sm transition-colors hover:bg-accent/40"
               >
                 <div className="flex items-start gap-3">
                   <span
@@ -785,7 +785,7 @@ export function StoragePage({
                   <span onClick={(e) => e.stopPropagation()}>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" className="size-8" aria-label={`${b.name} 的操作`}>
+                        <Button variant="ghost" size="icon" aria-label={`${b.name} 的操作`}>
                           <MoreHorizontal className="size-4" />
                         </Button>
                       </DropdownMenuTrigger>
@@ -820,7 +820,7 @@ export function StoragePage({
                 <div className="flex items-end justify-between gap-2">
                   <span className="min-w-0">
                     <span className="block text-xs text-muted-foreground">可用容量</span>
-                    <span className="block truncate text-[25px] leading-tight font-semibold tabular-nums">
+                    <span className="block truncate text-capacity-md leading-tight font-semibold tabular-nums">
                       {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
                     </span>
                   </span>
@@ -896,7 +896,7 @@ export function StoragePage({
                 )}
                 {isActiveJob(activeJob) && (
                   <div>
-                    <Button variant="outline" size="sm" onClick={() => void doCancelJob(activeJob)}>
+                    <Button variant="outline" onClick={() => void doCancelJob(activeJob)}>
                       取消迁移
                     </Button>
                   </div>
@@ -968,7 +968,7 @@ export function StoragePage({
                 <div className="flex flex-col gap-2">
                   <p className="text-sm font-medium">容量</p>
                   <span className="text-xs text-muted-foreground">可用容量</span>
-                  <p className="-mt-1 text-[28px] leading-tight font-semibold tabular-nums">
+                  <p className="-mt-1 text-capacity-md leading-tight font-semibold tabular-nums">
                     {detail.capacity_bytes ? fmtGiB(detail.effective_free_bytes) : "—"}
                   </p>
                   <CapacityBar pct={backendPct(detail)} />
@@ -1308,19 +1308,17 @@ export function StoragePage({
                   <div className="flex items-center justify-between gap-2">
                     <Button
                       variant="outline"
-                      size="sm"
                       onClick={() => void copyText(addResult.docker_command!)}
                     >
                       <Copy className="size-3.5" />
                       复制命令
                     </Button>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
+                      <Button variant="outline" onClick={() => void doCheckAdded()}>
                         检查连接
                       </Button>
                       {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
                       <Button
-                        size="sm"
                         onClick={() => {
                           setAddOpen(false);
                           resetAddForm();
@@ -1341,12 +1339,11 @@ export function StoragePage({
                     总容量 {Math.round(addResult.backend.capacity_bytes / GiB)} GiB
                   </p>
                   <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
-                    <Button variant="outline" size="sm" onClick={() => void doCheckAdded()}>
+                    <Button variant="outline" onClick={() => void doCheckAdded()}>
                       检查连接
                     </Button>
                     {addCheckResult && <span className="text-sm text-muted-foreground">{addCheckResult}</span>}
                     <Button
-                      size="sm"
                       onClick={() => {
                         setAddOpen(false);
                         resetAddForm();
@@ -1449,7 +1446,6 @@ export function StoragePage({
                   <div>
                     <Button
                       variant="outline"
-                      size="sm"
                       onClick={() => void copyText(deleteResult.cleanup_command!)}
                     >
                       <Copy className="size-3.5" />

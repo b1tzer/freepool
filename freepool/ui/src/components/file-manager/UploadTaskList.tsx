@@ -249,7 +249,7 @@ export function UploadTaskList({ readOnly }: { readOnly?: boolean }) {
           >
             <span className="flex-1">
               <span className="block text-sm font-medium tabular-nums">{barLabel}</span>
-              <Progress value={totalPct} className="mt-1.5 h-1.5" />
+              <Progress value={totalPct} className="mt-1.5" />
             </span>
             {failed.length > 0 && (
               <span className="flex items-center gap-1 text-xs text-destructive">
@@ -304,7 +304,7 @@ export function UploadTaskList({ readOnly }: { readOnly?: boolean }) {
         <div className="fixed inset-x-4 bottom-36 z-50 flex flex-col gap-3 rounded-xl border bg-background/95 p-4 shadow-lg backdrop-blur md:hidden">
           <div className="flex items-center gap-2">
             <p className="flex-1 text-sm font-medium">上传任务</p>
-            <Button variant="ghost" size="sm" onClick={() => setMobileOpen(false)}>
+            <Button variant="ghost" onClick={() => setMobileOpen(false)}>
               <X className="size-4" />
               收起
             </Button>

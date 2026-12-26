@@ -519,7 +519,6 @@ export function FileList({
             return (
               <Button
                 key={a.id}
-                size="sm"
                 variant={a.destructive ? "destructive" : "outline"}
                 disabled={readOnly}
                 onClick={() => onBulkAction(a.id, selectedItems)}
@@ -529,7 +528,7 @@ export function FileList({
               </Button>
             );
           })}
-          <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+          <Button variant="ghost" onClick={() => setSelected(new Set())}>
             取消选择
           </Button>
         </div>

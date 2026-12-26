@@ -410,7 +410,7 @@ export function SettingsPage({
         <div className="flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
             <Label>登录白名单</Label>
-            <Button variant="outline" size="sm" onClick={() => ghAllowRef.current?.focus()}>
+            <Button variant="outline" onClick={() => ghAllowRef.current?.focus()}>
               编辑
             </Button>
           </div>
@@ -447,7 +447,7 @@ export function SettingsPage({
           <p className="text-sm">
             挂载地址 <span className="text-muted-foreground">固定为 /dav（{davMountURL()}）</span>
           </p>
-          <Button variant="outline" size="sm" onClick={() => void copyMountURL()}>
+          <Button variant="outline" onClick={() => void copyMountURL()}>
             {copiedMount ? <Check className="size-4" /> : <Copy className="size-4" />}
             {copiedMount ? "已复制" : "复制挂载地址"}
           </Button>
@@ -466,7 +466,7 @@ export function SettingsPage({
             <p className="text-xs text-muted-foreground">
               {dv.has_password ? `密码已设置（… ${dv.password_last4}）` : "未设置密码"}
             </p>
-            <Button variant="outline" size="sm" onClick={() => davPasswordRef.current?.focus()}>
+            <Button variant="outline" onClick={() => davPasswordRef.current?.focus()}>
               修改密码
             </Button>
           </div>
@@ -682,7 +682,7 @@ export function SettingsPage({
           </div>
         )}
         <div>
-          <Button variant="outline" size="sm" onClick={() => onNavigate?.("audit")}>
+          <Button variant="outline" onClick={() => onNavigate?.("audit")}>
             查看全部
           </Button>
         </div>
