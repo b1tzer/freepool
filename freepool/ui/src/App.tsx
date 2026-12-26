@@ -190,7 +190,6 @@ export default function App() {
           addOpenRequest={storageAddOpen}
           onAddOpenConsumed={onAddOpenConsumed}
           onViewFiles={viewFiles}
-          onUpload={requestUpload}
         />
       )}
       {view === "files" && (

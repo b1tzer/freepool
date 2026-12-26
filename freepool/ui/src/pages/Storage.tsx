@@ -1,19 +1,27 @@
 // Storage page (v0.14.0, layout redone v0.14.5 per the design
-// draft): page header （存储 / 容量、后端与节点状态） with 上传文件
-// + 添加设备； a single overview panel (v0.14.7: no title row,
-// node-status badge in the bar's bottom row, each capacity
-// figure written once); then a
-// 设备 card grid (44px type icon, name + online dot + 只读 badge,
-// available figure + 已用% badge, bar, used/total); a card click
-// opens the detail drawer (capacity, collapsible connection info,
-// vertical actions). The drawer holds the actions: 查看文件 /
-// 检查连接 / Docker 命令 (disk) / 删除后端.
+// draft; v0.14.8: header has only 添加设备 — no 上传文件 button
+// (upload stays on the Files page); gaps header→overview 24px,
+// overview→设备 heading 14px, heading→device grid 24px; device
+// cards show name + online dot, type + status, one
+// available-capacity figure, 已用% badge and bar — no 已用容量 /
+// 总容量 row, no pool-agent version (version lives in the
+// drawer's collapsed 连接信息）): a single overview panel
+// (v0.14.7: no title row, node-status badge in the bar's bottom
+// row, each capacity figure written once); then a 设备 card grid
+// (44px type icon, name + online dot + 只读 badge, available
+// figure + 已用% badge, bar); a card click opens the detail
+// drawer (capacity, collapsible connection info, vertical
+// actions). The drawer holds the actions: 查看文件 / 检查连接 /
+// Docker 命令 (disk) / 删除后端.
 //
 // Add-device is a 3-step dialog (type → details → done; S3
 // inline test-connection prefills capacity by provider; the disk
-// done-step shows the Docker command). Delete keeps the three
-// modes' exact semantics. The migration section is one line when
-// empty. API calls are the same as the old Devices page.
+// done-step shows the Docker command). The server step takes a
+// fixed http:// prefix + IP / 主机 + 端口（默认 3900), with 总容量
+// (optional) inside a collapsed 高级选项； the S3 step is one
+// generic form (no provider preset selector). Delete keeps the
+// three modes' exact semantics. The migration section is one line
+// when empty. API calls are the same as the old Devices page.
 //
 // All numbers come from the quota/backends APIs (effective_free
 // = 85% write-stop capacity − used). No demo numbers anywhere.
@@ -31,7 +39,6 @@ import {
   Server,
   Terminal,
   Trash2,
-  Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -152,7 +159,6 @@ export function StoragePage({
   addOpenRequest,
   onAddOpenConsumed,
   onViewFiles,
-  onUpload,
 }: {
   refreshTick: number;
   onLoaded: () => void;
@@ -161,9 +167,6 @@ export function StoragePage({
   addOpenRequest?: boolean;
   onAddOpenConsumed?: () => void;
   onViewFiles: (backend: string) => void;
-  // v0.14.5: header 上传文件 — same flow as the Files page
-  // (App navigates to Files and opens the file picker).
-  onUpload: () => void;
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
@@ -183,6 +186,12 @@ export function StoragePage({
   const [addKind, setAddKind] = useState<"disk" | "s3">("disk");
   const [addName, setAddName] = useState("");
   const [addEndpoint, setAddEndpoint] = useState("");
+  // v0.14.8: the server step splits the address into a fixed
+  // http:// prefix + IP / 主机 + 端口（默认 3900); addEndpoint is
+  // S3-only now.
+  const [addHost, setAddHost] = useState("");
+  const [addPort, setAddPort] = useState("3900");
+  const [addAdvOpen, setAddAdvOpen] = useState(false);
   const [addCapacityGiB, setAddCapacityGiB] = useState("");
   const [addBucket, setAddBucket] = useState("freepool");
   const [addRegion, setAddRegion] = useState("auto");
@@ -299,6 +308,9 @@ export function StoragePage({
     setAddKind("disk");
     setAddName("");
     setAddEndpoint("");
+    setAddHost("");
+    setAddPort("3900");
+    setAddAdvOpen(false);
     setAddCapacityGiB("");
     setAddBucket("freepool");
     setAddRegion("auto");
@@ -377,7 +389,31 @@ export function StoragePage({
       return;
     }
     const name = addName.trim();
-    const endpoint = addEndpoint.trim();
+    // v0.14.8: disk composes the endpoint from host + port. Strip
+    // a pasted scheme and trailing slashes; an embedded :port in
+    // the host wins, otherwise use the port field (3900 when
+    // empty). The backend's normalizeEndpoint applies the same
+    // defaults, so this only mirrors what the server would do.
+    let endpoint = addEndpoint.trim();
+    if (addKind === "disk") {
+      let host = addHost.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+      let port = addPort.trim();
+      const m = host.match(/^(.*):(\d+)$/);
+      if (m) {
+        host = m[1];
+        port = m[2];
+      }
+      if (!host) {
+        setAddError("请填写地址。");
+        return;
+      }
+      if (port === "") port = "3900";
+      if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+        setAddError("端口必须是 1–65535 的整数。");
+        return;
+      }
+      endpoint = `http://${host}:${port}`;
+    }
     if (!endpoint) {
       setAddError("请填写地址。");
       return;
@@ -392,9 +428,14 @@ export function StoragePage({
         return;
       }
     }
-    const capGiB = addCapacityGiB.trim() === "" ? 0 : Number(addCapacityGiB);
+    const capText = addCapacityGiB.trim();
+    const capGiB = capText === "" ? 0 : Number(capText);
     if (Number.isNaN(capGiB) || capGiB < 0) {
       setAddError("容量必须是大于等于 0 的数字（GiB）。");
+      return;
+    }
+    if (addKind === "disk" && capText !== "" && capGiB <= 0) {
+      setAddError("容量必须是大于 0 的数字（GiB）。");
       return;
     }
     if (addKind === "s3" && capGiB <= 0) {
@@ -587,12 +628,6 @@ export function StoragePage({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <RoButton readOnly={readOnly}>
-            <Button variant="outline" disabled={readOnly} onClick={onUpload}>
-              <Upload className="size-4" />
-              上传文件
-            </Button>
-          </RoButton>
-          <RoButton readOnly={readOnly}>
             <Button
               disabled={readOnly}
               onClick={() => {
@@ -612,7 +647,7 @@ export function StoragePage({
           written once). Card's own py-6 is zeroed so the rendered
           padding is exactly the design's 16px 24px (14px 16px on
           mobile). */}
-      <Card aria-label="存储概览" className="py-0">
+      <Card aria-label="存储概览" className="mt-[10px] py-0">
         <CardContent className="px-6 py-4 max-[860px]:px-4 max-[860px]:py-3.5">
           {loading ? (
             <div className="flex flex-col gap-3">
@@ -670,12 +705,12 @@ export function StoragePage({
       {/* Devices */}
       <h3 className="text-base font-semibold tracking-tight">设备</h3>
       {loading ? (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1">
+        <div className="mt-[10px] grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1">
           <Skeleton className="h-44 w-full" />
           <Skeleton className="h-44 w-full" />
         </div>
       ) : backends.length === 0 ? (
-        <div className="flex flex-col items-center gap-2 rounded-xl border bg-card py-12 text-center">
+        <div className="mt-[10px] flex flex-col items-center gap-2 rounded-xl border bg-card py-12 text-center">
           <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10">
             <HardDrive className="size-7 text-primary" />
           </span>
@@ -697,14 +732,13 @@ export function StoragePage({
         </div>
       ) : (
         <div
-          className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1"
+          className="mt-[10px] grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-4 max-[860px]:grid-cols-1"
           aria-label="设备列表"
         >
           {backends.map((b) => {
             const pct = backendPct(b);
             const overLimit = isReadOnlyBackend(b);
             const KindIcon = b.kind === "disk" ? Server : Cloud;
-            const version = versionLabel(b);
             return (
               <div
                 key={b.name}
@@ -746,7 +780,6 @@ export function StoragePage({
                       )}
                     >
                       {b.kind === "disk" ? "服务器" : "S3 对象存储"} · {b.is_up ? "在线" : "离线"}
-                      {b.kind === "disk" && version ? ` · ${version}` : ""}
                     </span>
                   </span>
                   <span onClick={(e) => e.stopPropagation()}>
@@ -796,10 +829,6 @@ export function StoragePage({
                   </Badge>
                 </div>
                 <CapacityBar pct={pct} />
-                <div className="flex flex-wrap justify-between gap-2 text-sm tabular-nums">
-                  <span>已用容量 {fmtGiB(b.used_bytes)}</span>
-                  <span className="text-muted-foreground">总容量 {fmtGiB(b.capacity_bytes)}</span>
-                </div>
               </div>
             );
           })}
@@ -1106,7 +1135,7 @@ export function StoragePage({
               >
                 <Cloud className="size-6 text-teal-600 dark:text-teal-400" />
                 <span className="font-medium">S3 对象存储</span>
-                <span className="text-sm text-muted-foreground">兼容 S3 的对象存储（R2、Oracle、U3）</span>
+                <span className="text-sm text-muted-foreground">兼容 S3 的对象存储</span>
               </button>
             </div>
           )}
@@ -1125,20 +1154,55 @@ export function StoragePage({
                   {addKind === "disk" ? "且必须以 -disk 结尾。" : "且不能以 -disk 结尾。"}
                 </p>
               </div>
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="add-endpoint">{addKind === "disk" ? "pool-agent 地址" : "服务地址（Endpoint）"}</Label>
-                <Input
-                  id="add-endpoint"
-                  value={addEndpoint}
-                  onChange={(e) => setAddEndpoint(e.target.value)}
-                  placeholder={addKind === "disk" ? "http://192.168.1.10:3900" : "https://…"}
-                />
-                <p className="text-xs text-muted-foreground">
-                  {addKind === "disk"
-                    ? "建议填 Tailscale IP；不填端口时自动用 3900。"
-                    : "填 S3 兼容服务的地址，例如 https://s3.us-east-1.amazonaws.com。"}
-                </p>
-              </div>
+              {addKind === "disk" ? (
+                <div className="flex flex-col gap-2">
+                  <Label>pool-agent 地址</Label>
+                  <div className="flex items-end gap-2">
+                    <span className="flex h-9 shrink-0 items-center rounded-md border bg-muted px-3 text-sm text-muted-foreground">
+                      http://
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-1">
+                      <Label htmlFor="add-host" className="text-xs font-normal text-muted-foreground">
+                        IP / 主机
+                      </Label>
+                      <Input
+                        id="add-host"
+                        value={addHost}
+                        onChange={(e) => setAddHost(e.target.value)}
+                        placeholder="100.112.17.123"
+                      />
+                    </span>
+                    <span className="flex w-24 shrink-0 flex-col gap-1">
+                      <Label htmlFor="add-port" className="text-xs font-normal text-muted-foreground">
+                        端口
+                      </Label>
+                      <Input
+                        id="add-port"
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={addPort}
+                        onChange={(e) => setAddPort(e.target.value)}
+                        placeholder="3900"
+                      />
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">建议填 Tailscale IP；端口默认 3900。</p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="add-endpoint">服务地址（Endpoint）</Label>
+                  <Input
+                    id="add-endpoint"
+                    value={addEndpoint}
+                    onChange={(e) => setAddEndpoint(e.target.value)}
+                    placeholder="https://…"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    填 S3 兼容服务的地址，例如 https://s3.us-east-1.amazonaws.com。
+                  </p>
+                </div>
+              )}
               {addKind === "s3" && (
                 <>
                   <div className="flex flex-col gap-2">
@@ -1178,22 +1242,46 @@ export function StoragePage({
                   </div>
                 </>
               )}
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="add-capacity">
-                  总容量（GiB）{addKind === "disk" ? "（可选）" : ""}
-                </Label>
-                <Input
-                  id="add-capacity"
-                  type="number"
-                  min={1}
-                  value={addCapacityGiB}
-                  onChange={(e) => setAddCapacityGiB(e.target.value)}
-                  placeholder="例如：10"
-                />
-                <p className="text-xs text-muted-foreground">
-                  {addKind === "disk" ? "留空表示使用整块磁盘" : "S3 无配额查询接口，必须填写总容量。"}
-                </p>
-              </div>
+              {addKind === "disk" ? (
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddAdvOpen((o) => !o)}
+                    className="flex items-center justify-between text-sm font-medium"
+                    aria-expanded={addAdvOpen}
+                  >
+                    高级选项
+                    <ChevronDown className={cn("size-4 transition-transform", addAdvOpen && "rotate-180")} />
+                  </button>
+                  {addAdvOpen && (
+                    <div className="flex flex-col gap-2">
+                      <Label htmlFor="add-capacity">总容量（GiB）（可选）</Label>
+                      <Input
+                        id="add-capacity"
+                        type="number"
+                        min={1}
+                        value={addCapacityGiB}
+                        onChange={(e) => setAddCapacityGiB(e.target.value)}
+                        placeholder="例如：10"
+                      />
+                      <p className="text-xs text-muted-foreground">留空表示使用整块磁盘</p>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="add-capacity">总容量（GiB）</Label>
+                  <Input
+                    id="add-capacity"
+                    type="number"
+                    min={1}
+                    value={addCapacityGiB}
+                    onChange={(e) => setAddCapacityGiB(e.target.value)}
+                    placeholder="例如：10"
+                  />
+                  <p className="text-xs text-muted-foreground">S3 无配额查询接口，必须填写总容量。</p>
+                </div>
+              )}
               {addKind === "s3" && testResult && (
                 <p className={testResult.reachable ? "text-sm text-muted-foreground" : "text-sm text-destructive"}>
                   {testResult.reachable
