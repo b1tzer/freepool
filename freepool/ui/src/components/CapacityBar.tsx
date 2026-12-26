@@ -3,6 +3,9 @@
 // is only used for available-capacity math and the read-only
 // decision. Over-limit backends render red with a 只读 badge
 // (see Storage).
+//
+// v0.14.5: heightClassName (overview bar is 12px, cards stay 8px)
+// and ariaLabel (overview bar exposes role="img" + 已用容量占比).
 import { cn } from "@/lib/utils";
 
 export function capacityBarClass(pct: number): string {
@@ -11,9 +14,22 @@ export function capacityBarClass(pct: number): string {
   return "bg-primary";
 }
 
-export function CapacityBar({ pct, className }: { pct: number; className?: string }) {
+export function CapacityBar({
+  pct,
+  className,
+  heightClassName = "h-2",
+  ariaLabel,
+}: {
+  pct: number;
+  className?: string;
+  heightClassName?: string;
+  ariaLabel?: string;
+}) {
   return (
-    <div className={cn("h-2 w-full overflow-hidden rounded-full bg-primary/15", className)}>
+    <div
+      className={cn("w-full overflow-hidden rounded-full bg-primary/15", heightClassName, className)}
+      {...(ariaLabel ? { role: "img", "aria-label": ariaLabel } : {})}
+    >
       <div className={cn("h-full transition-all", capacityBarClass(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
     </div>
   );
