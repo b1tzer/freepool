@@ -83,6 +83,20 @@ var (
 	token string
 )
 
+// Version is the release tag (e.g. v0.14.2), set at build time via
+// -ldflags "-X main.Version=..."; "dev" for local builds.
+var Version = "dev"
+
+// handleVersion serves GET /api/version: the release tag this binary
+// was built with. Public like /api/health — a version string reveals
+// nothing sensitive.
+func handleVersion(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"version": Version})
+}
+
 // openStore selects the metadata store from FREEPOOL_STORE. A bad
 // store name or a failed open is fatal at startup, never a silent
 // fallback to SQLite — running on the wrong store would corrupt the
@@ -227,8 +241,10 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleUI)
 	mux.HandleFunc("/api/health", handleHealth)
+	mux.HandleFunc("/api/version", handleVersion)
 	mux.HandleFunc("/api/auth-config", handleAuthConfig)
 	mux.HandleFunc("/api/auth/login", handleAuthLogin)
+	mux.HandleFunc("/api/auth/me", handleAuthMe)
 	mux.HandleFunc("/api/auth/change-username", handleAuthChangeUsername)
 	mux.HandleFunc("/api/auth/change-password", handleAuthChangePassword)
 	mux.HandleFunc("/api/csrf", handleCSRF)

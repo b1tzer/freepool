@@ -12,7 +12,7 @@
 // FileList). Dragging a row onto a folder or a breadcrumb moves it.
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { fmtSize, fmtTime, fmtTimeShort } from "@/lib/utils";
+import { fmtSize, fmtTime, fmtTimeRelative, fmtTimeShort } from "@/lib/utils";
 import { FileMenuButton } from "./FileContextMenu";
 import { FileCheckbox } from "./FileCheckbox";
 import { FileTypeIcon, FolderBadge } from "./FileIcon";
@@ -37,6 +37,7 @@ export function FileRow({
   dropTargetId,
   onTouchStartItem,
   readOnly,
+  timeFormat,
 }: {
   item: FileItem;
   variant: FileSurface;
@@ -55,11 +56,18 @@ export function FileRow({
   dropTargetId?: string | null;
   onTouchStartItem: (item: FileItem, e: React.TouchEvent) => void;
   readOnly?: boolean;
+  // "relative": "今天 HH:MM" / "昨天 HH:MM" (Recent page only).
+  // Unset: the default absolute formats, unchanged.
+  timeFormat?: "relative";
 }) {
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
   const timeValue = variant === "trash" ? item.deletedAt : item.createdAt;
+  const fmtTimeCell = (ts: number) =>
+    timeFormat === "relative" ? fmtTimeRelative(ts) : fmtTime(ts);
+  const fmtTimeCellShort = (ts: number) =>
+    timeFormat === "relative" ? fmtTimeRelative(ts) : fmtTimeShort(ts);
   return (
     <TableRow
       data-item-id={item.id}
@@ -127,7 +135,7 @@ export function FileRow({
             </span>
             {/* Mobile narrow view: size · time under the name. */}
             <span className="block text-xs text-muted-foreground tabular-nums md:hidden">
-              {fmtSize(item.size)} · {timeValue ? fmtTimeShort(timeValue) : ""}
+              {fmtSize(item.size)} · {timeValue ? fmtTimeCellShort(timeValue) : ""}
             </span>
           </span>
         </span>
@@ -143,7 +151,7 @@ export function FileRow({
       <TableCell className="hidden w-[100px] tabular-nums md:table-cell">{fmtSize(item.size)}</TableCell>
       <TableCell className="hidden w-[104px] truncate md:table-cell">{item.backend || "—"}</TableCell>
       <TableCell className="hidden w-[142px] tabular-nums md:table-cell">
-        {timeValue ? fmtTime(timeValue) : ""}
+        {timeValue ? fmtTimeCell(timeValue) : ""}
       </TableCell>
       <TableCell className="w-[70px]">
         <span onClick={(e) => e.stopPropagation()}>

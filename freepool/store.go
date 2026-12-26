@@ -246,6 +246,10 @@ type Store interface {
 	// limit is clamped by the caller to 1..500.
 	AppendAudit(e AuditEntry) error
 	ListAudit(limit int, f AuditFilter) ([]AuditEntry, error)
+	// CountAudit returns the number of audit entries matching f,
+	// without the ListAudit limit — the total behind a filtered
+	// /api/audit page.
+	CountAudit(f AuditFilter) (int, error)
 	// --- starred flag (v0.14.0) ---
 	// SetFileStarred / SetFolderStarred flip the persistent
 	// starred flag on one row. A missing row returns ErrNotFound.

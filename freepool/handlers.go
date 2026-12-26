@@ -1596,6 +1596,39 @@ func purgeAll() (purged []purgeResult, failed []purgeResult) {
 	return purged, failed
 }
 
+// restoreAll restores every trashed file, one by one, and returns the
+// per-file outcome. A trashed file whose folder was deleted while it
+// sat in trash comes back to the root, like the single-file restore.
+// Failures stay in trash.
+func restoreAll() (restored []purgeResult, failed []purgeResult) {
+	trash, err := store.ListFiles(true)
+	if err != nil {
+		return nil, []purgeResult{{Error: err.Error()}}
+	}
+	for _, f := range trash {
+		// A trashed file whose folder was deleted while it sat in
+		// trash comes back to the root: its folder_id would dangle
+		// otherwise (folders have no trash state of their own).
+		if f.FolderID != "" {
+			if _, err := store.GetFolder(f.FolderID); err != nil {
+				store.MoveFile(f.ID, "")
+			}
+		}
+		if err := store.Restore(f.ID); err != nil {
+			failed = append(failed, purgeResult{ID: f.ID, Name: f.Name, Error: err.Error()})
+			continue
+		}
+		restored = append(restored, purgeResult{ID: f.ID, Name: f.Name})
+	}
+	if restored == nil {
+		restored = []purgeResult{}
+	}
+	if failed == nil {
+		failed = []purgeResult{}
+	}
+	return restored, failed
+}
+
 // handleReconcile now does real reconciliation work (serialized by
 // reconcileMu, shared with purge-all):
 //
@@ -1794,7 +1827,19 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []AuditEntry{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "limit": limit})
+	// total is the real count behind the filter, ignoring the page
+	// limit — the UI needs it to page through the audit log.
+	total, err := store.CountAudit(AuditFilter{
+		Action:  r.URL.Query().Get("action"),
+		Query:   r.URL.Query().Get("q"),
+		Backend: r.URL.Query().Get("backend"),
+		Result:  r.URL.Query().Get("result"),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "limit": limit, "total": total})
 }
 
 // searchResult is one hit of GET /api/files/search. Path is the
@@ -2081,6 +2126,19 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			Detail: fmt.Sprintf(`{"purged":%d,"failed":%d}`, len(purged), len(failed))})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": true, "purged": purged, "failed": failed})
+		return
+	}
+	// Restore the whole trash: every trashed file back to completed,
+	// dangling folders re-parented to the root. Serialized with
+	// reconcile by the same mutex.
+	if len(parts) == 1 && parts[0] == "restore-all" && r.Method == http.MethodPost {
+		reconcileMu.Lock()
+		restored, failed := restoreAll()
+		reconcileMu.Unlock()
+		recordAudit(AuditEntry{Action: "restore-all", Result: "ok",
+			Detail: fmt.Sprintf(`{"restored":%d,"failed":%d}`, len(restored), len(failed))})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "restored": restored, "failed": failed})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "purge" && r.Method == http.MethodPost {

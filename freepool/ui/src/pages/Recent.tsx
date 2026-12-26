@@ -18,14 +18,21 @@ import {
 import { searchFiles } from "@/lib/api";
 import { useFileItemActions } from "./fileActions";
 
-function groupLabel(ts: number): string {
+export function groupLabel(ts: number): string {
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
-  const day = 86400;
-  const diff = Math.floor((startOfToday - ts) / day);
-  if (diff <= 0) return "今天";
-  if (diff === 1) return "昨天";
-  if (diff <= 6) return "本周";
+  // Calendar-day difference: compare the local midnight of the
+  // item's day, not the raw 24 h distance — otherwise a file from
+  // yesterday evening (e.g. 23:30, checked at 00:30) is under
+  // 24 h away and wrongly lands in "今天".
+  const d = new Date(ts * 1000);
+  const startOfDayTs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000;
+  // Math.round (not floor): across a DST change two local midnights
+  // can be 23 h or 25 h apart, still exactly one calendar day.
+  const diffDays = Math.round((startOfToday - startOfDayTs) / 86400);
+  if (diffDays <= 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (diffDays <= 6) return "本周";
   return "更早";
 }
 
@@ -140,6 +147,7 @@ export function RecentPage({
             <FileList
               items={g.items}
               variant="recent"
+              timeFormat="relative"
               viewMode={viewMode}
               loading={loading}
               empty={
