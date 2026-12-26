@@ -1,7 +1,8 @@
 // Storage page (v0.14.0, layout redone v0.14.5 per the design
 // draft): page header （存储 / 容量、后端与节点状态） with 上传文件
-// + 添加设备； a single 总概览 panel (gauge icon, node-status
-// badge, available-capacity figure, used/total + bar); then a
+// + 添加设备； a single overview panel (v0.14.7: no title row,
+// node-status badge in the bar's bottom row, each capacity
+// figure written once); then a
 // 设备 card grid (44px type icon, name + online dot + 只读 badge,
 // available figure + 已用% badge, bar, used/total); a card click
 // opens the detail drawer (capacity, collapsible connection info,
@@ -23,7 +24,6 @@ import {
   Cloud,
   Copy,
   FolderOpen,
-  Gauge,
   HardDrive,
   MoreHorizontal,
   Plus,
@@ -578,7 +578,7 @@ export function StoragePage({
   };
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-[14px]">
       {/* Page header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -607,37 +607,24 @@ export function StoragePage({
         </div>
       </div>
 
-      {/* Total overview */}
-      <Card>
-        <CardContent className="flex flex-col gap-5 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
-              <Gauge className="size-5 text-primary" />
-              总概览
-            </h2>
-            {loading ? (
-              <Skeleton className="h-6 w-32" />
-            ) : (
-              <span
-                className={cn(
-                  "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
-                  allOnline
-                    ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
-                    : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
-                )}
-              >
-                节点状态 {onlineCount} / {backends.length} 在线
-                {readOnlyCount > 0 && ` · ${readOnlyCount} 个只读`}
-              </span>
-            )}
-          </div>
+      {/* Total overview (v0.14.7: no title row; node-status badge
+          lives in the bar's bottom row; each capacity figure
+          written once). Card's own py-6 is zeroed so the rendered
+          padding is exactly the design's 16px 24px (14px 16px on
+          mobile). */}
+      <Card aria-label="存储概览" className="py-0">
+        <CardContent className="px-6 py-4 max-[860px]:px-4 max-[860px]:py-3.5">
           {loading ? (
             <div className="flex flex-col gap-3">
               <Skeleton className="h-12 w-48" />
               <Skeleton className="h-3 w-full" />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Skeleton className="h-5 w-24" />
+                <Skeleton className="h-6 w-32" />
+              </div>
             </div>
           ) : (
-            <div className="grid grid-cols-[minmax(0,230px)_minmax(0,1fr)] items-center gap-6 max-[860px]:grid-cols-1 max-[860px]:gap-5">
+            <div className="grid grid-cols-[minmax(0,230px)_minmax(0,1fr)] items-center gap-6 max-[860px]:grid-cols-1 max-[860px]:gap-3">
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
                   <HardDrive className="size-4" />
@@ -648,7 +635,7 @@ export function StoragePage({
                 </span>
                 <span className="text-sm text-muted-foreground">{backends.length} 个后端</span>
               </div>
-              <div className="flex min-w-0 flex-col gap-2 max-[860px]:border-t max-[860px]:pt-5">
+              <div className="flex min-w-0 flex-col gap-[7px] max-[860px]:border-t max-[860px]:pt-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
                   <span className="text-[21px] font-medium tabular-nums">已用容量 {fmtGiB(totalUsed)}</span>
                   <span className="text-[21px] font-medium tabular-nums">总容量 {Math.round(totalCap / GiB)} GiB</span>
@@ -662,8 +649,16 @@ export function StoragePage({
                   <span>
                     已用 <span className="font-semibold tabular-nums">{totalPct.toFixed(1)}%</span>
                   </span>
-                  <span className="text-muted-foreground tabular-nums">
-                    可用容量 {fmtGiB(totalFree)} / 总容量 {fmtGiB(totalCap)}
+                  <span
+                    className={cn(
+                      "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap",
+                      allOnline
+                        ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
+                        : "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+                    )}
+                  >
+                    节点状态 {onlineCount} / {backends.length} 在线
+                    {readOnlyCount > 0 && ` · ${readOnlyCount} 个只读`}
                   </span>
                 </div>
               </div>
