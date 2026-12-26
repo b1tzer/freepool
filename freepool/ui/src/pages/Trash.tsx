@@ -4,7 +4,7 @@
 // (variant trash: restore / purge / star menu, bulk restore /
 // purge, list + grid) and FileDialogs. Trash has a backend column
 // and star support like every other surface.
-import { Trash2 } from "lucide-react";
+import { Trash2, Undo2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -21,8 +21,9 @@ import {
   type FileBulkAction,
   type FileItem,
   type FileMenuAction,
+  type FileSortKey,
 } from "@/components/file-manager";
-import { fetchFolder, purgeAll, purgeFile, restoreFile, starItem } from "@/lib/api";
+import { fetchFolder, purgeAll, purgeFile, restoreAll, restoreFile, starItem } from "@/lib/api";
 import type { FolderView } from "@/lib/types";
 
 export function TrashPage({
@@ -47,6 +48,8 @@ export function TrashPage({
   const [purgeTarget, setPurgeTarget] = useState<{ id: string; name: string } | null>(null);
   const [bulkPurgeTargets, setBulkPurgeTargets] = useState<FileItem[] | null>(null);
   const [purgeAllOpen, setPurgeAllOpen] = useState(false);
+  const [sortKey, setSortKey] = useState<FileSortKey>("time");
+  const [sortDesc, setSortDesc] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -80,6 +83,18 @@ export function TrashPage({
     const files = (view?.files || []).map(fileItemFromRow);
     return [...folders, ...files];
   }, [view]);
+
+  // Client-side sort (same keys as Recent): time uses deletedAt,
+  // falling back to createdAt when the backend has no delete time.
+  const sortedItems: FileItem[] = useMemo(() => {
+    const cmp =
+      sortKey === "name"
+        ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
+        : sortKey === "size"
+          ? (a: FileItem, b: FileItem) => a.size - b.size
+          : (a: FileItem, b: FileItem) => (a.deletedAt ?? a.createdAt) - (b.deletedAt ?? b.createdAt);
+    return [...items].sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
+  }, [items, sortKey, sortDesc]);
 
   const doRestore = async (id: string) => {
     try {
@@ -141,6 +156,25 @@ export function TrashPage({
     }
   };
 
+  // v0.14.2: restore everything at once. No confirm dialog —
+  // restoring deletes nothing and a mistaken restore can be undone.
+  const doRestoreAll = async () => {
+    if (items.length === 0) {
+      toast("回收站为空");
+      return;
+    }
+    try {
+      const d = await restoreAll();
+      const ok = (d.restored || []).length;
+      const bad = (d.failed || []).length;
+      toast.success(`已恢复 ${ok} 个文件${bad ? `，失败 ${bad} 个` : ""}`);
+      void load();
+    } catch (e) {
+      toast.error(`恢复失败：${(e as Error).message}`);
+      void load();
+    }
+  };
+
   const doStar = async (item: FileItem) => {
     try {
       await starItem(item.kind, item.id, !item.starred);
@@ -184,12 +218,22 @@ export function TrashPage({
         readOnly={readOnly}
         extra={
           <RoButton readOnly={readOnly}>
-            <Button variant="destructive" disabled={readOnly} onClick={() => setPurgeAllOpen(true)}>
-              <Trash2 className="size-4" />
-              清空回收站
-            </Button>
+            <span className="inline-flex gap-2">
+              <Button disabled={readOnly} onClick={() => void doRestoreAll()}>
+                <Undo2 className="size-4" />
+                全部恢复
+              </Button>
+              <Button variant="destructive" disabled={readOnly} onClick={() => setPurgeAllOpen(true)}>
+                <Trash2 className="size-4" />
+                清空回收站
+              </Button>
+            </span>
           </RoButton>
         }
+        sortKey={sortKey}
+        onSortKeyChange={setSortKey}
+        sortDesc={sortDesc}
+        onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
         hint="彻底删除会删掉远端文件，无法恢复。"
@@ -198,7 +242,7 @@ export function TrashPage({
       <FileBreadcrumbs items={breadcrumb} onNavigate={setFolderId} />
 
       <FileList
-        items={items}
+        items={sortedItems}
         variant="trash"
         viewMode={viewMode}
         loading={loading}

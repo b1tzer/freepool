@@ -486,3 +486,53 @@ func TestAuditFiltersHTTP(t *testing.T) {
 		t.Fatalf("limit=2: %d entries", len(entries))
 	}
 }
+
+func TestAuditTotalHTTP(t *testing.T) {
+	testSecretKey(t)
+	resetSettingsCache(t)
+	s := testStore(t)
+	setTestServerGlobals(t, s)
+	if err := initSettings(s); err != nil {
+		t.Fatalf("initSettings: %v", err)
+	}
+	now := time.Now().Unix()
+	seed := []AuditEntry{
+		{Ts: now, Action: "upload-intent", FileID: "a1", Name: "photos/cat.jpg", Backend: "b1", Result: "ok"},
+		{Ts: now, Action: "purge", FileID: "a2", Name: "photos/dog.jpg", Backend: "b1", Result: "ok"},
+		{Ts: now, Action: "purge", FileID: "a3", Name: "docs/report.pdf", Backend: "b2", Result: "failed", Error: "object still present"},
+		{Ts: now, Action: "login", Result: "failed", Error: "invalid username or password"},
+	}
+	for _, e := range seed {
+		if err := s.AppendAudit(e); err != nil {
+			t.Fatalf("AppendAudit: %v", err)
+		}
+	}
+	total := func(query string) (float64, int) {
+		rec := doRequest(t, handleAudit, "GET", "/api/audit?"+query, "", bearerHeaders())
+		if rec.Code != 200 {
+			t.Fatalf("GET audit %q: %d: %s", query, rec.Code, rec.Body.String())
+		}
+		out := decodeJSON(t, rec)
+		entries, _ := out["entries"].([]any)
+		total, _ := out["total"].(float64)
+		return total, len(entries)
+	}
+	// Unfiltered: total is the whole log.
+	if got, _ := total(""); got != 4 {
+		t.Fatalf("unfiltered total: %v, want 4", got)
+	}
+	// Action filter: total counts only the matching rows.
+	if got, _ := total("action=purge"); got != 2 {
+		t.Fatalf("action=purge total: %v, want 2", got)
+	}
+	if got, _ := total("result=failed"); got != 2 {
+		t.Fatalf("result=failed total: %v, want 2", got)
+	}
+	if got, _ := total("q=zzz-no-such-thing"); got != 0 {
+		t.Fatalf("no-match total: %v, want 0", got)
+	}
+	// total ignores the page limit: limit=2 still reports all 4.
+	if got, n := total("limit=2"); got != 4 || n != 2 {
+		t.Fatalf("limit=2: total=%v entries=%d, want 4, 2", got, n)
+	}
+}

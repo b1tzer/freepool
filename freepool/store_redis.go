@@ -1162,6 +1162,27 @@ func (s *redisStore) AppendAudit(e AuditEntry) error {
 	return err
 }
 
+// auditFilterMatch reports whether e passes f — the filter shared
+// by ListAudit and CountAudit.
+func auditFilterMatch(f AuditFilter, e AuditEntry) bool {
+	if f.Action != "" && e.Action != f.Action {
+		return false
+	}
+	if f.Backend != "" && e.Backend != f.Backend {
+		return false
+	}
+	if f.Result != "" && e.Result != f.Result {
+		return false
+	}
+	if f.Query != "" {
+		hay := strings.ToLower(e.Action + "\x00" + e.Name + "\x00" + e.Detail + "\x00" + e.Error)
+		if !strings.Contains(hay, strings.ToLower(f.Query)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *redisStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 	ctx := context.Background()
 	// Fetch generously, then filter in Go: the newest entries for a
@@ -1171,32 +1192,13 @@ func (s *redisStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(f.Query)
-	match := func(e AuditEntry) bool {
-		if f.Action != "" && e.Action != f.Action {
-			return false
-		}
-		if f.Backend != "" && e.Backend != f.Backend {
-			return false
-		}
-		if f.Result != "" && e.Result != f.Result {
-			return false
-		}
-		if q != "" {
-			hay := strings.ToLower(e.Action + "\x00" + e.Name + "\x00" + e.Detail + "\x00" + e.Error)
-			if !strings.Contains(hay, q) {
-				return false
-			}
-		}
-		return true
-	}
 	var out []AuditEntry
 	for _, r := range raw {
 		var e AuditEntry
 		if err := json.Unmarshal([]byte(r), &e); err != nil {
 			continue
 		}
-		if !match(e) {
+		if !auditFilterMatch(f, e) {
 			continue
 		}
 		out = append(out, e)
@@ -1208,6 +1210,27 @@ func (s *redisStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 		out = []AuditEntry{}
 	}
 	return out, nil
+}
+
+// CountAudit counts the audit entries matching f, scanning the same
+// list ListAudit reads (trimmed to 10000) with the same filter.
+func (s *redisStore) CountAudit(f AuditFilter) (int, error) {
+	ctx := context.Background()
+	raw, err := s.client.LRange(ctx, redisPrefix+"audit", 0, 9999).Result()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range raw {
+		var e AuditEntry
+		if err := json.Unmarshal([]byte(r), &e); err != nil {
+			continue
+		}
+		if auditFilterMatch(f, e) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *redisStore) ListBackendFiles(backend string) ([]FileRow, error) {

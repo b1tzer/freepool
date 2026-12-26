@@ -1120,12 +1120,9 @@ func escapeLike(s string) string {
 	return s
 }
 
-func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
-	// LOWER() keeps the free-text match case-insensitive on every
-	// dialect (Postgres LIKE is case-sensitive; SQLite/MySQL LIKE
-	// are not, but LOWER is harmless there).
-	var conds []string
-	var args []any
+// auditFilterConds builds the WHERE conditions shared by ListAudit
+// and CountAudit, so the count can never drift from the listing.
+func auditFilterConds(f AuditFilter) (conds []string, args []any) {
 	if f.Action != "" {
 		conds = append(conds, "action=?")
 		args = append(args, f.Action)
@@ -1146,6 +1143,14 @@ func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 			"LOWER(err) LIKE LOWER(?) ESCAPE '\\')")
 		args = append(args, like, like, like, like)
 	}
+	return conds, args
+}
+
+func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
+	// LOWER() keeps the free-text match case-insensitive on every
+	// dialect (Postgres LIKE is case-sensitive; SQLite/MySQL LIKE
+	// are not, but LOWER is harmless there).
+	conds, args := auditFilterConds(f)
 	query := "SELECT id,ts,action,file_id,name,backend,obj_key,detail,result,err FROM audit_log"
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
@@ -1175,6 +1180,21 @@ func (s *sqlStore) ListAudit(limit int, f AuditFilter) ([]AuditEntry, error) {
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// CountAudit counts the audit rows matching f, with the same filter
+// conditions as ListAudit and no limit.
+func (s *sqlStore) CountAudit(f AuditFilter) (int, error) {
+	conds, args := auditFilterConds(f)
+	query := "SELECT COUNT(*) FROM audit_log"
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	var n int
+	if err := s.db.QueryRow(s.dialect.q(query), args...).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {

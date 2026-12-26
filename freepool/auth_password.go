@@ -273,6 +273,27 @@ func handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		"token": tok, "username": username, "expires_at": exp.Unix()})
 }
 
+// handleAuthMe serves GET /api/auth/me: who the caller authenticated
+// as, and how. method is "token" (API token Bearer), "password"
+// (password-session Bearer, identity is the session username) or
+// "oauth" (OAuth session cookie, identity is the OAuth identity).
+// username is always the currently configured login username.
+func handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || !requireAuth(w, r) {
+		return
+	}
+	method, identity := "", ""
+	if authed(r) {
+		method = "token"
+	} else if username, ok := authedPasswordSession(r); ok {
+		method, identity = "password", username
+	} else if id, _, ok := authedSession(r); ok {
+		method, identity = "oauth", id
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username": getSettings().AuthUsername, "method": method, "identity": identity})
+}
+
 // handleAuthChangePassword serves POST /api/auth/change-password
 // {current_password, new_password}. The caller must already be
 // authenticated (API token, password session or OAuth cookie) and

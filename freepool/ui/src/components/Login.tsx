@@ -12,7 +12,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { fetchAuthConfig, login } from "@/lib/api";
+import { fetchAuthConfig, getUsername, login } from "@/lib/api";
 
 function GoogleG({ className }: { className?: string }) {
   return (
@@ -40,7 +40,7 @@ function GoogleG({ className }: { className?: string }) {
 export function Login({ onAuthed }: { onAuthed: () => void }) {
   const [ghEnabled, setGhEnabled] = useState(false);
   const [ggEnabled, setGgEnabled] = useState(false);
-  const [username, setUsernameInput] = useState("admin");
+  const [username, setUsernameInput] = useState(getUsername());
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);

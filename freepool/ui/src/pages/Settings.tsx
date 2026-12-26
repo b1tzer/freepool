@@ -4,7 +4,7 @@
 // Layout: left column WebDAV, 账号安全, 登录方式; right column
 // 存储策略, 系统.
 import { Check, ChevronRight, Copy, Github, ScrollText } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import type { View } from "@/components/layout";
@@ -27,8 +27,10 @@ import {
   changePassword,
   changeUsername,
   fetchAudit,
+  fetchAuthMe,
   fetchQuota,
   fetchSettings,
+  fetchVersion,
   getUsername,
   saveSettings,
   setUsername,
@@ -100,10 +102,18 @@ export function SettingsPage({
   const [davLockTimeout, setDavLockTimeout] = useState("3600");
   const [davMaxDepth, setDavMaxDepth] = useState("1");
   const [copied, setCopied] = useState(false);
+  const [copiedMount, setCopiedMount] = useState(false);
+  const davPasswordRef = useRef<HTMLInputElement>(null);
+  const ghAllowRef = useRef<HTMLInputElement>(null);
 
   // Audit preview for the 系统 card.
   const [auditTotal, setAuditTotal] = useState<number | null>(null);
   const [auditPreview, setAuditPreview] = useState<AuditEntry[]>([]);
+
+  // v0.14.2: build version (null + !versionKnown = still loading;
+  // null + versionKnown = the call failed, hide the row).
+  const [version, setVersion] = useState<string | null>(null);
+  const [versionKnown, setVersionKnown] = useState(false);
 
   // 账号安全 card.
   const [currentUsername, setCurrentUsername] = useState(getUsername());
@@ -143,9 +153,17 @@ export function SettingsPage({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [d, q] = await Promise.all([fetchSettings(), fetchQuota()]);
+      const [d, q, me, ver] = await Promise.all([
+        fetchSettings(),
+        fetchQuota(),
+        fetchAuthMe().catch(() => null),
+        fetchVersion().catch(() => null),
+      ]);
       applySettings(d);
       setBackends((q.backends || []).map((b) => b.name));
+      setCurrentUsername(me?.username || getUsername());
+      setVersion(ver?.version || null);
+      setVersionKnown(true);
       onLoaded();
     } catch (e) {
       toast.error(`加载失败：${(e as Error).message}`);
@@ -154,7 +172,7 @@ export function SettingsPage({
     }
     try {
       const a = await fetchAudit({ limit: 100 });
-      setAuditPreview((a.entries || []).slice(0, 3));
+      setAuditPreview((a.entries || []).slice(0, 4));
       setAuditTotal(a.total ?? (a.entries || []).length);
     } catch {
       setAuditPreview([]);
@@ -168,8 +186,8 @@ export function SettingsPage({
 
   const doSave = async () => {
     const frac = parseFloat(fracPct) / 100;
-    if (!(frac >= 0.5 && frac <= 0.95)) {
-      toast.error("停写线要在 50–95 之间。");
+    if (!(frac >= 0.5 && frac <= 0.98)) {
+      toast.error("停写线要在 50–98 之间。");
       return;
     }
     const days = parseInt(trashDays, 10);
@@ -233,7 +251,13 @@ export function SettingsPage({
     try {
       await changeUsername(u, curPassword);
       setUsername(u);
-      setCurrentUsername(u);
+      // Refresh the displayed current username from the server.
+      try {
+        const me = await fetchAuthMe();
+        setCurrentUsername(me.username || u);
+      } catch {
+        setCurrentUsername(u);
+      }
       setNewUsername("");
       setUsernameMsg("用户名已修改。");
       toast.success("用户名已修改");
@@ -293,6 +317,16 @@ export function SettingsPage({
     }
   };
 
+  const copyMountURL = async () => {
+    try {
+      await navigator.clipboard.writeText(davMountURL());
+      setCopiedMount(true);
+      setTimeout(() => setCopiedMount(false), 3000);
+    } catch (e) {
+      toast.error(`复制失败：${(e as Error).message}`);
+    }
+  };
+
   if (loading || !settings) {
     return (
       <div className="flex flex-col gap-4">
@@ -336,6 +370,12 @@ export function SettingsPage({
             placeholder="Client Secret（已设置时留空不改）"
             autoComplete="off"
           />
+          <p className="text-xs text-muted-foreground">
+            白名单：
+            {(settings.allowlist.github || []).length > 0
+              ? settings.allowlist.github.join(", ")
+              : "未设置"}
+          </p>
         </div>
         <div className="flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
@@ -360,10 +400,22 @@ export function SettingsPage({
             placeholder="Client Secret（已设置时留空不改）"
             autoComplete="off"
           />
+          <p className="text-xs text-muted-foreground">
+            白名单：
+            {(settings.allowlist.google || []).length > 0
+              ? settings.allowlist.google.join(", ")
+              : "未设置"}
+          </p>
         </div>
         <div className="flex flex-col gap-3">
-          <Label>登录白名单</Label>
+          <div className="flex items-center justify-between gap-2">
+            <Label>登录白名单</Label>
+            <Button variant="outline" size="sm" onClick={() => ghAllowRef.current?.focus()}>
+              编辑
+            </Button>
+          </div>
           <Input
+            ref={ghAllowRef}
             value={allowGh}
             onChange={(e) => setAllowGh(e.target.value)}
             placeholder="GitHub 用户名，逗号分隔"
@@ -391,21 +443,33 @@ export function SettingsPage({
           <Label htmlFor="dav-enabled">启用 WebDAV</Label>
           <Switch id="dav-enabled" checked={davEnabled} onCheckedChange={setDavEnabled} />
         </div>
-        <p className="text-sm">
-          挂载地址 <span className="text-muted-foreground">固定为 /dav（{davMountURL()}）</span>
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-sm">
+            挂载地址 <span className="text-muted-foreground">固定为 /dav（{davMountURL()}）</span>
+          </p>
+          <Button variant="outline" size="sm" onClick={() => void copyMountURL()}>
+            {copiedMount ? <Check className="size-4" /> : <Copy className="size-4" />}
+            {copiedMount ? "已复制" : "复制挂载地址"}
+          </Button>
+        </div>
         <div className="flex flex-col gap-3">
           <Input value={davUsername} onChange={(e) => setDavUsername(e.target.value)} placeholder="用户名" autoComplete="off" />
           <Input
+            ref={davPasswordRef}
             type="password"
             value={davPassword}
             onChange={(e) => setDavPassword(e.target.value)}
             placeholder="密码（已设置时留空不改）"
             autoComplete="off"
           />
-          <p className="text-xs text-muted-foreground">
-            {dv.has_password ? `密码已设置（… ${dv.password_last4}）` : "未设置密码"}
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs text-muted-foreground">
+              {dv.has_password ? `密码已设置（… ${dv.password_last4}）` : "未设置密码"}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => davPasswordRef.current?.focus()}>
+              修改密码
+            </Button>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Label className="w-24 shrink-0">存储来源</Label>
@@ -546,8 +610,21 @@ export function SettingsPage({
           <Label htmlFor="frac" className="w-24 shrink-0">
             停写线
           </Label>
-          <Input id="frac" className="w-24" value={fracPct} onChange={(e) => setFracPct(e.target.value)} inputMode="decimal" />
-          <span className="text-sm text-muted-foreground">%（50–95，默认 85）</span>
+          <input
+            id="frac"
+            type="range"
+            min={50}
+            max={98}
+            value={fracPct}
+            onChange={(e) => setFracPct(e.target.value)}
+            className="w-48 accent-primary"
+          />
+          <span className="text-sm font-medium tabular-nums">{fracPct}%</span>
+          <span className="text-sm text-muted-foreground">（50–98，默认 85）</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Label className="w-24 shrink-0">放置策略</Label>
+          <Badge>最佳适配</Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Label htmlFor="trash-days" className="w-24 shrink-0">
@@ -559,6 +636,11 @@ export function SettingsPage({
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="verify">上传完成时 HEAD 核对远端文件大小</Label>
           <Switch id="verify" checked={verify} onCheckedChange={setVerify} />
+        </div>
+        <div>
+          <Button onClick={() => void doSave()} disabled={saving}>
+            {saving ? "保存中…" : "保存策略"}
+          </Button>
         </div>
       </CardContent>
     </Card>
@@ -604,12 +686,21 @@ export function SettingsPage({
             查看全部
           </Button>
         </div>
+        {(!versionKnown || version) && (
+          <p className="border-t px-2 pt-2 text-sm text-muted-foreground">
+            版本 FreePool {versionKnown ? version : "…"}
+          </p>
+        )}
       </CardContent>
     </Card>
   );
 
   return (
     <div className="flex flex-col gap-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">设置</h1>
+        <p className="mt-1 text-sm text-muted-foreground">账号安全、接入方式与存储策略</p>
+      </div>
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="flex flex-col gap-6">
           {webdavCard}

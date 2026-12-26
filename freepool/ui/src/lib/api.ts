@@ -82,17 +82,36 @@ export function fetchAuthConfig(): Promise<AuthConfig> {
   return request<AuthConfig>("/api/auth-config");
 }
 
+// v0.14.2: who-am-I — the current session's username, how it
+// authed, and (for OAuth) the provider identity.
+export interface AuthMe {
+  username: string;
+  method: string;
+  identity: string;
+}
+
+export function fetchAuthMe(): Promise<AuthMe> {
+  return request<AuthMe>("/api/auth/me");
+}
+
+// v0.14.2: build version injected at build time ("dev" for dev
+// builds).
+export function fetchVersion(): Promise<{ version: string }> {
+  return request<{ version: string }>("/api/version");
+}
+
 // v0.14.0: username/password login. The username the user signed
 // in with is kept in localStorage (this browser only) so the
-// sidebar and the 账号安全 card can show it — there is no
-// who-am-I endpoint; the default is "admin".
+// sidebar and the 账号安全 card can show it — /api/auth/me is the
+// primary source now; this is only the fallback when that call
+// fails, and "" when there is no previous login on record.
 export const USERNAME_KEY = "freepool_username";
 
 export function getUsername(): string {
   try {
-    return localStorage.getItem(USERNAME_KEY) || "admin";
+    return localStorage.getItem(USERNAME_KEY) || "";
   } catch {
-    return "admin";
+    return "";
   }
 }
 
@@ -191,6 +210,10 @@ export function purgeFile(id: string): Promise<unknown> {
 
 export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[] }> {
   return postJSON("/api/files/purge-all", {});
+}
+
+export function restoreAll(): Promise<{ restored?: unknown[]; failed?: unknown[] }> {
+  return postJSON("/api/files/restore-all", {});
 }
 
 export function moveFile(id: string, folderId: string): Promise<unknown> {

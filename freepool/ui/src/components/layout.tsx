@@ -41,7 +41,7 @@ import { UploadTaskList } from "@/components/file-manager";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { fetchQuota, getUsername } from "@/lib/api";
+import { fetchAuthMe, fetchQuota, getUsername } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { fmtSize } from "@/lib/utils";
 import type { SearchResult } from "@/lib/types";
@@ -124,7 +124,25 @@ function SidebarContent({
   onNavigate: (v: View) => void;
   onLogout: () => void;
 }) {
-  const username = getUsername();
+  // v0.14.2: the sidebar shows who is signed in — the OAuth
+  // identity for OAuth sessions, otherwise the account username.
+  // /api/auth/me is the source; the last-login record in
+  // localStorage is only the fallback when that call fails.
+  const [username, setUsername] = useState(getUsername());
+  useEffect(() => {
+    let cancelled = false;
+    fetchAuthMe()
+      .then((me) => {
+        if (cancelled) return;
+        setUsername(me.method === "oauth" ? me.identity || me.username : me.username);
+      })
+      .catch(() => {
+        // Keep the localStorage fallback.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const settingsActive = view === "settings" || view === "audit";
   return (
     <div className="flex h-full flex-col">

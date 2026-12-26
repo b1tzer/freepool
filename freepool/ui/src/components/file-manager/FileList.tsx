@@ -59,6 +59,7 @@ export function FileList({
   onDragTargetChange,
   dropTargetId,
   preselect,
+  timeFormat,
 }: {
   items: FileItem[];
   variant: FileSurface;
@@ -76,6 +77,9 @@ export function FileList({
   onDragTargetChange?: (id: string | null) => void;
   dropTargetId?: string | null;
   preselect?: { ids: string[]; nonce: number };
+  // Relative time ("今天 HH:MM" / "昨天 HH:MM") — only honoured on
+  // the Recent surface; every other page keeps the default format.
+  timeFormat?: "relative";
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastIndex, setLastIndex] = useState<number | null>(null);
@@ -404,6 +408,7 @@ export function FileList({
     selectable: item.selectable !== false,
     selected: selected.has(item.id),
     selectionActive,
+    timeFormat: variant === "recent" ? timeFormat : undefined,
     onToggleSelect: (_it: FileItem, e: React.MouseEvent) => toggleSelect(item, i, e),
     onSelect: selectOne,
     onDoubleClick,

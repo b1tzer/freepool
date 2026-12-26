@@ -32,6 +32,26 @@ export function fmtTimeShort(ts: number | null | undefined): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// Relative time for the Recent page only: "今天 HH:MM" for today,
+// "昨天 HH:MM" for yesterday, otherwise the compact "MM-DD HH:MM".
+// Day difference is computed on calendar days (local midnights),
+// so a file from yesterday evening never lands in "今天".
+export function fmtTimeRelative(ts: number | null | undefined): string {
+  if (!ts) return "-";
+  const d = new Date(ts * 1000);
+  const p = (x: number) => String(x).padStart(2, "0");
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDayTs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  // Math.round (not floor): across a DST change two local midnights
+  // can be 23 h or 25 h apart, still exactly one calendar day.
+  const diffDays = Math.round((startOfToday - startOfDayTs) / 86400000);
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (diffDays <= 0) return `今天 ${hm}`;
+  if (diffDays === 1) return `昨天 ${hm}`;
+  return fmtTimeShort(ts);
+}
+
 // GiB with one decimal, for the Storage focus line ("可用容量 X GiB").
 export function fmtGiB(n: number | null | undefined): string {
   if (n == null) return "-";

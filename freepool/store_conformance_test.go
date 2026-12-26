@@ -873,6 +873,37 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("second discard: live=%d trash=%d intents=%d err=%v (want 0, 0, 0)", live, trash, intents, err)
 		}
 	})
+
+	t.Run("AuditCount", func(t *testing.T) {
+		s := newStore(t)
+		now := time.Now().Unix()
+		for _, action := range []string{"upload-intent", "purge", "purge", "login"} {
+			if err := s.AppendAudit(AuditEntry{Ts: now, Action: action, Result: "ok"}); err != nil {
+				t.Fatalf("AppendAudit: %v", err)
+			}
+		}
+		if n, err := s.CountAudit(AuditFilter{}); err != nil || n != 4 {
+			t.Fatalf("CountAudit unfiltered: %d, %v (want 4)", n, err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Action: "purge"}); err != nil || n != 2 {
+			t.Fatalf("CountAudit action=purge: %d, %v (want 2)", n, err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Action: "nope"}); err != nil || n != 0 {
+			t.Fatalf("CountAudit action=nope: %d, %v (want 0)", n, err)
+		}
+		if n, err := s.CountAudit(AuditFilter{Query: "purge"}); err != nil || n != 2 {
+			t.Fatalf("CountAudit q=purge: %d, %v (want 2)", n, err)
+		}
+		// ListAudit is unchanged: the limit still caps the page.
+		entries, err := s.ListAudit(2, AuditFilter{})
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("ListAudit(2): %d entries, %v (want 2)", len(entries), err)
+		}
+		entries, err = s.ListAudit(10, AuditFilter{Action: "purge"})
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("ListAudit action=purge: %d entries, %v (want 2)", len(entries), err)
+		}
+	})
 }
 
 func TestConformanceSQLite(t *testing.T) {
