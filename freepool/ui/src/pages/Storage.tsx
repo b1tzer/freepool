@@ -673,8 +673,9 @@ export function StoragePage({
               </div>
               <div className="flex min-w-0 flex-col gap-[7px] max-[860px]:border-t max-[860px]:pt-3">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-                  <span className="text-capacity-md font-medium tabular-nums">已用容量 {fmtGiB(totalUsed)}</span>
-                  <span className="text-capacity-md font-medium tabular-nums">总容量 {Math.round(totalCap / GiB)} GiB</span>
+                  <span className="text-capacity-md font-medium tabular-nums">
+                    {(totalUsed / GiB).toFixed(1)} / {Math.round(totalCap / GiB)} GiB
+                  </span>
                 </div>
                 <CapacityBar
                   pct={totalPct}
@@ -822,6 +823,11 @@ export function StoragePage({
                     <span className="block text-xs text-muted-foreground">可用容量</span>
                     <span className="block truncate text-capacity-md leading-tight font-semibold tabular-nums">
                       {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
+                    </span>
+                    <span className="block truncate text-sm text-muted-foreground tabular-nums">
+                      {b.capacity_bytes
+                        ? `${(b.used_bytes / GiB).toFixed(1)} / ${Math.round(b.capacity_bytes / GiB)} GiB`
+                        : "—"}
                     </span>
                   </span>
                   <Badge variant="secondary" className="shrink-0 tabular-nums">
