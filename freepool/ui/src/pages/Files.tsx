@@ -564,7 +564,7 @@ export function FilesPage({
               <RoButton readOnly={readOnly}>
                 <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
                   <Upload className="size-4" />
-                  选择文件上传
+                  上传文件
                 </Button>
               </RoButton>
             }

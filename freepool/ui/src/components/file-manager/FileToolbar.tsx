@@ -83,7 +83,7 @@ export function FileToolbar({
         <RoButton readOnly={readOnly}>
           <Button disabled={readOnly} onClick={onUploadClick}>
             <Upload className="size-4" />
-            {uploadLabel || "选择文件上传"}
+            {uploadLabel || "上传文件"}
           </Button>
         </RoButton>
       )}
