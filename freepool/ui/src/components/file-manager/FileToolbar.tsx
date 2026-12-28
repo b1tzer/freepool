@@ -1,8 +1,12 @@
 // One toolbar for every file surface. Each surface renders the
 // subset it needs — upload, new folder, backend scope, search,
-// sort, view toggle, help — in the same order and spacing, so
+// view toggle, help — in the same order and spacing, so
 // Files, 最近使用, 已加星标, search results and Trash read as one
 // product. Sections a surface doesn't need are simply not passed.
+//
+// Sorting is NOT a toolbar section: it lives in the list-view
+// column headers (FileList), so the toolbar carries no sort
+// control at all.
 //
 // Backend scope is a single dropdown (not flat pills): the button
 // is 158px wide and shows the current scope, default 全部后端.
@@ -29,10 +33,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { fmtSize } from "@/lib/utils";
-import { FileSortControl, type FileSortKey } from "./FileSortControl";
 import { HelpButton } from "./HelpPopover";
-
-export type { FileSortKey } from "./FileSortControl";
 
 export interface ScopeBackend {
   name: string;
@@ -53,10 +54,6 @@ export function FileToolbar({
   search,
   onSearchChange,
   searchPlaceholder,
-  sortKey,
-  onSortKeyChange,
-  sortDesc,
-  onSortDescChange,
   viewMode,
   onViewModeChange,
   showHelp,
@@ -73,10 +70,6 @@ export function FileToolbar({
   search?: string;
   onSearchChange?: (v: string) => void;
   searchPlaceholder?: string;
-  sortKey?: FileSortKey;
-  onSortKeyChange?: (v: FileSortKey) => void;
-  sortDesc?: boolean;
-  onSortDescChange?: (v: boolean) => void;
   viewMode?: "list" | "grid";
   onViewModeChange?: (m: "list" | "grid") => void;
   showHelp?: boolean;
@@ -150,12 +143,6 @@ export function FileToolbar({
           />
         </div>
       )}
-      <FileSortControl
-        sortKey={sortKey}
-        onSortKeyChange={onSortKeyChange}
-        sortDesc={sortDesc}
-        onSortDescChange={onSortDescChange}
-      />
       {viewMode && onViewModeChange && (
         <div className="flex rounded-lg border p-0.5">
           <Button

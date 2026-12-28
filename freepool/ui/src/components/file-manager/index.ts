@@ -24,8 +24,6 @@ export { FileList } from "./FileList";
 export { FileRow } from "./FileRow";
 export { FileToolbar } from "./FileToolbar";
 export type { ScopeBackend } from "./FileToolbar";
-export { FileSortControl } from "./FileSortControl";
-export type { FileSortKey } from "./FileSortControl";
 export { StarButton } from "./StarButton";
 export {
   fileBulkActions,
@@ -40,6 +38,7 @@ export type {
   FileItem,
   FileMenuAction,
   FileMenuItem,
+  FileSortKey,
   FileSurface,
 } from "./types";
 export { UploadTaskList } from "./UploadTaskList";

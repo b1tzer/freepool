@@ -346,10 +346,6 @@ export function TrashPage({
             </span>
           </RoButton>
         }
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
         hint="彻底删除会删掉远端文件，无法恢复。"
@@ -376,6 +372,12 @@ export function TrashPage({
         onBulkAction={handleBulkAction}
         onMoveItems={() => {
           toast.error("回收站内不能移动。");
+        }}
+        sortKey={sortKey}
+        sortDesc={sortDesc}
+        onSortChange={(key, desc) => {
+          setSortKey(key);
+          setSortDesc(desc);
         }}
       />
 

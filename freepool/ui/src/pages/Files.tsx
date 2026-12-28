@@ -538,10 +538,6 @@ export function FilesPage({
         backends={scopeBackends}
         scope={backendScope}
         onScopeChange={onBackendScopeChange}
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
         showHelp
@@ -586,6 +582,12 @@ export function FilesPage({
         dropTargetId={dropTargetId}
         preselect={preselect}
         currentFolderId={folderId}
+        sortKey={sortKey}
+        sortDesc={sortDesc}
+        onSortChange={(key, desc) => {
+          setSortKey(key);
+          setSortDesc(desc);
+        }}
       />
 
       {/* Drop zone: full-width, ~198px tall on desktop, clickable

@@ -89,10 +89,6 @@ export function StarredPage({
     <div className="flex flex-col gap-4">
       <FileToolbar
         readOnly={readOnly}
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
         showHelp
@@ -116,6 +112,12 @@ export function StarredPage({
         onToggleStar={actions.doStar}
         onBulkAction={actions.handleBulkAction}
         onMoveItems={actions.moveItems}
+        sortKey={sortKey}
+        sortDesc={sortDesc}
+        onSortChange={(key, desc) => {
+          setSortKey(key);
+          setSortDesc(desc);
+        }}
       />
 
       {actions.dialogs}

@@ -25,6 +25,11 @@ import type { FileRow, FolderEntry, SearchResult } from "@/lib/types";
 
 export type FileSurface = "files" | "trash" | "recent" | "starred" | "search";
 
+// Sort key for the file list. Sorting is done by clicking a
+// column header in list view (name / size / time); the toolbar
+// carries no sort control.
+export type FileSortKey = "name" | "size" | "time";
+
 export type FileMenuAction =
   | "open"
   | "download"
