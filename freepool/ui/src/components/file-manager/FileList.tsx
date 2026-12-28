@@ -8,9 +8,10 @@
 // Selection: checkboxes on rows/cards (visible on hover, always
 // visible once anything is selected), Shift-click selects a range,
 // header checkbox selects all, single-click selects one item.
-// Blank-area drag draws a rubber-band box (plain drag replaces
-// the selection, Ctrl/⌘ appends, Shift range-appends, Esc
-// cancels); dragging on an item is drag-to-move instead. The bulk
+// Drag draws a rubber-band box (plain drag replaces the
+// selection, Ctrl/⌘ appends, Shift range-appends, Esc cancels);
+// the box can start anywhere on a row/card except on the file
+// NAME — dragging a name is drag-to-move instead. The bulk
 // bar floats at the bottom-center so selecting never shifts the
 // list layout.
 import { Upload } from "lucide-react";
@@ -90,6 +91,10 @@ export function FileList({
   const [touchDrag, setTouchDrag] = useState<{ ids: string[]; x: number; y: number; targetId: string | null } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const boxStartRef = useRef<{ x: number; y: number; append: boolean } | null>(null);
+  // Set when a real rubber-band drag finishes: the click that fires
+  // after mouseup on the row under the pointer must not collapse
+  // the box selection to that one row.
+  const suppressNextSelectRef = useRef(false);
   const touchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; item: FileItem } | null>(null);
   const touchDragRef = useRef<typeof touchDrag>(null);
@@ -238,11 +243,16 @@ export function FileList({
   });
 
   const onContainerMouseDown = (e: React.MouseEvent) => {
+    // Fallback: a stale suppression flag (e.g. the drag ended on
+    // blank area, so no row click consumed it) must never stick.
+    suppressNextSelectRef.current = false;
     if (e.button !== 0 || boxStartRef.current) return;
     const t = e.target as HTMLElement;
-    // Dragging on an item is drag-to-move; interactive elements
-    // keep their own behaviour. Only blank area starts a box.
-    if (t.closest("[data-item-id], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
+    // Only the file NAME is a drag-to-move handle; pressing
+    // anywhere else on a row/card (icon, size, backend, time,
+    // empty row space) starts a rubber-band box. Interactive
+    // elements keep their own behaviour.
+    if (t.closest("[data-drag-handle], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
     boxStartRef.current = {
@@ -274,6 +284,10 @@ export function FileList({
         if (!start.append) setSelected(new Set());
         return;
       }
+      // A real selection drag: suppress the row click-select that
+      // fires after this mouseup, or it would collapse the box
+      // selection to the row under the pointer.
+      suppressNextSelectRef.current = true;
       const host = containerRef.current;
       if (!host) return;
       const hostRect = host.getBoundingClientRect();
@@ -410,7 +424,18 @@ export function FileList({
     selectionActive,
     timeFormat: variant === "recent" ? timeFormat : undefined,
     onToggleSelect: (_it: FileItem, e: React.MouseEvent) => toggleSelect(item, i, e),
-    onSelect: selectOne,
+    // After a real rubber-band drag, the click that fires on the
+    // row under the pointer is swallowed here (and the flag
+    // cleared) so the box selection is not collapsed to one row.
+    // A plain click never sets the flag, so it still selects just
+    // this row.
+    onSelect: (it: FileItem) => {
+      if (suppressNextSelectRef.current) {
+        suppressNextSelectRef.current = false;
+        return;
+      }
+      selectOne(it);
+    },
     onDoubleClick,
     onAction,
     onToggleStar,

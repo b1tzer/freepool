@@ -62,8 +62,6 @@ export function FileCard({
     <div
       data-item-id={item.id}
       data-drop-folder-id={item.kind === "folder" ? item.id : undefined}
-      draggable={!readOnly && selectable}
-      onDragStart={(e) => onDragStartItem(item, e)}
       onDragOver={
         item.kind === "folder"
           ? (e) => {
@@ -117,7 +115,19 @@ export function FileCard({
         <FileMenuButton items={menuItems} onAction={(a) => onAction(item, a)} />
       </span>
       {item.kind === "folder" ? <FolderBadge size="lg" /> : <FileTypeIcon name={item.name} contentType={item.contentType} size="lg" />}
-      <span className="w-full truncate text-sm font-medium" title={item.name}>
+      {/* Only the file NAME is a drag-to-move handle: pressing
+          anywhere else on the card starts a rubber-band box
+          (see FileList). */}
+      <span
+        className={cn(
+          "w-full truncate text-sm font-medium",
+          !readOnly && selectable && "cursor-grab active:cursor-grabbing",
+        )}
+        title={item.name}
+        data-drag-handle
+        draggable={!readOnly && selectable}
+        onDragStart={(e) => onDragStartItem(item, e)}
+      >
         {item.name}
       </span>
       <span className="text-xs text-muted-foreground tabular-nums">{meta}</span>

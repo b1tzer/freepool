@@ -77,8 +77,6 @@ export function FileRow({
       data-item-id={item.id}
       data-state={selected ? "selected" : undefined}
       data-drop-folder-id={item.kind === "folder" ? item.id : undefined}
-      draggable={!readOnly && selectable}
-      onDragStart={(e) => onDragStartItem(item, e)}
       onDragOver={
         item.kind === "folder"
           ? (e) => {
@@ -131,7 +129,18 @@ export function FileRow({
             <FileTypeIcon name={item.name} contentType={item.contentType} size="sm" />
           )}
           <span className="min-w-0">
-            <span className="block truncate font-medium">
+            {/* Only the file NAME is a drag-to-move handle: pressing
+                anywhere else on the row starts a rubber-band box
+                (see FileList). */}
+            <span
+              className={cn(
+                "block truncate font-medium",
+                !readOnly && selectable && "cursor-grab active:cursor-grabbing",
+              )}
+              data-drag-handle
+              draggable={!readOnly && selectable}
+              onDragStart={(e) => onDragStartItem(item, e)}
+            >
               {item.name}
               {item.kind === "folder" && item.count !== undefined && (
                 <span className="ml-2 text-xs font-normal text-muted-foreground">{item.count} 个文件</span>
