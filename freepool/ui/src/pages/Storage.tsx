@@ -750,18 +750,18 @@ export function StoragePage({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") openDetail(b);
                 }}
-                className="flex cursor-pointer flex-col gap-3 rounded-xl border bg-card p-4 shadow-sm transition-colors hover:bg-accent/40"
+                className="flex cursor-pointer flex-col gap-2 rounded-xl border bg-card p-3 shadow-sm transition-colors hover:bg-accent/40"
               >
                 <div className="flex items-start gap-3">
                   <span
                     className={cn(
-                      "flex size-11 shrink-0 items-center justify-center rounded-lg",
+                      "flex size-9 shrink-0 items-center justify-center rounded-lg",
                       b.kind === "disk"
                         ? "bg-primary/10 text-primary"
                         : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
                     )}
                   >
-                    <KindIcon className="size-5" />
+                    <KindIcon className="size-4" />
                   </span>
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex items-center gap-2">
@@ -818,13 +818,12 @@ export function StoragePage({
                     </DropdownMenu>
                   </span>
                 </div>
-                <div className="flex items-end justify-between gap-2">
-                  <span className="min-w-0">
-                    <span className="block text-xs text-muted-foreground">可用容量</span>
-                    <span className="block truncate text-capacity-md leading-tight font-semibold tabular-nums">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="flex min-w-0 items-baseline gap-2">
+                    <span className="truncate text-capacity-md leading-tight font-semibold tabular-nums">
                       {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
                     </span>
-                    <span className="block truncate text-sm text-muted-foreground tabular-nums">
+                    <span className="shrink-0 truncate text-sm text-muted-foreground tabular-nums">
                       {b.capacity_bytes
                         ? `${(b.used_bytes / GiB).toFixed(1)} / ${Math.round(b.capacity_bytes / GiB)} GiB`
                         : "—"}
