@@ -147,7 +147,7 @@ export function FileList({
   // Other surfaces leave it unset and rely on item.folderId.
   currentFolderId?: string;
   // Column-header sorting (list view only). Pages pass these and
-  // the 文件名 / 大小 / 时间 headers become clickable, with an
+  // the 文件名 / 大小 / 上传时间 headers become clickable, with an
   // arrow on the active column. Surfaces that do not sort (最近使用)
   // pass none of them and their headers stay plain text.
   sortKey?: FileSortKey;
@@ -272,7 +272,7 @@ export function FileList({
 
   // Column-header sorting (list view only). Clicking a header
   // that is not the current sort key sorts by it with the
-  // sensible default direction (时间/大小 → 降序, 名称 → 升序);
+  // sensible default direction (上传时间/大小 → 降序, 名称 → 升序);
   // clicking the active column flips the direction. Only
   // present when the page passes onSortChange — 最近使用 does
   // not, so its headers stay plain text.
@@ -656,7 +656,7 @@ export function FileList({
                     <span className="sr-only">星标</span>
                   </TableHead>
                   {sortHead("size", "大小", "hidden w-[100px] md:table-cell")}
-                  {sortHead("time", variant === "trash" ? "删除时间" : "时间", "hidden w-[142px] md:table-cell")}
+                  {sortHead("time", variant === "trash" ? "删除时间" : "上传时间", "hidden w-[142px] md:table-cell")}
                   <TableHead className="w-[70px]">
                     <span className="sr-only">操作</span>
                   </TableHead>
