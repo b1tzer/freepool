@@ -35,6 +35,12 @@ func handleUI(w http.ResponseWriter, r *http.Request) {
 		serveUIFile(w, "index.html", "text/html; charset=utf-8", "no-cache")
 		return
 	}
+	// The brand favicon is a static asset (not a hashed build
+	// output), served at /favicon.svg.
+	if p == "favicon.svg" {
+		serveUIFile(w, "favicon.svg", "image/svg+xml", "public, max-age=86400")
+		return
+	}
 	// Only hashed build assets are served besides the shell; any
 	// other path is 404, same as before (no client-side router —
 	// navigation is in-app state).
