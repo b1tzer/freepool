@@ -23,7 +23,9 @@ export { HelpButton, HELP_ITEMS } from "./HelpPopover";
 export { FileList } from "./FileList";
 export { FileRow } from "./FileRow";
 export { FileToolbar } from "./FileToolbar";
-export type { FileSortKey, ScopeBackend } from "./FileToolbar";
+export type { ScopeBackend } from "./FileToolbar";
+export { FileSortControl } from "./FileSortControl";
+export type { FileSortKey } from "./FileSortControl";
 export { StarButton } from "./StarButton";
 export {
   fileBulkActions,

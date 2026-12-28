@@ -7,7 +7,6 @@
 // Backend scope is a single dropdown (not flat pills): the button
 // is 158px wide and shows the current scope, default 全部后端.
 import {
-  ArrowDownWideNarrow,
   Check,
   ChevronDown,
   Cloud,
@@ -28,12 +27,12 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { fmtSize } from "@/lib/utils";
+import { FileSortControl, type FileSortKey } from "./FileSortControl";
 import { HelpButton } from "./HelpPopover";
 
-export type FileSortKey = "name" | "size" | "time";
+export type { FileSortKey } from "./FileSortControl";
 
 export interface ScopeBackend {
   name: string;
@@ -151,24 +150,12 @@ export function FileToolbar({
           />
         </div>
       )}
-      {sortKey !== undefined && onSortKeyChange && (
-        <Select value={sortKey} onValueChange={(v) => onSortKeyChange(v as FileSortKey)}>
-          <SelectTrigger className="w-32">
-            <ArrowDownWideNarrow className="size-4 text-muted-foreground" />
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="name">按名称</SelectItem>
-            <SelectItem value="size">按大小</SelectItem>
-            <SelectItem value="time">按时间</SelectItem>
-          </SelectContent>
-        </Select>
-      )}
-      {sortDesc !== undefined && onSortDescChange && (
-        <Button variant="outline" onClick={() => onSortDescChange(!sortDesc)}>
-          {sortDesc ? "降序" : "升序"}
-        </Button>
-      )}
+      <FileSortControl
+        sortKey={sortKey}
+        onSortKeyChange={onSortKeyChange}
+        sortDesc={sortDesc}
+        onSortDescChange={onSortDescChange}
+      />
       {viewMode && onViewModeChange && (
         <div className="flex rounded-lg border p-0.5">
           <Button
