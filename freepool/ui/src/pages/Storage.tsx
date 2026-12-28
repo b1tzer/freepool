@@ -752,86 +752,90 @@ export function StoragePage({
                 }}
                 className="flex cursor-pointer flex-col gap-2 rounded-xl border bg-card p-3 shadow-sm transition-colors hover:bg-accent/40"
               >
-                <div className="flex items-start gap-3">
-                  <span
-                    className={cn(
-                      "flex size-9 shrink-0 items-center justify-center rounded-lg",
-                      b.kind === "disk"
-                        ? "bg-primary/10 text-primary"
-                        : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
-                    )}
-                  >
-                    <KindIcon className="size-4" />
-                  </span>
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="flex items-center gap-2">
-                      <span className="truncate text-[15px] font-semibold tracking-tight">{b.name}</span>
-                      <span
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          b.is_up ? "bg-green-500" : "bg-red-500",
-                        )}
-                      />
-                      {overLimit && <Badge variant="destructive">只读</Badge>}
-                    </span>
+                <div className="flex items-start justify-between gap-3">
+                  <span className="flex min-w-0 flex-1 items-start gap-3">
                     <span
                       className={cn(
-                        "truncate text-xs",
-                        b.is_up ? "text-muted-foreground" : "font-semibold text-destructive",
+                        "flex size-9 shrink-0 items-center justify-center rounded-lg",
+                        b.kind === "disk"
+                          ? "bg-primary/10 text-primary"
+                          : "bg-teal-500/10 text-teal-600 dark:text-teal-400",
                       )}
                     >
-                      {b.kind === "disk" ? "服务器" : "S3 对象存储"} · {b.is_up ? "在线" : "离线"}
+                      <KindIcon className="size-4" />
                     </span>
-                  </span>
-                  <span onClick={(e) => e.stopPropagation()}>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="icon" aria-label={`${b.name} 的操作`}>
-                          <MoreHorizontal className="size-4" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => onViewFiles(b.name)}>
-                          <FolderOpen className="size-4" />
-                          查看文件
-                        </DropdownMenuItem>
-                        <DropdownMenuItem onClick={() => void doCheck(b)} disabled={checkBusy === b.name}>
-                          <RefreshCw className="size-4" />
-                          {checkBusy === b.name ? "检查中…" : "检查连接"}
-                        </DropdownMenuItem>
-                        {b.kind === "disk" && (
-                          <DropdownMenuItem onClick={() => void openDockerCommand(b.name)}>
-                            <Terminal className="size-4" />
-                            Docker 命令
-                          </DropdownMenuItem>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="flex items-center gap-2">
+                        <span className="truncate text-[15px] font-semibold tracking-tight">{b.name}</span>
+                        <span
+                          className={cn(
+                            "size-2 shrink-0 rounded-full",
+                            b.is_up ? "bg-green-500" : "bg-red-500",
+                          )}
+                        />
+                        {overLimit && <Badge variant="destructive">只读</Badge>}
+                      </span>
+                      <span
+                        className={cn(
+                          "truncate text-xs",
+                          b.is_up ? "text-muted-foreground" : "font-semibold text-destructive",
                         )}
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          variant="destructive"
-                          onClick={() => openDelete(b)}
-                          disabled={readOnly}
-                        >
-                          <Trash2 className="size-4" />
-                          删除
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </span>
-                </div>
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="flex min-w-0 items-baseline gap-2">
-                    <span className="truncate text-capacity-md leading-tight font-semibold tabular-nums">
-                      {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
-                    </span>
-                    <span className="shrink-0 truncate text-sm text-muted-foreground tabular-nums">
-                      {b.capacity_bytes
-                        ? `${(b.used_bytes / GiB).toFixed(1)} / ${Math.round(b.capacity_bytes / GiB)} GiB`
-                        : "—"}
+                      >
+                        {b.kind === "disk" ? "服务器" : "S3 对象存储"} · {b.is_up ? "在线" : "离线"}
+                      </span>
                     </span>
                   </span>
-                  <Badge variant="secondary" className="shrink-0 tabular-nums">
-                    已用 {pct.toFixed(1)}%
-                  </Badge>
+                  <span className="flex shrink-0 items-start gap-1">
+                    <span className="flex flex-col items-end gap-0.5 text-right">
+                      <span className="flex items-baseline gap-2">
+                        <span className="truncate text-capacity-md leading-tight font-semibold tabular-nums">
+                          {b.capacity_bytes ? fmtGiB(b.effective_free_bytes) : "—"}
+                        </span>
+                        <Badge variant="secondary" className="shrink-0 tabular-nums">
+                          已用 {pct.toFixed(1)}%
+                        </Badge>
+                      </span>
+                      <span className="shrink-0 truncate text-sm text-muted-foreground tabular-nums">
+                        {b.capacity_bytes
+                          ? `${(b.used_bytes / GiB).toFixed(1)} / ${Math.round(b.capacity_bytes / GiB)} GiB`
+                          : "—"}
+                      </span>
+                    </span>
+                    <span onClick={(e) => e.stopPropagation()}>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button variant="ghost" size="icon" aria-label={`${b.name} 的操作`}>
+                            <MoreHorizontal className="size-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem onClick={() => onViewFiles(b.name)}>
+                            <FolderOpen className="size-4" />
+                            查看文件
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void doCheck(b)} disabled={checkBusy === b.name}>
+                            <RefreshCw className="size-4" />
+                            {checkBusy === b.name ? "检查中…" : "检查连接"}
+                          </DropdownMenuItem>
+                          {b.kind === "disk" && (
+                            <DropdownMenuItem onClick={() => void openDockerCommand(b.name)}>
+                              <Terminal className="size-4" />
+                              Docker 命令
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onClick={() => openDelete(b)}
+                            disabled={readOnly}
+                          >
+                            <Trash2 className="size-4" />
+                            删除
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </span>
+                  </span>
                 </div>
                 <CapacityBar pct={pct} />
               </div>
