@@ -1,5 +1,5 @@
 // One list row for every file surface. Columns (desktop):
-// 34px checkbox, name, 36px star, 100px size, 104px backend,
+// 34px checkbox, name, 36px star, 100px size,
 // 142px time, 70px row-end. Mobile shows only checkbox, name and
 // star — the other columns hide and a compact "size · time" line
 // appears under the name. The name is a single truncated line;
@@ -171,7 +171,6 @@ export function FileRow({
         />
       </TableCell>
       <TableCell className="hidden w-[100px] tabular-nums md:table-cell">{fmtSize(item.size)}</TableCell>
-      <TableCell className="hidden w-[104px] truncate md:table-cell">{item.backend || "—"}</TableCell>
       <TableCell className="hidden w-[142px] tabular-nums md:table-cell">
         {timeValue ? fmtTimeCell(timeValue) : ""}
       </TableCell>

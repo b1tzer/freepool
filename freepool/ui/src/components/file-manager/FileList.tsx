@@ -317,7 +317,7 @@ export function FileList({
     if (e.button !== 0 || boxStartRef.current) return;
     const t = e.target as HTMLElement;
     // Only the file NAME is a drag-to-move handle; pressing
-    // anywhere else on a row/card (icon, size, backend, time,
+    // anywhere else on a row/card (icon, size, time,
     // empty row space) starts a rubber-band box. Interactive
     // elements keep their own behaviour.
     if (t.closest("[data-drag-handle], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
@@ -572,7 +572,6 @@ export function FileList({
                     <span className="sr-only">星标</span>
                   </TableHead>
                   <TableHead className="hidden w-[100px] md:table-cell">大小</TableHead>
-                  <TableHead className="hidden w-[104px] md:table-cell">后端</TableHead>
                   <TableHead className="hidden w-[142px] md:table-cell">
                     {variant === "trash" ? "删除时间" : "时间"}
                   </TableHead>

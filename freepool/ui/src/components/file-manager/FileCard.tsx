@@ -60,9 +60,7 @@ export function FileCard({
   const meta =
     item.kind === "folder"
       ? `${fmtSize(item.size)} · ${item.count ?? 0} 个文件`
-      : item.backend
-        ? `${fmtSize(item.size)} · ${item.backend}`
-        : fmtSize(item.size);
+      : fmtSize(item.size);
   return (
     <div
       data-item-id={item.id}
