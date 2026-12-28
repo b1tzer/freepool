@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   EmptyState,
   FileList,
+  FileSelectionBar,
   FileToolbar,
   fileItemFromSearch,
   type FileItem,
@@ -34,6 +35,12 @@ export function SearchResultsPage({
   const [loading, setLoading] = useState(true);
   const [sortKey, setSortKey] = useState<FileSortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
+  // Selection (Option B): FileList reports its selection up and
+  // this page swaps the toolbar above the list for the selection
+  // bar while anything is selected. 取消选择 bumps the nonce and
+  // FileList clears its set.
+  const [selection, setSelection] = useState<FileItem[]>([]);
+  const [clearSelectionNonce, setClearSelectionNonce] = useState(0);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
     try {
       return localStorage.getItem("freepool-files-view") === "grid" ? "grid" : "list";
@@ -105,16 +112,22 @@ export function SearchResultsPage({
         搜索「{query}」{!loading && ` · 找到 ${sorted.length} 个结果`}
       </p>
 
-      <FileToolbar
-        readOnly={readOnly}
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
-        viewMode={viewMode}
-        onViewModeChange={setViewModePersist}
-        showHelp
-      />
+      {selection.length > 0 ? (
+        <FileSelectionBar
+          items={selection}
+          variant="search"
+          readOnly={readOnly}
+          onBulkAction={actions.handleBulkAction}
+          onClearSelection={() => setClearSelectionNonce((n) => n + 1)}
+        />
+      ) : (
+        <FileToolbar
+          readOnly={readOnly}
+          viewMode={viewMode}
+          onViewModeChange={setViewModePersist}
+          showHelp
+        />
+      )}
 
       <FileList
         items={sorted}
@@ -135,8 +148,15 @@ export function SearchResultsPage({
           else actions.handleAction(item, action);
         }}
         onToggleStar={actions.doStar}
-        onBulkAction={actions.handleBulkAction}
         onMoveItems={actions.moveItems}
+        onSelectionChange={setSelection}
+        clearSelectionNonce={clearSelectionNonce}
+        sortKey={sortKey}
+        sortDesc={sortDesc}
+        onSortChange={(key, desc) => {
+          setSortKey(key);
+          setSortDesc(desc);
+        }}
       />
 
       {actions.dialogs}

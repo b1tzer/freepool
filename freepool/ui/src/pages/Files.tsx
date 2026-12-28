@@ -2,11 +2,11 @@
 // rendering goes through the shared file-manager set:
 // FileToolbar (with the backend scope dropdown and the "?" help
 // popover), FileBreadcrumbs, FileList (rows/cards, multi-select,
-// floating bulk bar, context menu, drag-drop, drag-to-move,
-// rubber-band selection, star column), the 198px drop zone and
-// FileDialogs. Uploads go through the shared queue; the task
-// panel itself is global (AppShell) and only refreshes this list
-// on completion.
+// selection bar replacing the toolbar on select, context menu,
+// drag-drop, drag-to-move, rubber-band selection, star column),
+// the 198px drop zone and FileDialogs. Uploads go through the
+// shared queue; the task panel itself is global (AppShell) and
+// only refreshes this list on completion.
 import { Folder as FolderIcon, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -20,6 +20,7 @@ import {
   FileBreadcrumbs,
   FileDetailsDialog,
   FileList,
+  FileSelectionBar,
   FileToolbar,
   FolderDeletedDialog,
   MoveDialog,
@@ -85,6 +86,12 @@ export function FilesPage({
   const [loading, setLoading] = useState(true);
   const [sortKey, setSortKey] = useState<FileSortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
+  // Selection (Option B): FileList reports its selection up and
+  // this page swaps the toolbar above the list for the selection
+  // bar while anything is selected. 取消选择 bumps the nonce and
+  // FileList clears its set.
+  const [selection, setSelection] = useState<FileItem[]>([]);
+  const [clearSelectionNonce, setClearSelectionNonce] = useState(0);
   const [scopeBackends, setScopeBackends] = useState<ScopeBackend[]>([]);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
@@ -531,21 +538,27 @@ export function FilesPage({
         }}
       />
 
-      <FileToolbar
-        readOnly={readOnly}
-        onUploadClick={() => fileInputRef.current?.click()}
-        onNewFolder={() => setCreateOpen(true)}
-        backends={scopeBackends}
-        scope={backendScope}
-        onScopeChange={onBackendScopeChange}
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
-        viewMode={viewMode}
-        onViewModeChange={setViewModePersist}
-        showHelp
-      />
+      {selection.length > 0 ? (
+        <FileSelectionBar
+          items={selection}
+          variant="files"
+          readOnly={readOnly}
+          onBulkAction={handleBulkAction}
+          onClearSelection={() => setClearSelectionNonce((n) => n + 1)}
+        />
+      ) : (
+        <FileToolbar
+          readOnly={readOnly}
+          onUploadClick={() => fileInputRef.current?.click()}
+          onNewFolder={() => setCreateOpen(true)}
+          backends={scopeBackends}
+          scope={backendScope}
+          onScopeChange={onBackendScopeChange}
+          viewMode={viewMode}
+          onViewModeChange={setViewModePersist}
+          showHelp
+        />
+      )}
 
       <FileBreadcrumbs
         items={breadcrumb}
@@ -568,7 +581,7 @@ export function FilesPage({
               <RoButton readOnly={readOnly}>
                 <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
                   <Upload className="size-4" />
-                  选择文件上传
+                  上传文件
                 </Button>
               </RoButton>
             }
@@ -580,12 +593,19 @@ export function FilesPage({
         onDoubleClick={handleDoubleClick}
         onAction={handleAction}
         onToggleStar={doStar}
-        onBulkAction={handleBulkAction}
         onMoveItems={doMoveItems}
         onDragTargetChange={setDropTargetId}
         dropTargetId={dropTargetId}
         preselect={preselect}
+        onSelectionChange={setSelection}
+        clearSelectionNonce={clearSelectionNonce}
         currentFolderId={folderId}
+        sortKey={sortKey}
+        sortDesc={sortDesc}
+        onSortChange={(key, desc) => {
+          setSortKey(key);
+          setSortDesc(desc);
+        }}
       />
 
       {/* Drop zone: full-width, ~198px tall on desktop, clickable

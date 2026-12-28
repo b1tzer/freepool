@@ -1,9 +1,11 @@
 // The listing surface: table (list) or grid, with multi-select,
-// a floating bulk action bar, a right-click context menu,
-// drag-drop upload, drag-to-move, rubber-band selection and
-// loading skeletons. Pages pass already-sorted items and handle
-// open / action / bulk; this component owns only presentation and
-// selection state.
+// a right-click context menu, drag-drop upload, drag-to-move,
+// rubber-band selection and loading skeletons. Pages pass
+// already-sorted items and handle open / action / bulk; this
+// component owns only presentation and selection state, and
+// reports the selection to the page (onSelectionChange) so the
+// page can swap the toolbar above the list for the selection
+// bar while anything is selected (Option B).
 //
 // Selection: checkboxes on rows/cards (visible on hover, always
 // visible once anything is selected), Shift-click selects a range,
@@ -11,14 +13,14 @@
 // Drag draws a rubber-band box (plain drag replaces the
 // selection, Ctrl/⌘ appends, Shift range-appends, Esc cancels);
 // the box can start anywhere on a row/card except on the file
-// NAME — dragging a name is drag-to-move instead. The bulk
-// bar floats at the bottom-center so selecting never shifts the
-// list layout.
-import { Upload } from "lucide-react";
+// NAME — dragging a name is drag-to-move instead. There is no
+// floating bulk bar: the page swaps the toolbar above the list
+// for the selection bar while anything is selected, so the
+// list layout never shifts either.
+import { ArrowDown, ArrowUp, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
-import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -28,12 +30,11 @@ import { FileCheckbox } from "./FileCheckbox";
 import { FileContextMenu, type ContextMenuState } from "./FileContextMenu";
 import { FileRow } from "./FileRow";
 import {
-  fileBulkActions,
   fileMenuItems,
   filterMoveTargets,
-  type FileBulkAction,
   type FileItem,
   type FileMenuAction,
+  type FileSortKey,
   type FileSurface,
 } from "./types";
 
@@ -101,13 +102,17 @@ export function FileList({
   onDoubleClick,
   onAction,
   onToggleStar,
-  onBulkAction,
   onMoveItems,
   onDragTargetChange,
   dropTargetId,
   preselect,
+  onSelectionChange,
+  clearSelectionNonce,
   timeFormat,
   currentFolderId,
+  sortKey,
+  sortDesc,
+  onSortChange,
 }: {
   items: FileItem[];
   variant: FileSurface;
@@ -120,11 +125,19 @@ export function FileList({
   onDoubleClick: (item: FileItem) => void;
   onAction: (item: FileItem, action: FileMenuAction) => void;
   onToggleStar: (item: FileItem) => void;
-  onBulkAction: (action: FileBulkAction, items: FileItem[]) => void;
   onMoveItems?: (items: FileItem[], targetFolderId: string) => void;
   onDragTargetChange?: (id: string | null) => void;
   dropTargetId?: string | null;
   preselect?: { ids: string[]; nonce: number };
+  // The page swaps the toolbar above the list for the selection
+  // bar (Option B) while anything is selected, so FileList
+  // reports its selection up. A page passes its setter directly;
+  // Recent aggregates its per-group selections.
+  onSelectionChange?: (items: FileItem[]) => void;
+  // When the page increments this, FileList clears its selection
+  // (the selection bar's 取消选择). Same nonce pattern as
+  // preselect.
+  clearSelectionNonce?: number;
   // Relative time ("今天 HH:MM" / "昨天 HH:MM") — only honoured on
   // the Recent surface; every other page keeps the default format.
   timeFormat?: "relative";
@@ -133,6 +146,13 @@ export function FileList({
   // recognised as already in its current folder on a no-op drop.
   // Other surfaces leave it unset and rely on item.folderId.
   currentFolderId?: string;
+  // Column-header sorting (list view only). Pages pass these and
+  // the 文件名 / 大小 / 时间 headers become clickable, with an
+  // arrow on the active column. Surfaces that do not sort (最近使用)
+  // pass none of them and their headers stay plain text.
+  sortKey?: FileSortKey;
+  sortDesc?: boolean;
+  onSortChange?: (key: FileSortKey, desc: boolean) => void;
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastIndex, setLastIndex] = useState<number | null>(null);
@@ -179,6 +199,32 @@ export function FileList({
     setLastActiveId(ids[0]);
   }, [preselect, items]);
 
+  // Report the selection to the page so it can swap the toolbar
+  // above the list for the selection bar. The list is filtered
+  // against the current items, so a reload that drops moved or
+  // deleted rows reports the corrected selection even before the
+  // cleanup above updates the set. The identity guard avoids
+  // notifying when a reload re-creates the same selection —
+  // without it the page would setState on every items change.
+  const prevSelectedRef = useRef<FileItem[]>([]);
+  useEffect(() => {
+    const next = items.filter((i) => selected.has(i.id));
+    const prev = prevSelectedRef.current;
+    if (next.length === prev.length && next.every((it, k) => it === prev[k])) return;
+    prevSelectedRef.current = next;
+    onSelectionChange?.(next);
+  }, [selected, items, onSelectionChange]);
+
+  // The page's 取消选择 increments this nonce; clear the
+  // selection once per nonce (same pattern as preselect).
+  const appliedClearNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (clearSelectionNonce === undefined) return;
+    if (appliedClearNonce.current === clearSelectionNonce) return;
+    appliedClearNonce.current = clearSelectionNonce;
+    setSelected(new Set());
+  }, [clearSelectionNonce]);
+
   const selectableItems = items.filter((i) => i.selectable !== false);
   const selectionActive = selected.size > 0;
   const selectedItems = items.filter((i) => selected.has(i.id));
@@ -222,6 +268,45 @@ export function FileList({
     } else {
       setSelected(new Set(selectableItems.map((i) => i.id)));
     }
+  };
+
+  // Column-header sorting (list view only). Clicking a header
+  // that is not the current sort key sorts by it with the
+  // sensible default direction (时间/大小 → 降序, 名称 → 升序);
+  // clicking the active column flips the direction. Only
+  // present when the page passes onSortChange — 最近使用 does
+  // not, so its headers stay plain text.
+  const sortable = onSortChange !== undefined;
+  const handleSortClick = (key: FileSortKey) => {
+    if (!onSortChange) return;
+    if (key === sortKey) onSortChange(key, !sortDesc);
+    else onSortChange(key, key === "name" ? false : true);
+  };
+  const sortHead = (key: FileSortKey, label: string, className?: string) => {
+    const active = sortable && sortKey === key;
+    return (
+      <TableHead
+        className={className}
+        aria-sort={active ? (sortDesc ? "descending" : "ascending") : undefined}
+      >
+        {sortable ? (
+          <button
+            type="button"
+            onClick={() => handleSortClick(key)}
+            title={active ? (sortDesc ? "点击改为升序" : "点击改为降序") : `按${label}排序`}
+            className={cn(
+              "inline-flex items-center gap-1 rounded px-1 py-0.5 text-left hover:text-foreground",
+              active && "font-semibold text-foreground",
+            )}
+          >
+            {label}
+            {active && (sortDesc ? <ArrowDown className="size-3.5" /> : <ArrowUp className="size-3.5" />)}
+          </button>
+        ) : (
+          label
+        )}
+      </TableHead>
+    );
   };
 
   // F2 renames the last active item (never while typing).
@@ -483,7 +568,6 @@ export function FileList({
     };
   }, []);
 
-  const bulkActions = fileBulkActions(variant);
   const allSelected = selectableItems.length > 0 && selected.size >= selectableItems.length;
   const someSelected = selected.size > 0 && !allSelected;
 
@@ -567,14 +651,12 @@ export function FileList({
                       label="全选"
                     />
                   </TableHead>
-                  <TableHead>文件名</TableHead>
+                  {sortHead("name", "文件名")}
                   <TableHead className="w-9 px-1">
                     <span className="sr-only">星标</span>
                   </TableHead>
-                  <TableHead className="hidden w-[100px] md:table-cell">大小</TableHead>
-                  <TableHead className="hidden w-[142px] md:table-cell">
-                    {variant === "trash" ? "删除时间" : "时间"}
-                  </TableHead>
+                  {sortHead("size", "大小", "hidden w-[100px] md:table-cell")}
+                  {sortHead("time", variant === "trash" ? "删除时间" : "时间", "hidden w-[142px] md:table-cell")}
                   <TableHead className="w-[70px]">
                     <span className="sr-only">操作</span>
                   </TableHead>
@@ -602,32 +684,6 @@ export function FileList({
           )}
         </CardContent>
       </Card>
-
-      {/* Floating bulk-action bar (bottom-center) — selecting never
-          shifts the list, because the bar overlays instead of
-          pushing content. */}
-      {selectionActive && (
-        <div className="fixed bottom-20 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-xl border bg-background/95 px-3 py-2 shadow-lg backdrop-blur md:bottom-6">
-          <span className="text-sm font-medium">已选 {selectedItems.length} 项</span>
-          {bulkActions.map((a) => {
-            const Icon = a.icon;
-            return (
-              <Button
-                key={a.id}
-                variant={a.destructive ? "destructive" : "outline"}
-                disabled={readOnly}
-                onClick={() => onBulkAction(a.id, selectedItems)}
-              >
-                <Icon className="size-4" />
-                {a.label}
-              </Button>
-            );
-          })}
-          <Button variant="ghost" onClick={() => setSelected(new Set())}>
-            取消选择
-          </Button>
-        </div>
-      )}
 
       {/* Touch drag ghost */}
       {touchDrag && (

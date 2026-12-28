@@ -22,8 +22,9 @@ export { FileTypeIcon, FolderBadge, fileType } from "./FileIcon";
 export { HelpButton, HELP_ITEMS } from "./HelpPopover";
 export { FileList } from "./FileList";
 export { FileRow } from "./FileRow";
+export { FileSelectionBar } from "./FileSelectionBar";
 export { FileToolbar } from "./FileToolbar";
-export type { FileSortKey, ScopeBackend } from "./FileToolbar";
+export type { ScopeBackend } from "./FileToolbar";
 export { StarButton } from "./StarButton";
 export {
   fileBulkActions,
@@ -38,6 +39,7 @@ export type {
   FileItem,
   FileMenuAction,
   FileMenuItem,
+  FileSortKey,
   FileSurface,
 } from "./types";
 export { UploadTaskList } from "./UploadTaskList";
