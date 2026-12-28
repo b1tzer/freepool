@@ -17,11 +17,22 @@
 // floating bulk bar: the page swaps the toolbar above the list
 // for the selection bar while anything is selected, so the
 // list layout never shifts either.
-import { ArrowDown, ArrowUp, Upload } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Upload } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
@@ -277,6 +288,16 @@ export function FileList({
   // present when the page passes onSortChange — 最近使用 does
   // not, so its headers stay plain text.
   const sortable = onSortChange !== undefined;
+  // The time column shows the last upload time; Trash shows the
+  // delete time instead. The grid sort menu reuses the same label.
+  const timeLabel = variant === "trash" ? "删除时间" : "上传时间";
+  const sortLabelMap: Record<FileSortKey, string> = {
+    name: "名称",
+    size: "大小",
+    time: timeLabel,
+  };
+  const curSortKey = sortKey ?? "name";
+  const curSortDesc = sortDesc ?? false;
   const handleSortClick = (key: FileSortKey) => {
     if (!onSortChange) return;
     if (key === sortKey) onSortChange(key, !sortDesc);
@@ -634,10 +655,57 @@ export function FileList({
           ) : items.length === 0 ? (
             empty
           ) : viewMode === "grid" ? (
-            <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
-              {items.map((item, i) => (
-                <FileCard key={`${item.kind}-${item.id}`} {...rowProps(item, i)} />
-              ))}
+            <div className="flex flex-col gap-3 p-4">
+              {/* Grid-view sort control (list view sorts via the
+                  column headers; surfaces without sorting — 最近使用 —
+                  pass no sort props, so no control appears here). */}
+              {sortable && (
+                <div className="flex items-center">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="outline" aria-label="排序">
+                        <ArrowUpDown className="size-4" />
+                        按{sortLabelMap[curSortKey]} {curSortDesc ? "↓" : "↑"}
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" className="w-56">
+                      <DropdownMenuGroup>
+                        <DropdownMenuLabel>排序方式</DropdownMenuLabel>
+                        <DropdownMenuRadioGroup
+                          value={curSortKey}
+                          onValueChange={(v) => {
+                            const key = v as FileSortKey;
+                            if (key === sortKey || !onSortChange) return;
+                            onSortChange(key, key === "name" ? false : true);
+                          }}
+                        >
+                          <DropdownMenuRadioItem value="name">名称</DropdownMenuRadioItem>
+                          <DropdownMenuRadioItem value="size">大小</DropdownMenuRadioItem>
+                          <DropdownMenuRadioItem value="time">{timeLabel}</DropdownMenuRadioItem>
+                        </DropdownMenuRadioGroup>
+                      </DropdownMenuGroup>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuGroup>
+                        <DropdownMenuLabel>顺序</DropdownMenuLabel>
+                        <DropdownMenuRadioGroup
+                          value={curSortDesc ? "desc" : "asc"}
+                          onValueChange={(v) => {
+                            if (onSortChange) onSortChange(curSortKey, v === "desc");
+                          }}
+                        >
+                          <DropdownMenuRadioItem value="asc">升序</DropdownMenuRadioItem>
+                          <DropdownMenuRadioItem value="desc">降序</DropdownMenuRadioItem>
+                        </DropdownMenuRadioGroup>
+                      </DropdownMenuGroup>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                {items.map((item, i) => (
+                  <FileCard key={`${item.kind}-${item.id}`} {...rowProps(item, i)} />
+                ))}
+              </div>
             </div>
           ) : (
             <Table>
@@ -656,7 +724,7 @@ export function FileList({
                     <span className="sr-only">星标</span>
                   </TableHead>
                   {sortHead("size", "大小", "hidden w-[100px] md:table-cell")}
-                  {sortHead("time", variant === "trash" ? "删除时间" : "上传时间", "hidden w-[142px] md:table-cell")}
+                  {sortHead("time", timeLabel, "hidden w-[142px] md:table-cell")}
                   <TableHead className="w-[70px]">
                     <span className="sr-only">操作</span>
                   </TableHead>
