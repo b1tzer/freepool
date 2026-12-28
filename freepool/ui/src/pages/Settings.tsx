@@ -1,8 +1,11 @@
 // Settings page (redesigned).
 //
-// Layout: left sticky sidebar nav (5 sections) + single-column
-// content, max-width 768px; on narrow screens (<=860px) the nav
-// becomes a sticky horizontal bar and the content stacks.
+// Layout: top tab bar (5 sections) + single-column content,
+// max-width 768px. The app already has a left sidebar, so the
+// Settings nav is a horizontal tab bar instead of a second
+// sidebar. The tab bar is sticky below the app's 64px top bar;
+// scroll-spy highlights the active tab. On narrow screens the
+// tab bar scrolls horizontally.
 // Section order: 账号安全 → 登录方式 → WebDAV → 存储策略 → 系统.
 // Save model: one save per section (Account has two independent
 // saves); there is no global save button. The backend merges
@@ -138,7 +141,7 @@ export function SettingsPage({
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageTab, setUsageTab] = useState<UsageTab>("rclone");
 
-  // Sidebar scroll-spy.
+  // Tab scroll-spy: highlight the tab for the section in view.
   const [activeSection, setActiveSection] = useState<string>("account");
 
   // Audit preview for the 系统 section.
@@ -1102,49 +1105,52 @@ export function SettingsPage({
   );
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">设置</h1>
         <p className="mt-1 text-sm text-muted-foreground">账号安全、接入方式与存储策略</p>
       </div>
 
-      <div className="grid gap-6 min-[861px]:grid-cols-[208px_minmax(0,768px)] min-[861px]:gap-12">
-        {/* Sidebar nav */}
-        <nav
-          aria-label="设置分类"
-          className="min-[861px]:sticky min-[861px]:top-24 min-[861px]:self-start max-[860px]:sticky max-[860px]:top-16 max-[860px]:z-20 max-[860px]:-mx-3 max-[860px]:bg-background/95 max-[860px]:px-3 max-[860px]:py-2 max-[860px]:backdrop-blur"
-        >
-          <ul className="flex flex-col gap-0.5 max-[860px]:flex-row max-[860px]:gap-1 max-[860px]:overflow-x-auto">
-            {SECTIONS.map((s) => {
-              const Icon = s.icon;
-              const active = activeSection === s.id;
-              return (
-                <li key={s.id} className="shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => scrollToSection(s.id)}
-                    aria-current={active ? true : undefined}
-                    className={cn(
-                      "flex min-h-9 w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm whitespace-nowrap transition-colors max-[860px]:w-auto",
-                      active
-                        ? "bg-muted font-medium"
-                        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
-                  >
-                    <Icon className="size-4 shrink-0 max-[860px]:hidden" />
-                    {s.label}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </nav>
+      {/* Top tab bar — sticky below the app's 64px top bar. The app
+          already has a left sidebar, so Settings uses tabs instead
+          of a second sidebar. */}
+      <div
+        role="tablist"
+        aria-label="设置分类"
+        className="sticky top-16 z-20 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60"
+      >
+        <div className="-mb-px flex gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {SECTIONS.map((s) => {
+            const Icon = s.icon;
+            const active = activeSection === s.id;
+            return (
+              <button
+                key={s.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={s.id}
+                onClick={() => scrollToSection(s.id)}
+                className={cn(
+                  "flex shrink-0 items-center gap-2 border-b-2 px-3 py-2.5 text-sm whitespace-nowrap transition-colors",
+                  active
+                    ? "border-primary font-medium text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Icon className="size-4 shrink-0" />
+                {s.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
-        {/* Content */}
-        <div className="flex min-w-0 flex-col">
+      {/* Content */}
+      <div className="flex min-w-0 flex-col">
           <section
             id="account"
-            className="scroll-mt-24 border-t py-9 first:border-t-0 first:pt-0 max-[860px]:scroll-mt-32"
+            className="scroll-mt-30 border-t py-9 first:border-t-0 first:pt-0"
           >
             <h2 className="text-base font-semibold tracking-tight">账号安全</h2>
             <p className="mt-1 text-sm text-muted-foreground">管理用户名与登录密码。</p>
@@ -1156,7 +1162,7 @@ export function SettingsPage({
 
           <section
             id="login"
-            className="scroll-mt-24 border-t py-9 max-[860px]:scroll-mt-32"
+            className="scroll-mt-30 border-t py-9"
           >
             <h2 className="text-base font-semibold tracking-tight">登录方式</h2>
             <p className="mt-1 text-sm text-muted-foreground">配置第三方登录与访问白名单。</p>
@@ -1201,7 +1207,7 @@ export function SettingsPage({
 
           <section
             id="webdav"
-            className="scroll-mt-24 border-t py-9 max-[860px]:scroll-mt-32"
+            className="scroll-mt-30 border-t py-9"
           >
             <h2 className="text-base font-semibold tracking-tight">WebDAV</h2>
             <p className="mt-1 text-sm text-muted-foreground">通过 WebDAV 协议挂载与访问文件。</p>
@@ -1210,7 +1216,7 @@ export function SettingsPage({
 
           <section
             id="storage"
-            className="scroll-mt-24 border-t py-9 max-[860px]:scroll-mt-32"
+            className="scroll-mt-30 border-t py-9"
           >
             <h2 className="text-base font-semibold tracking-tight">存储策略</h2>
             <p className="mt-1 text-sm text-muted-foreground">配置写入阈值、放置策略与回收规则。</p>
@@ -1219,7 +1225,7 @@ export function SettingsPage({
 
           <section
             id="system"
-            className="scroll-mt-24 border-t py-9 max-[860px]:scroll-mt-32"
+            className="scroll-mt-30 border-t py-9"
           >
             <h2 className="text-base font-semibold tracking-tight">系统</h2>
             <p className="mt-1 text-sm text-muted-foreground">查看审计日志与版本信息。</p>
@@ -1229,7 +1235,6 @@ export function SettingsPage({
             </div>
           </section>
         </div>
-      </div>
     </div>
   );
 }
