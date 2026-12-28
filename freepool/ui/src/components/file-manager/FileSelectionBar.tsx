@@ -10,6 +10,12 @@
 // selection is active — that is the accepted trade-off of this
 // option: upload, new folder, scope and the view toggle are
 // hidden until the selection is cleared.
+//
+// Swap animation: this bar and FileToolbar both carry the same
+// enter animation on their root div — fade in and slide down 4px
+// over 200ms, ease-out, motion-safe — so the toolbar swap
+// animates in both directions when the page swaps one bar for
+// the other on mount.
 import { Button } from "@/components/ui/button";
 import {
   fileBulkActions,
@@ -33,7 +39,7 @@ export function FileSelectionBar({
 }) {
   const bulkActions = fileBulkActions(variant);
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 motion-safe:duration-200 motion-safe:ease-out">
       <span className="text-sm font-medium">已选 {items.length} 项</span>
       {bulkActions.map((a) => {
         const Icon = a.icon;

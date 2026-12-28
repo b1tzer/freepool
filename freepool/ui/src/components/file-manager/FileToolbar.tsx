@@ -12,6 +12,13 @@
 //
 // Backend scope is a single dropdown (not flat pills): the button
 // is 158px wide and shows the current scope, default 全部.
+//
+// Swap animation (Option B): this bar and FileSelectionBar both
+// carry the same enter animation on their root div — fade in and
+// slide down 4px over 200ms, ease-out, motion-safe — so the
+// toolbar swap animates in both directions when the page swaps
+// one bar for the other on mount. Same height/row layout, so the
+// swap never shifts the list below it.
 import {
   Check,
   ChevronDown,
@@ -80,7 +87,7 @@ export function FileToolbar({
 }) {
   const scopeLabel = scope ? (backends?.find((b) => b.name === scope)?.name ?? scope) : "全部";
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2 motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-top-1 motion-safe:duration-200 motion-safe:ease-out">
       {onUploadClick && (
         <RoButton readOnly={readOnly}>
           <Button disabled={readOnly} onClick={onUploadClick}>
