@@ -9,6 +9,7 @@ import { toast } from "sonner";
 
 import {
   ConfirmDialog,
+  FileDetailsDialog,
   MoveDialog,
   RenameDialog,
   type FileItem,
@@ -79,6 +80,7 @@ export function useFileItemActions({
   const [moveDest, setMoveDest] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ kind: "file" | "folder"; id: string; name: string } | null>(null);
   const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<FileItem | null>(null);
 
   const doDownload = useCallback(async (id: string) => {
     try {
@@ -245,6 +247,9 @@ export function useFileItemActions({
         case "delete":
           setDeleteTarget({ kind: item.kind, id: item.id, name: item.name });
           break;
+        case "details":
+          setDetailsTarget(item);
+          break;
         case "star":
           void doStar(item);
           break;
@@ -321,6 +326,11 @@ export function useFileItemActions({
         confirmLabel="删除"
         onConfirm={() => void doBulkDelete()}
         onClose={() => setBulkDeleteTargets(null)}
+      />
+      <FileDetailsDialog
+        open={detailsTarget !== null}
+        item={detailsTarget}
+        onClose={() => setDetailsTarget(null)}
       />
     </>
   );

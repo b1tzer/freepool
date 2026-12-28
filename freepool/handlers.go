@@ -243,7 +243,9 @@ func loadFolderView(folderID string, trash bool) (*folderView, error) {
 	sort.Slice(subs, func(i, j int) bool { return subs[i].Name < subs[j].Name })
 	// Direct files, newest first, capped at 200 (the old ListFiles
 	// cap, applied here after filtering instead of before).
-	sort.Slice(direct, func(i, j int) bool { return direct[i].CreatedAt > direct[j].CreatedAt })
+	// "Newest" is the last upload time: a file overwritten today
+	// sorts ahead of a file first uploaded earlier.
+	sort.Slice(direct, func(i, j int) bool { return direct[i].UpdatedAt > direct[j].UpdatedAt })
 	if len(direct) > 200 {
 		direct = direct[:200]
 	}
@@ -2272,8 +2274,8 @@ func handleAudit(w http.ResponseWriter, r *http.Request) {
 // searchResult is one hit of GET /api/files/search. Path is the
 // full virtual path ("照片/2026/a.jpg"); folder_id is the
 // containing folder ("" = root), so the UI can open the folder and
-// select the item. For files updated_at is the creation time (file
-// rows carry no updated_at); folders carry their own.
+// select the item. For files updated_at is the last upload time
+// (it equals created_at until the file is overwritten).
 type searchResult struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -2391,7 +2393,7 @@ func handleFileSearch(w http.ResponseWriter, r *http.Request) {
 			ID: f.ID, Name: f.Name, Type: "file", Backend: f.Backend,
 			Size: f.Size, FolderID: f.FolderID, Path: path,
 			Starred: f.Starred, Status: f.Status,
-			CreatedAt: f.CreatedAt, UpdatedAt: f.CreatedAt})
+			CreatedAt: f.CreatedAt, UpdatedAt: f.UpdatedAt})
 	}
 	if backend == "" {
 		for _, f := range allFolders {

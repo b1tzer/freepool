@@ -103,14 +103,14 @@ export function RecentPage({
         ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
         : sortKey === "size"
           ? (a: FileItem, b: FileItem) => a.size - b.size
-          : (a: FileItem, b: FileItem) => a.createdAt - b.createdAt;
+          : (a: FileItem, b: FileItem) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
   }, [items, q, sortKey, sortDesc]);
 
   const groups = useMemo(() => {
     const map = new Map<string, FileItem[]>();
     for (const it of filtered) {
-      const g = groupLabel(it.createdAt);
+      const g = groupLabel(it.updatedAt || it.createdAt);
       const arr = map.get(g) || [];
       arr.push(it);
       map.set(g, arr);

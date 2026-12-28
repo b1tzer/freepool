@@ -146,6 +146,12 @@ type FileRow struct {
 	Status    string `json:"status"`
 	Starred   bool   `json:"starred"` // v0.14.0: user-starred file
 	CreatedAt int64  `json:"created_at"`
+	// UpdatedAt is the last upload time (Unix seconds). It equals
+	// CreatedAt until the file is overwritten; completing an
+	// overwrite refreshes it, while CreatedAt stays the first
+	// upload time. The list shows UpdatedAt; the detail view shows
+	// both.
+	UpdatedAt int64  `json:"updated_at"`
 	Version   int    `json:"version"`
 	DeletedAt *int64 `json:"deleted_at,omitempty"`
 }
@@ -298,6 +304,10 @@ type Store interface {
 	// the row exists but is already in a terminal state (the
 	// handler re-reads it: completed -> idempotent success, anything
 	// else -> 409). Missing rows still return ErrNotFound.
+	// Publishing an overwrite (the row carries an overwrite
+	// snapshot) also refreshes updated_at to the latest upload
+	// time; a new file keeps the updated_at set at creation.
+	// created_at is never changed.
 	CompleteFile(id string) (applied bool, err error)
 	// ExpireFile expires one unfinished intent (initiated/
 	// multipart). A row carrying an overwrite snapshot is a live

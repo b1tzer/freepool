@@ -11,6 +11,7 @@ export type { ContextMenuState } from "./FileContextMenu";
 export {
   ConfirmDialog,
   CreateFolderDialog,
+  FileDetailsDialog,
   FolderDeletedDialog,
   MoveDialog,
   RenameDialog,

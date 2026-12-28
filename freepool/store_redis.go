@@ -148,6 +148,12 @@ func parseRedisFile(id string, m map[string]string) *fileRecord {
 	f.Status = m["status"]
 	f.Starred = m["starred"] == "1"
 	f.CreatedAt = parseRedisInt(m["created_at"])
+	f.UpdatedAt = parseRedisInt(m["updated_at"])
+	if f.UpdatedAt == 0 {
+		// Rows written before updated_at existed (or never
+		// backfilled) were last uploaded when they were created.
+		f.UpdatedAt = f.CreatedAt
+	}
 	f.Version = int(parseRedisInt(m["version"]))
 	if v, ok := m["expires_at"]; ok && v != "" {
 		n := parseRedisInt(v)
@@ -603,6 +609,7 @@ redis.call('HSET', KEYS[1],
   'name', ARGV[1], 'size', ARGV[2], 'sha256', ARGV[3],
   'content_type', ARGV[4], 'backend', ARGV[5], 'bucket', ARGV[6],
   'obj_key', ARGV[7], 'status', status, 'created_at', ARGV[9],
+  'updated_at', ARGV[9],
   'version', ARGV[10], 'folder_id', ARGV[13])
 if ARGV[11] ~= '' then
   redis.call('HSET', KEYS[1], 'expires_at', ARGV[11])
@@ -624,7 +631,12 @@ return 1
 
 // Returns 1 = created, 2 = already completed, 3 = wrong state
 // (deleted/expired/purging — only initiated/multipart may complete),
-// 0 = not found.
+// 0 = not found. ARGV[1] is the file id, ARGV[2] is now (Unix
+// seconds). When the row carries the old_* overwrite snapshot this
+// completion publishes an overwrite, so updated_at refreshes to the
+// latest upload time. A new file has no snapshot fields and keeps
+// the updated_at set at creation. created_at is never changed, and
+// neither is the fp:files:all score (its score is created_at).
 var completeFileScript = redis.NewScript(`
 local status = redis.call('HGET', KEYS[1], 'status')
 if not status then return 0 end
@@ -633,7 +645,11 @@ if status ~= 'initiated' and status ~= 'multipart' then return 3 end
 local backend = redis.call('HGET', KEYS[1], 'backend')
 local size = redis.call('HGET', KEYS[1], 'size')
 local sha = redis.call('HGET', KEYS[1], 'sha256')
+local oldVersion = redis.call('HGET', KEYS[1], 'old_version')
 redis.call('HSET', KEYS[1], 'status', 'completed')
+if oldVersion then
+  redis.call('HSET', KEYS[1], 'updated_at', ARGV[2])
+end
 redis.call('HDEL', KEYS[1], 'expires_at')
 redis.call('HDEL', KEYS[1], 'old_size', 'old_sha256', 'old_content_type', 'old_version')
 redis.call('ZREM', KEYS[2], ARGV[1])
@@ -830,7 +846,7 @@ func (s *redisStore) CreateFile(f *fileRecord) error {
 func (s *redisStore) CompleteFile(id string) (bool, error) {
 	ctx := context.Background()
 	res, err := completeFileScript.Run(ctx, s.client,
-		[]string{fileKey(id), redisPrefix + "intents"}, id).Int()
+		[]string{fileKey(id), redisPrefix + "intents"}, id, time.Now().Unix()).Int()
 	if err != nil {
 		return false, err
 	}

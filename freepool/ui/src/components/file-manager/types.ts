@@ -12,6 +12,7 @@
 import {
   Download,
   Folder as FolderIcon,
+  Info,
   Move,
   Pencil,
   RotateCcw,
@@ -32,7 +33,8 @@ export type FileMenuAction =
   | "delete"
   | "restore"
   | "purge"
-  | "star";
+  | "star"
+  | "details";
 
 export interface FileItem {
   id: string;
@@ -42,6 +44,10 @@ export interface FileItem {
   backend: string;
   status: string;
   createdAt: number;
+  /** Last upload time (Unix seconds). Equals createdAt until the
+      file is overwritten. Absent for folders and for rows written
+      before the field existed; callers fall back to createdAt. */
+  updatedAt?: number;
   deletedAt?: number | null;
   /** Folder: number of files inside. */
   count?: number;
@@ -62,6 +68,10 @@ export function fileItemFromRow(f: FileRow): FileItem {
     backend: f.backend,
     status: f.status,
     createdAt: f.created_at,
+    // Rows written before updated_at existed (or a stale cached
+    // response) omit it or send 0; those were last uploaded when
+    // they were created.
+    updatedAt: f.updated_at || f.created_at,
     deletedAt: f.deleted_at,
     contentType: f.content_type,
     starred: !!f.starred,
@@ -93,7 +103,8 @@ export function fileItemFromSearch(r: SearchResult): FileItem {
     size: r.size,
     backend: r.backend,
     status: "",
-    createdAt: r.updated_at,
+    createdAt: r.created_at ?? r.updated_at,
+    updatedAt: r.updated_at,
     starred: !!r.starred,
     folderId: r.folder_id,
     selectable: true,
@@ -131,6 +142,7 @@ export function fileMenuItems(item: FileItem, surface: FileSurface, readOnly: bo
     return [
       { id: "restore", label: "恢复", icon: RotateCcw, disabled: readOnly },
       { id: "purge", label: "彻底删除", icon: Trash2, destructive: true, disabled: readOnly },
+      { id: "details", label: "详情", icon: Info },
       starMenuItem(item, readOnly),
     ];
   }
@@ -145,6 +157,7 @@ export function fileMenuItems(item: FileItem, surface: FileSurface, readOnly: bo
   }
   return [
     { id: "download", label: "下载", icon: Download },
+    { id: "details", label: "详情", icon: Info },
     { id: "rename", label: "重命名", icon: Pencil, disabled: readOnly },
     { id: "move", label: "移动", icon: Move, disabled: readOnly },
     { id: "delete", label: "删除", icon: Trash2, destructive: true, disabled: readOnly },

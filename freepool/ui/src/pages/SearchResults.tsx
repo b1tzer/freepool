@@ -95,7 +95,7 @@ export function SearchResultsPage({
         ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
         : sortKey === "size"
           ? (a: FileItem, b: FileItem) => a.size - b.size
-          : (a: FileItem, b: FileItem) => a.createdAt - b.createdAt;
+          : (a: FileItem, b: FileItem) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt);
     return [...items].sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
   }, [items, sortKey, sortDesc]);
 

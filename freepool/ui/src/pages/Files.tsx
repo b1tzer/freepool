@@ -18,6 +18,7 @@ import {
   CreateFolderDialog,
   EmptyState,
   FileBreadcrumbs,
+  FileDetailsDialog,
   FileList,
   FileToolbar,
   FolderDeletedDialog,
@@ -105,6 +106,7 @@ export function FilesPage({
     { kind: "file" | "folder"; id: string; name: string; trashed?: number } | { kind: "folder-done"; name: string; trashed: number } | null
   >(null);
   const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<FileItem | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const completedSeenRef = useRef<Set<string>>(new Set());
   const failedToastedRef = useRef<Set<string>>(new Set());
@@ -426,7 +428,7 @@ export function FilesPage({
         ? (a: FileRow, b: FileRow) => a.name.localeCompare(b.name, "zh")
         : sortKey === "size"
           ? (a: FileRow, b: FileRow) => a.size - b.size
-          : (a: FileRow, b: FileRow) => a.created_at - b.created_at;
+          : (a: FileRow, b: FileRow) => (a.updated_at || a.created_at) - (b.updated_at || b.created_at);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
   }, [view, q, sortKey, sortDesc, backendScope]);
 
@@ -477,6 +479,9 @@ export function FilesPage({
         break;
       case "delete":
         setDeleteTarget({ kind: item.kind, id: item.id, name: item.name });
+        break;
+      case "details":
+        setDetailsTarget(item);
         break;
       case "star":
         void doStar(item);
@@ -551,36 +556,6 @@ export function FilesPage({
         dropTargetId={dropTargetId}
       />
 
-      {/* Drop zone: full-width, ~198px tall on desktop, clickable
-          and keyboard-selectable; files can also be dropped
-          anywhere on the list below. */}
-      <div
-        role="button"
-        tabIndex={0}
-        aria-label="上传文件：拖放文件到此处，或按 Enter 选择文件"
-        onClick={() => {
-          if (!readOnly) fileInputRef.current?.click();
-        }}
-        onKeyDown={(e) => {
-          if ((e.key === "Enter" || e.key === " ") && !readOnly) {
-            e.preventDefault();
-            fileInputRef.current?.click();
-          }
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-        }}
-        onDrop={(e) => {
-          e.preventDefault();
-          handleDropFiles(Array.from(e.dataTransfer.files || []));
-        }}
-        className="flex h-32 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-muted-foreground/30 transition-colors hover:border-primary/50 hover:bg-primary/5 md:h-[198px]"
-      >
-        <Upload className="size-7 text-muted-foreground" />
-        <p className="text-sm font-medium">拖放文件到此处上传</p>
-        <p className="text-xs text-muted-foreground">或点击选择文件</p>
-      </div>
-
       <FileList
         items={items}
         variant="files"
@@ -615,6 +590,36 @@ export function FilesPage({
         dropTargetId={dropTargetId}
         preselect={preselect}
       />
+
+      {/* Drop zone: full-width, ~198px tall on desktop, clickable
+          and keyboard-selectable; files can also be dropped
+          anywhere on the list above. */}
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="上传文件：拖放文件到此处，或按 Enter 选择文件"
+        onClick={() => {
+          if (!readOnly) fileInputRef.current?.click();
+        }}
+        onKeyDown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && !readOnly) {
+            e.preventDefault();
+            fileInputRef.current?.click();
+          }
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          handleDropFiles(Array.from(e.dataTransfer.files || []));
+        }}
+        className="flex h-32 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-muted-foreground/30 transition-colors hover:border-primary/50 hover:bg-primary/5 md:h-[198px]"
+      >
+        <Upload className="size-7 text-muted-foreground" />
+        <p className="text-sm font-medium">拖放文件到此处上传</p>
+        <p className="text-xs text-muted-foreground">或点击选择文件</p>
+      </div>
 
       <CreateFolderDialog
         open={createOpen}
@@ -695,6 +700,12 @@ export function FilesPage({
         name={deleteTarget?.kind === "folder-done" ? deleteTarget.name : ""}
         trashed={deleteTarget?.kind === "folder-done" ? deleteTarget.trashed : 0}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      <FileDetailsDialog
+        open={detailsTarget !== null}
+        item={detailsTarget}
+        onClose={() => setDetailsTarget(null)}
       />
     </div>
   );

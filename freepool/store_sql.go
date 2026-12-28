@@ -79,7 +79,7 @@ func (d sqlDialect) ddl() []string {
 				sha256 VARCHAR(64), content_type TEXT, backend VARCHAR(255),
 				bucket TEXT, obj_key TEXT, status VARCHAR(32),
 				starred TINYINT NOT NULL DEFAULT 0,
-				created_at BIGINT, version INT DEFAULT 1,
+				created_at BIGINT, updated_at BIGINT, version INT DEFAULT 1,
 				expires_at BIGINT, deleted_at BIGINT,
 				overwrite_snapshot TEXT,
 				INDEX idx_files_backend_status (backend, status),
@@ -119,7 +119,7 @@ func (d sqlDialect) ddl() []string {
 				sha256 TEXT, content_type TEXT, backend TEXT,
 				bucket TEXT, obj_key TEXT, status TEXT,
 				starred BOOLEAN NOT NULL DEFAULT FALSE,
-				created_at BIGINT, version INTEGER DEFAULT 1,
+				created_at BIGINT, updated_at BIGINT, version INTEGER DEFAULT 1,
 				expires_at BIGINT, deleted_at BIGINT,
 				overwrite_snapshot TEXT)`,
 			`CREATE INDEX IF NOT EXISTS idx_files_backend_status
@@ -163,7 +163,7 @@ func (d sqlDialect) ddl() []string {
 				size INTEGER, sha256 TEXT,
 				content_type TEXT, backend TEXT, bucket TEXT, obj_key TEXT,
 				status TEXT, starred INTEGER NOT NULL DEFAULT 0,
-				created_at INTEGER, version INTEGER DEFAULT 1,
+				created_at INTEGER, updated_at INTEGER, version INTEGER DEFAULT 1,
 				expires_at INTEGER, deleted_at INTEGER,
 				overwrite_snapshot TEXT,
 				FOREIGN KEY(backend) REFERENCES backends(name));
@@ -277,6 +277,10 @@ func openSQLStore(dialect sqlDialect, dsn string) (*sqlStore, error) {
 	// able to restore the previous file after a restart, so the
 	// snapshot has to live in the row, not in process memory.
 	ensureOverwriteSnapshotColumn(db)
+	// Databases created before updated_at existed get the column
+	// plus a backfill: a file that was never overwritten was last
+	// uploaded when it was created.
+	ensureUpdatedAtColumn(db)
 	if dialect == dialectSQLite {
 		if err := migrateSQLite(db); err != nil {
 			db.Close()
@@ -353,6 +357,26 @@ func ensureOverwriteSnapshotColumn(db *sql.DB) {
 	_, _ = db.Exec("ALTER TABLE files ADD COLUMN overwrite_snapshot TEXT")
 }
 
+// ensureUpdatedAtColumn adds the updated_at column
+// (files.updated_at, Unix seconds of the last upload) to databases
+// created before it existed, and backfills existing rows with
+// updated_at = created_at (a file that was never overwritten was
+// last uploaded when it was created). Same probe-then-ALTER pattern
+// as ensureOverwriteSnapshotColumn; the backfill UPDATE is
+// idempotent (it only touches NULL rows), so it is safe to run on
+// every startup.
+func ensureUpdatedAtColumn(db *sql.DB) {
+	rows, err := db.Query("SELECT updated_at FROM files LIMIT 0")
+	if err == nil {
+		rows.Close()
+	} else {
+		if _, err := db.Exec("ALTER TABLE files ADD COLUMN updated_at BIGINT"); err != nil {
+			return
+		}
+	}
+	_, _ = db.Exec("UPDATE files SET updated_at = created_at WHERE updated_at IS NULL")
+}
+
 // ensureFolderIDColumn adds files.folder_id to databases created
 // before v0.5.0. Same probe-then-ALTER pattern as
 // ensurePublicEndpointColumn; the folders table itself comes from
@@ -402,8 +426,8 @@ func migrateSQLite(db *sql.DB) error {
 }
 
 const backendColumns = "name, endpoint, bucket, region, capacity_bytes, public_endpoint"
-const fileColumns = "id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, version, expires_at, deleted_at, overwrite_snapshot"
-const fileListColumns = "id, name, folder_id, size, content_type, backend, bucket, obj_key, status, starred, created_at, version, deleted_at"
+const fileColumns = "id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, updated_at, version, expires_at, deleted_at, overwrite_snapshot"
+const fileListColumns = "id, name, folder_id, size, content_type, backend, bucket, obj_key, status, starred, created_at, updated_at, version, deleted_at"
 const folderColumns = "id, parent_id, name, starred, created_at, updated_at"
 
 func scanBackend(row *sql.Row) (*Backend, error) {
@@ -613,16 +637,24 @@ func parseOverwriteSnapshot(raw sql.NullString) *overwriteSnapshot {
 
 func scanFileRow(rows *sql.Rows) (fileRecord, error) {
 	var f fileRecord
-	var deletedAt, expiresAt sql.NullInt64
+	var deletedAt, expiresAt, updatedAt sql.NullInt64
 	var sha, snap sql.NullString
 	err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt,
-		&f.Version, &expiresAt, &deletedAt, &snap)
+		&updatedAt, &f.Version, &expiresAt, &deletedAt, &snap)
 	if err != nil {
 		return f, err
 	}
 	if sha.Valid {
 		f.SHA256 = sha.String
+	}
+	// updated_at is NULL for rows written before the column
+	// existed and never backfilled; those were last uploaded
+	// when they were created.
+	if updatedAt.Valid {
+		f.UpdatedAt = updatedAt.Int64
+	} else {
+		f.UpdatedAt = f.CreatedAt
 	}
 	if expiresAt.Valid {
 		v := expiresAt.Int64
@@ -640,11 +672,11 @@ func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
 	row := s.db.QueryRow(s.dialect.q(
 		"SELECT "+fileColumns+" FROM files WHERE id=?"), id)
 	var f fileRecord
-	var deletedAt, expiresAt sql.NullInt64
+	var deletedAt, expiresAt, updatedAt sql.NullInt64
 	var sha, snap sql.NullString
 	err := row.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &sha, &f.ContentType,
 		&f.Backend, &f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt,
-		&f.Version, &expiresAt, &deletedAt, &snap)
+		&updatedAt, &f.Version, &expiresAt, &deletedAt, &snap)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -653,6 +685,11 @@ func (s *sqlStore) GetFile(id string) (*fileRecord, error) {
 	}
 	if sha.Valid {
 		f.SHA256 = sha.String
+	}
+	if updatedAt.Valid {
+		f.UpdatedAt = updatedAt.Int64
+	} else {
+		f.UpdatedAt = f.CreatedAt
 	}
 	if expiresAt.Valid {
 		v := expiresAt.Int64
@@ -800,10 +837,15 @@ func (s *sqlStore) ListFiles(trash bool) ([]FileRow, error) {
 	var out []FileRow
 	for rows.Next() {
 		var f FileRow
-		var deletedAt sql.NullInt64
+		var deletedAt, updatedAt sql.NullInt64
 		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
-			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &updatedAt, &f.Version, &deletedAt); err != nil {
 			return nil, err
+		}
+		if updatedAt.Valid {
+			f.UpdatedAt = updatedAt.Int64
+		} else {
+			f.UpdatedAt = f.CreatedAt
 		}
 		if deletedAt.Valid {
 			v := deletedAt.Int64
@@ -823,9 +865,9 @@ func (s *sqlStore) CreateFile(f *fileRecord) error {
 	// failed its NOT NULL constraint). The same hazard applies to
 	// the backends upsert and the folders insert below.
 	_, err := s.db.Exec(s.dialect.q(
-		"INSERT INTO files (id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, version, expires_at, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+		"INSERT INTO files (id, name, folder_id, size, sha256, content_type, backend, bucket, obj_key, status, starred, created_at, updated_at, version, expires_at, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
 		f.ID, f.Name, f.FolderID, f.Size, nullableString(f.SHA256), f.ContentType,
-		f.Backend, f.Bucket, f.ObjKey, f.Status, f.Starred, f.CreatedAt, f.Version,
+		f.Backend, f.Bucket, f.ObjKey, f.Status, f.Starred, f.CreatedAt, f.CreatedAt, f.Version,
 		nullableInt(f.ExpiresAt), nullableInt(f.DeletedAt))
 	return err
 }
@@ -864,10 +906,16 @@ func (s *sqlStore) conditionalUpdate(query string, args ...any) (applied bool, e
 
 func (s *sqlStore) CompleteFile(id string) (bool, error) {
 	// Publishing the new version clears the overwrite snapshot:
-	// there is no previous file to restore any more.
+	// there is no previous file to restore any more. When the row
+	// carries a snapshot this completion publishes an overwrite,
+	// so updated_at refreshes to the latest upload time; the CASE
+	// reads the pre-update snapshot (all SET expressions see the
+	// old row). A new file has a NULL snapshot and keeps the
+	// updated_at set at creation. created_at is never changed.
 	applied, err := s.conditionalUpdate(
-		"UPDATE files SET status='completed', expires_at=NULL, overwrite_snapshot=NULL "+
-			"WHERE id=? AND status IN ('initiated','multipart')", id)
+		"UPDATE files SET status='completed', expires_at=NULL, overwrite_snapshot=NULL, "+
+			"updated_at=CASE WHEN overwrite_snapshot IS NOT NULL THEN ? ELSE updated_at END "+
+			"WHERE id=? AND status IN ('initiated','multipart')", time.Now().Unix(), id)
 	if err != nil {
 		return false, err
 	}
@@ -1055,10 +1103,15 @@ func (s *sqlStore) ListBackendFiles(backend string) ([]FileRow, error) {
 	var out []FileRow
 	for rows.Next() {
 		var f FileRow
-		var deletedAt sql.NullInt64
+		var deletedAt, updatedAt sql.NullInt64
 		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
-			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &updatedAt, &f.Version, &deletedAt); err != nil {
 			return nil, err
+		}
+		if updatedAt.Valid {
+			f.UpdatedAt = updatedAt.Int64
+		} else {
+			f.UpdatedAt = f.CreatedAt
 		}
 		if deletedAt.Valid {
 			v := deletedAt.Int64
@@ -1239,10 +1292,15 @@ func (s *sqlStore) ListAllFiles() ([]FileRow, error) {
 	var out []FileRow
 	for rows.Next() {
 		var f FileRow
-		var deletedAt sql.NullInt64
+		var deletedAt, updatedAt sql.NullInt64
 		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
-			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &f.Version, &deletedAt); err != nil {
+			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &updatedAt, &f.Version, &deletedAt); err != nil {
 			return nil, err
+		}
+		if updatedAt.Valid {
+			f.UpdatedAt = updatedAt.Int64
+		} else {
+			f.UpdatedAt = f.CreatedAt
 		}
 		if deletedAt.Valid {
 			v := deletedAt.Int64

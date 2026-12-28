@@ -123,20 +123,21 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
   --font-sans: "Inter", -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-  /* v0.14.9 size tokens (design draft): capacity figures + button font.
+  /* Typography standard v1 (typography-standard-v1.md): capacity
+     figures + button font. The design draft is no longer the size
+     source; this standard is.
      NOTE: --text-button is defined here as the documented token, but
-     button.tsx uses text-[13.5px] instead of the text-button class:
+     button.tsx uses text-sm instead of the text-button class:
      tailwind-merge (cn) classifies a bare text-<name> utility as a
      text-COLOUR class, so it drops text-button when merged with a
      variant's text colour (text-primary-foreground / text-white /
      text-secondary-foreground) — verified with the project's
-     tailwind-merge. The arbitrary text-[13.5px] is classified as a
-     font size and survives the merge. The capacity tokens are safe
-     as text-capacity-* classes because their call sites use plain
-     className strings, never cn(). */
-  --text-capacity-xl: 40px;
-  --text-capacity-md: 24px;
-  --text-button: 13.5px;
+     tailwind-merge. text-sm is a font-size utility and survives the
+     merge. The capacity tokens are safe as text-capacity-* classes
+     because their call sites use plain className strings, never cn(). */
+  --text-capacity-xl: 32px;
+  --text-capacity-md: 20px;
+  --text-button: 14px;
 }
 
 /* Page mount: a short fade-up. Applied to <main>'s inner wrapper,

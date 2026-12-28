@@ -1186,6 +1186,66 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 	})
 
+	t.Run("UpdatedAtOnCreateAndOverwrite", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c17", Endpoint: "https://c17.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+		now := time.Now().Unix()
+		old := now - 3600
+		// A live file created an hour ago: updated_at equals
+		// created_at until the file is overwritten.
+		f := newFile("c17-f1", "c17", 100, "completed", old, nil)
+		f.Name = "a.txt"
+		f.SHA256 = "oldsha"
+		if err := s.CreateFile(f); err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		got, err := s.GetFile("c17-f1")
+		if err != nil || got.UpdatedAt != old || got.CreatedAt != old {
+			t.Fatalf("create must set updated_at=created_at=%d, got %+v err %v", old, got, err)
+		}
+		// Completing a NEW file leaves both times alone.
+		g := newFile("c17-f2", "c17", 50, "initiated", old, ptrInt64(now+900))
+		g.Name = "b.txt"
+		if err := s.CreateFile(g); err != nil {
+			t.Fatalf("CreateFile intent: %v", err)
+		}
+		if applied, err := s.CompleteFile("c17-f2"); err != nil || !applied {
+			t.Fatalf("CompleteFile new: applied=%v err=%v", applied, err)
+		}
+		got, err = s.GetFile("c17-f2")
+		if err != nil || got.UpdatedAt != old || got.CreatedAt != old {
+			t.Fatalf("new-file complete must keep updated_at=created_at=%d, got %+v err %v", old, got, err)
+		}
+		// BeginOverwrite must NOT refresh updated_at: an
+		// abandoned overwrite leaves the live file (and its
+		// times) untouched.
+		if err := s.BeginOverwrite("c17-f1", "initiated", 150, "newsha", "text/plain", now+900); err != nil {
+			t.Fatalf("BeginOverwrite: %v", err)
+		}
+		got, err = s.GetFile("c17-f1")
+		if err != nil || got.UpdatedAt != old || got.CreatedAt != old {
+			t.Fatalf("BeginOverwrite must keep updated_at=created_at=%d, got %+v err %v", old, got, err)
+		}
+		// Completing the overwrite publishes the new version,
+		// refreshes updated_at to the latest upload time, and
+		// leaves created_at at the first upload time.
+		before := time.Now().Unix()
+		if applied, err := s.CompleteFile("c17-f1"); err != nil || !applied {
+			t.Fatalf("CompleteFile overwrite: applied=%v err=%v", applied, err)
+		}
+		after := time.Now().Unix()
+		got, err = s.GetFile("c17-f1")
+		if err != nil || got.UpdatedAt < before || got.UpdatedAt > after {
+			t.Fatalf("overwrite complete must set updated_at within [%d,%d], got %+v err %v", before, after, got, err)
+		}
+		if got.CreatedAt != old {
+			t.Fatalf("overwrite complete must keep created_at=%d, got %+v", old, got)
+		}
+		if got.Version != 2 || got.Size != 150 || got.SHA256 != "newsha" || got.Status != "completed" {
+			t.Fatalf("overwrite complete must publish new version: %+v", got)
+		}
+	})
+
 	t.Run("AuditCount", func(t *testing.T) {
 		s := newStore(t)
 		now := time.Now().Unix()
