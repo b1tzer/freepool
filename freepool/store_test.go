@@ -48,6 +48,8 @@ func insertFile(t *testing.T, s Store, id, backend string, size int64, status st
 // free space; a backend with no effective room is skipped; nothing
 // fits -> nil.
 func TestPlacementBestFit(t *testing.T) {
+	// Exercise the 85% cap explicitly; the default is 100% (no reserve).
+	setWriteStopFraction(t, 0.85)
 	s := testStore(t)
 	saveBackends(t, s,
 		Backend{Name: "r2", Endpoint: "https://r2.example", Bucket: "b", Region: "auto", CapacityBytes: 1000},
@@ -83,6 +85,8 @@ func TestPlacementBestFit(t *testing.T) {
 // first; a file bigger than U3's remaining effective space overflows
 // to Garage. 85% write-stop still applies.
 func TestPlacementBestFitRealBackendsAndWriteStop(t *testing.T) {
+	// Exercise the 85% cap explicitly; the default is 100% (no reserve).
+	setWriteStopFraction(t, 0.85)
 	s := testStore(t)
 	saveBackends(t, s,
 		Backend{Name: "u3", Endpoint: "https://u3.altare.global", Bucket: "b", Region: "auto", CapacityBytes: 10 * 1024 * 1024 * 1024},

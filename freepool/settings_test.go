@@ -118,9 +118,9 @@ func TestSettingsValidate(t *testing.T) {
 		t.Fatal("fraction 0.4 should fail")
 	}
 	st = defaultSettings()
-	st.WriteStopFraction = 0.96
+	st.WriteStopFraction = 1.01
 	if err := validateSettings(st); err == nil {
-		t.Fatal("fraction 0.96 should fail")
+		t.Fatal("fraction 1.01 should fail")
 	}
 	st = defaultSettings()
 	st.TrashRetentionDays = 0
@@ -146,8 +146,7 @@ func TestSettingsValidate(t *testing.T) {
 
 // resetSettingsCache restores the default settings cache when the
 // test ends. The cache is a process-global; a test that saves a
-// 0.9 write-stop fraction must not leak it into the placement
-// tests, which assume the 0.85 default.
+// 0.9 write-stop fraction must not leak it into other tests.
 func resetSettingsCache(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -155,6 +154,18 @@ func resetSettingsCache(t *testing.T) {
 		settingsCache.s = defaultSettings()
 		settingsCache.Unlock()
 	})
+}
+
+// setWriteStopFraction sets the cached write-stop fraction for a
+// test and restores the default when the test ends. Placement tests
+// that exercise the 85% cap use this instead of relying on the
+// default (which is 100%, i.e. no reserve).
+func setWriteStopFraction(t *testing.T, f float64) {
+	t.Helper()
+	resetSettingsCache(t)
+	settingsCache.Lock()
+	settingsCache.s.WriteStopFraction = f
+	settingsCache.Unlock()
 }
 
 func TestSettingsSaveLoadAndCache(t *testing.T) {

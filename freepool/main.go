@@ -12,9 +12,10 @@
 //
 // Business trade-offs (locked 2026-12-14, see ../MVP-DESIGN.md §2;
 // placement changed to best-fit on 2026-12-16, see store.go):
-// whole-file single-backend placement, best-fit placement with an 85%
-// hard write-stop, two-phase upload with a 15-minute lease, copy-on-write
-// versions, soft-delete to a 7-day trash (reconcile physically purges
+// whole-file single-backend placement, best-fit placement with a
+// configurable write-stop (default 100%, i.e. no reserve), two-phase
+// upload with a 15-minute lease, copy-on-write versions, soft-delete
+// to a 7-day trash (reconcile physically purges
 // trash past 7 days; trash can also be purged by hand), metadata-only
 // folders (v0.5.0: folders are rows in the metadata store, files
 // carry folder_id, object keys are flat file ids — see folders.go),
