@@ -146,7 +146,7 @@ export function FileToolbar({
           <input
             value={search ?? ""}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder={searchPlaceholder || "搜索当前目录的文件名…"}
+            placeholder={searchPlaceholder}
             className="border-input flex h-9 w-full rounded-md border bg-transparent pl-8 pr-3 text-sm shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]"
           />
         </div>
