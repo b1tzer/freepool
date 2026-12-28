@@ -11,7 +11,7 @@
 // control at all.
 //
 // Backend scope is a single dropdown (not flat pills): the button
-// is 158px wide and shows the current scope, default 全部后端.
+// is 158px wide and shows the current scope, default 全部.
 import {
   Check,
   ChevronDown,
@@ -78,7 +78,7 @@ export function FileToolbar({
   hint?: string;
   extra?: ReactNode;
 }) {
-  const scopeLabel = scope ? (backends?.find((b) => b.name === scope)?.name ?? scope) : "全部后端";
+  const scopeLabel = scope ? (backends?.find((b) => b.name === scope)?.name ?? scope) : "全部";
   return (
     <div className="flex flex-wrap items-center gap-2">
       {onUploadClick && (
@@ -122,7 +122,7 @@ export function FileToolbar({
             <DropdownMenuContent align="start" className="w-72">
               <DropdownMenuItem onClick={() => onScopeChange("")}>
                 <span className="flex flex-1 items-center gap-2">
-                  全部后端
+                  全部
                 </span>
                 {!scope && <Check className="size-4 text-primary" />}
               </DropdownMenuItem>
