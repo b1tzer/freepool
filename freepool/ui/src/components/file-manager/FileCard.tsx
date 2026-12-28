@@ -4,6 +4,8 @@
 // at the card top-right, left of the menu button, and is always
 // rendered so starring never shifts layout. Size stays under the
 // name (no columns here, no duplication).
+import { useState } from "react";
+
 import { cn } from "@/lib/utils";
 import { fmtSize } from "@/lib/utils";
 import { FileMenuButton } from "./FileContextMenu";
@@ -52,18 +54,17 @@ export function FileCard({
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
+  // While this card is being dragged its source dims slightly;
+  // the drag ghost itself is the chip set in FileList.
+  const [dragging, setDragging] = useState(false);
   const meta =
     item.kind === "folder"
       ? `${fmtSize(item.size)} · ${item.count ?? 0} 个文件`
-      : item.backend
-        ? `${fmtSize(item.size)} · ${item.backend}`
-        : fmtSize(item.size);
+      : fmtSize(item.size);
   return (
     <div
       data-item-id={item.id}
       data-drop-folder-id={item.kind === "folder" ? item.id : undefined}
-      draggable={!readOnly && selectable}
-      onDragStart={(e) => onDragStartItem(item, e)}
       onDragOver={
         item.kind === "folder"
           ? (e) => {
@@ -85,6 +86,7 @@ export function FileCard({
       className={cn(
         "group relative flex cursor-pointer flex-col gap-2 rounded-xl border p-3 transition-colors hover:border-primary/40 hover:bg-accent/40",
         selected && "border-primary/60 bg-primary/5",
+        dragging && "opacity-60",
         isDropTarget && "border-primary/60 bg-primary/10 outline-2 outline-primary/40",
       )}
       onClick={() => onSelect(item)}
@@ -117,7 +119,23 @@ export function FileCard({
         <FileMenuButton items={menuItems} onAction={(a) => onAction(item, a)} />
       </span>
       {item.kind === "folder" ? <FolderBadge size="lg" /> : <FileTypeIcon name={item.name} contentType={item.contentType} size="lg" />}
-      <span className="w-full truncate text-sm font-medium" title={item.name}>
+      {/* Only the file NAME is a drag-to-move handle: pressing
+          anywhere else on the card starts a rubber-band box
+          (see FileList). */}
+      <span
+        className={cn(
+          "w-full truncate text-sm font-medium",
+          !readOnly && selectable && "cursor-grab active:cursor-grabbing",
+        )}
+        title={item.name}
+        data-drag-handle
+        draggable={!readOnly && selectable}
+        onDragStart={(e) => {
+          setDragging(true);
+          onDragStartItem(item, e);
+        }}
+        onDragEnd={() => setDragging(false)}
+      >
         {item.name}
       </span>
       <span className="text-xs text-muted-foreground tabular-nums">{meta}</span>

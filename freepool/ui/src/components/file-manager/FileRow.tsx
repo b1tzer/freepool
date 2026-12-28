@@ -1,5 +1,5 @@
 // One list row for every file surface. Columns (desktop):
-// 34px checkbox, name, 36px star, 100px size, 104px backend,
+// 34px checkbox, name, 36px star, 100px size,
 // 142px time, 70px row-end. Mobile shows only checkbox, name and
 // star — the other columns hide and a compact "size · time" line
 // appears under the name. The name is a single truncated line;
@@ -10,6 +10,8 @@
 // Interaction: single-click selects, double-click opens a folder
 // or renames a file (the page decides), F2 renames (handled in
 // FileList). Dragging a row onto a folder or a breadcrumb moves it.
+import { useState } from "react";
+
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { fmtSize, fmtTime, fmtTimeRelative, fmtTimeShort } from "@/lib/utils";
@@ -63,6 +65,9 @@ export function FileRow({
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
+  // While this row is being dragged its source dims slightly;
+  // the drag ghost itself is the chip set in FileList.
+  const [dragging, setDragging] = useState(false);
   // List time is the last upload time; rows written before
   // updated_at existed fall back to the creation time. Trash
   // shows when the file was deleted instead.
@@ -77,8 +82,6 @@ export function FileRow({
       data-item-id={item.id}
       data-state={selected ? "selected" : undefined}
       data-drop-folder-id={item.kind === "folder" ? item.id : undefined}
-      draggable={!readOnly && selectable}
-      onDragStart={(e) => onDragStartItem(item, e)}
       onDragOver={
         item.kind === "folder"
           ? (e) => {
@@ -101,7 +104,7 @@ export function FileRow({
           : undefined
       }
       onTouchStart={(e) => onTouchStartItem(item, e)}
-      className={cn("group", isDropTarget && "bg-primary/10 outline-2 outline-primary/40")}
+      className={cn("group", dragging && "opacity-60", isDropTarget && "bg-primary/10 outline-2 outline-primary/40")}
       onClick={() => onSelect(item)}
       onDoubleClick={() => onDoubleClick(item)}
       onContextMenu={(e) => {
@@ -131,7 +134,22 @@ export function FileRow({
             <FileTypeIcon name={item.name} contentType={item.contentType} size="sm" />
           )}
           <span className="min-w-0">
-            <span className="block truncate font-medium">
+            {/* Only the file NAME is a drag-to-move handle: pressing
+                anywhere else on the row starts a rubber-band box
+                (see FileList). */}
+            <span
+              className={cn(
+                "block truncate font-medium",
+                !readOnly && selectable && "cursor-grab active:cursor-grabbing",
+              )}
+              data-drag-handle
+              draggable={!readOnly && selectable}
+              onDragStart={(e) => {
+                setDragging(true);
+                onDragStartItem(item, e);
+              }}
+              onDragEnd={() => setDragging(false)}
+            >
               {item.name}
               {item.kind === "folder" && item.count !== undefined && (
                 <span className="ml-2 text-xs font-normal text-muted-foreground">{item.count} 个文件</span>
@@ -153,7 +171,6 @@ export function FileRow({
         />
       </TableCell>
       <TableCell className="hidden w-[100px] tabular-nums md:table-cell">{fmtSize(item.size)}</TableCell>
-      <TableCell className="hidden w-[104px] truncate md:table-cell">{item.backend || "—"}</TableCell>
       <TableCell className="hidden w-[142px] tabular-nums md:table-cell">
         {timeValue ? fmtTimeCell(timeValue) : ""}
       </TableCell>

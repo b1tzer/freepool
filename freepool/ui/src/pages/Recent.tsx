@@ -51,7 +51,6 @@ export function RecentPage({
 }) {
   const [items, setItems] = useState<FileItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<FileSortKey>("time");
   const [sortDesc, setSortDesc] = useState(true);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
@@ -95,9 +94,8 @@ export function RecentPage({
     }
   };
 
-  const q = search.trim().toLowerCase();
   const filtered = useMemo(() => {
-    const list = items.filter((f) => !q || f.name.toLowerCase().includes(q));
+    const list = [...items];
     const cmp =
       sortKey === "name"
         ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
@@ -105,7 +103,7 @@ export function RecentPage({
           ? (a: FileItem, b: FileItem) => a.size - b.size
           : (a: FileItem, b: FileItem) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [items, q, sortKey, sortDesc]);
+  }, [items, sortKey, sortDesc]);
 
   const groups = useMemo(() => {
     const map = new Map<string, FileItem[]>();
@@ -122,9 +120,6 @@ export function RecentPage({
     <div className="flex flex-col gap-4">
       <FileToolbar
         readOnly={readOnly}
-        search={search}
-        onSearchChange={setSearch}
-        searchPlaceholder="搜索最近使用的文件…"
         sortKey={sortKey}
         onSortKeyChange={setSortKey}
         sortDesc={sortDesc}
@@ -137,8 +132,8 @@ export function RecentPage({
       {groups.length === 0 && !loading ? (
         <EmptyState
           icon={Clock}
-          title={q ? "没有匹配的文件" : "暂无最近使用的文件"}
-          description={q ? "换个关键词再试。" : "打开或上传文件后，这里会列出最近使用的内容。"}
+          title="暂无最近使用的文件"
+          description="打开或上传文件后，这里会列出最近使用的内容。"
         />
       ) : (
         groups.map((g) => (

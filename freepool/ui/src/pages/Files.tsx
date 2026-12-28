@@ -25,6 +25,7 @@ import {
   MoveDialog,
   RenameDialog,
   fileItemFromRow,
+  filterMoveTargets,
   folderItemFromEntry,
   formatConflictItem,
   validateFolderName,
@@ -82,7 +83,6 @@ export function FilesPage({
   const [folderId, setFolderId] = useState("");
   const [view, setView] = useState<FolderView | null>(null);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<FileSortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
   const [scopeBackends, setScopeBackends] = useState<ScopeBackend[]>([]);
@@ -408,21 +408,18 @@ export function FilesPage({
     setUploadConflicts(null);
   };
 
-  const q = search.trim().toLowerCase();
   const folders = useMemo(() => {
-    const list = (view?.folders || []).filter((f) => !q || f.name.toLowerCase().includes(q));
+    const list = [...(view?.folders || [])];
     const cmp =
       sortKey === "size"
         ? (a: (typeof list)[number], b: (typeof list)[number]) => a.size - b.size
         : (a: (typeof list)[number], b: (typeof list)[number]) => a.name.localeCompare(b.name, "zh");
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [view, q, sortKey, sortDesc]);
+  }, [view, sortKey, sortDesc]);
   const files = useMemo(() => {
     // A backend scope filters files client-side; folders stay
     // navigable (their contents filter the same way once opened).
-    const list = (view?.files || []).filter(
-      (f) => (!q || f.name.toLowerCase().includes(q)) && (!backendScope || f.backend === backendScope),
-    );
+    const list = (view?.files || []).filter((f) => !backendScope || f.backend === backendScope);
     const cmp =
       sortKey === "name"
         ? (a: FileRow, b: FileRow) => a.name.localeCompare(b.name, "zh")
@@ -430,7 +427,7 @@ export function FilesPage({
           ? (a: FileRow, b: FileRow) => a.size - b.size
           : (a: FileRow, b: FileRow) => (a.updated_at || a.created_at) - (b.updated_at || b.created_at);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [view, q, sortKey, sortDesc, backendScope]);
+  }, [view, sortKey, sortDesc, backendScope]);
 
   const items: FileItem[] = useMemo(
     () => [...folders.map(folderItemFromEntry), ...files.map(fileItemFromRow)],
@@ -505,13 +502,16 @@ export function FilesPage({
   };
 
   // Breadcrumb drop: the dragged ids travel on the drag event
-  // (FileList sets them on dragstart).
+  // (FileList sets them on dragstart). A drop that changes
+  // nothing (already in this folder, or a folder onto itself)
+  // makes no request at all.
   const handleBreadcrumbDrop = (id: string, e: React.DragEvent) => {
     setDropTargetId(null);
     try {
       const ids = JSON.parse(e.dataTransfer.getData("text/freepool-items") || "[]") as string[];
       const targets = items.filter((i) => ids.includes(i.id));
-      if (targets.length > 0) void doMoveItems(targets, id);
+      const toMove = filterMoveTargets(targets, id, folderId);
+      if (toMove.length > 0) void doMoveItems(toMove, id);
     } catch {
       // Not a file drag — ignore.
     }
@@ -538,8 +538,6 @@ export function FilesPage({
         backends={scopeBackends}
         scope={backendScope}
         onScopeChange={onBackendScopeChange}
-        search={search}
-        onSearchChange={setSearch}
         sortKey={sortKey}
         onSortKeyChange={setSortKey}
         sortDesc={sortDesc}
@@ -564,17 +562,15 @@ export function FilesPage({
         empty={
           <EmptyState
             icon={FolderIcon}
-            title={q ? "没有匹配的文件" : "这个目录是空的"}
-            description={q ? "换个关键词再试。" : "暂无文件。"}
+            title="这个目录是空的"
+            description="暂无文件。"
             action={
-              !q ? (
-                <RoButton readOnly={readOnly}>
-                  <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
-                    <Upload className="size-4" />
-                    选择文件上传
-                  </Button>
-                </RoButton>
-              ) : undefined
+              <RoButton readOnly={readOnly}>
+                <Button disabled={readOnly} onClick={() => fileInputRef.current?.click()}>
+                  <Upload className="size-4" />
+                  选择文件上传
+                </Button>
+              </RoButton>
             }
           />
         }
@@ -589,6 +585,7 @@ export function FilesPage({
         onDragTargetChange={setDropTargetId}
         dropTargetId={dropTargetId}
         preselect={preselect}
+        currentFolderId={folderId}
       />
 
       {/* Drop zone: full-width, ~198px tall on desktop, clickable

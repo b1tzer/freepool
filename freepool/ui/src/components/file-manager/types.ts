@@ -111,6 +111,23 @@ export function fileItemFromSearch(r: SearchResult): FileItem {
   };
 }
 
+// Drop no-op filter: keep only the items that would actually
+// change location when dropped on targetId. An item already in
+// the target folder, and a folder dropped onto itself, change
+// nothing — dropping them must not call the move API at all.
+// The parent of an item is its folderId when present (files
+// carry it); otherwise it is the folder being viewed
+// (currentFolderId, "" = root). Items whose parent is unknown
+// are kept: the server is the final check.
+export function filterMoveTargets(items: FileItem[], targetId: string, currentFolderId?: string): FileItem[] {
+  return items.filter((it) => {
+    if (it.kind === "folder" && it.id === targetId) return false;
+    const parent = it.folderId ?? currentFolderId;
+    if (parent !== undefined && parent === targetId) return false;
+    return true;
+  });
+}
+
 export interface FileMenuItem {
   id: FileMenuAction;
   label: string;

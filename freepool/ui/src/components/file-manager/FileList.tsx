@@ -8,9 +8,10 @@
 // Selection: checkboxes on rows/cards (visible on hover, always
 // visible once anything is selected), Shift-click selects a range,
 // header checkbox selects all, single-click selects one item.
-// Blank-area drag draws a rubber-band box (plain drag replaces
-// the selection, Ctrl/⌘ appends, Shift range-appends, Esc
-// cancels); dragging on an item is drag-to-move instead. The bulk
+// Drag draws a rubber-band box (plain drag replaces the
+// selection, Ctrl/⌘ appends, Shift range-appends, Esc cancels);
+// the box can start anywhere on a row/card except on the file
+// NAME — dragging a name is drag-to-move instead. The bulk
 // bar floats at the bottom-center so selecting never shifts the
 // list layout.
 import { Upload } from "lucide-react";
@@ -29,6 +30,7 @@ import { FileRow } from "./FileRow";
 import {
   fileBulkActions,
   fileMenuItems,
+  filterMoveTargets,
   type FileBulkAction,
   type FileItem,
   type FileMenuAction,
@@ -40,6 +42,51 @@ interface BoxRect {
   y0: number;
   x1: number;
   y1: number;
+}
+
+// Compact drag ghost: a small chip (icon + name, or "N 个项目"
+// for a multi-selection) that tracks the pointer tightly. The
+// browser's default ghost is a snapshot of the whole row and
+// feels detached; this replaces it. The element is created on
+// dragstart, snapshotted by setDragImage, and removed on
+// dragend (plus a safety timeout). Fixed dark colours read in
+// both light and dark mode; the label is set via textContent so
+// file names are never interpreted as HTML.
+const DRAG_CHIP_FILE_ICON =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
+const DRAG_CHIP_FOLDER_ICON =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+
+function createDragChip(label: string, isFolder: boolean): HTMLDivElement {
+  const el = document.createElement("div");
+  el.setAttribute("aria-hidden", "true");
+  el.style.cssText = [
+    "position: fixed",
+    "left: -9999px",
+    "top: 0",
+    "display: inline-flex",
+    "align-items: center",
+    "gap: 6px",
+    "max-width: 320px",
+    "padding: 6px 12px",
+    "border-radius: 9999px",
+    "background: rgba(17, 24, 39, 0.95)",
+    "color: #fff",
+    "border: 1px solid rgba(255, 255, 255, 0.15)",
+    "box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35)",
+    "font: 500 13px/1.4 system-ui, sans-serif",
+    "white-space: nowrap",
+    "pointer-events: none",
+  ].join(";");
+  const icon = document.createElement("span");
+  icon.style.cssText = "display: inline-flex; flex: none;";
+  icon.innerHTML = isFolder ? DRAG_CHIP_FOLDER_ICON : DRAG_CHIP_FILE_ICON;
+  const text = document.createElement("span");
+  text.style.cssText = "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;";
+  text.textContent = label;
+  el.append(icon, text);
+  document.body.appendChild(el);
+  return el;
 }
 
 export function FileList({
@@ -60,6 +107,7 @@ export function FileList({
   dropTargetId,
   preselect,
   timeFormat,
+  currentFolderId,
 }: {
   items: FileItem[];
   variant: FileSurface;
@@ -80,6 +128,11 @@ export function FileList({
   // Relative time ("今天 HH:MM" / "昨天 HH:MM") — only honoured on
   // the Recent surface; every other page keeps the default format.
   timeFormat?: "relative";
+  // The folder being viewed ("" = root). Files passes it so a
+  // folder — which carries no folderId of its own — can be
+  // recognised as already in its current folder on a no-op drop.
+  // Other surfaces leave it unset and rely on item.folderId.
+  currentFolderId?: string;
 }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [lastIndex, setLastIndex] = useState<number | null>(null);
@@ -90,6 +143,10 @@ export function FileList({
   const [touchDrag, setTouchDrag] = useState<{ ids: string[]; x: number; y: number; targetId: string | null } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const boxStartRef = useRef<{ x: number; y: number; append: boolean } | null>(null);
+  // Set when a real rubber-band drag finishes: the click that fires
+  // after mouseup on the row under the pointer must not collapse
+  // the box selection to that one row.
+  const suppressNextSelectRef = useRef(false);
   const touchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; item: FileItem } | null>(null);
   const touchDragRef = useRef<typeof touchDrag>(null);
@@ -205,6 +262,19 @@ export function FileList({
       setLastActiveId(item.id);
     }
     const ids = selectedRef.current.has(item.id) ? [...selectedRef.current] : [item.id];
+    // Custom drag ghost: a compact chip (icon + name, or "N 个项目")
+    // that follows the pointer tightly, instead of the browser's
+    // default snapshot of the whole row. The pointer sits just
+    // inside the chip's left edge, vertically centred — the
+    // natural grab point. Native HTML5 DnD is unchanged: the
+    // drop targets still read the ids from dataTransfer.
+    const multi = ids.length > 1;
+    const chip = createDragChip(multi ? `${ids.length} 个项目` : item.name, item.kind === "folder" && !multi);
+    const chipRect = chip.getBoundingClientRect();
+    e.dataTransfer.setDragImage(chip, 14, Math.round(chipRect.height / 2));
+    const cleanupChip = () => chip.remove();
+    (e.currentTarget as HTMLElement | null)?.addEventListener("dragend", cleanupChip, { once: true });
+    window.setTimeout(cleanupChip, 10000);
     e.dataTransfer.setData("text/freepool-items", JSON.stringify(ids));
     e.dataTransfer.effectAllowed = "move";
   };
@@ -226,7 +296,10 @@ export function FileList({
     onDragTargetChange?.(null);
     if (!onMoveItems) return;
     const dragged = e ? draggedFromEvent(e) : selectedItems;
-    if (dragged.length > 0) onMoveItems(dragged, targetId);
+    // A drop that changes nothing (already in the target folder,
+    // or a folder onto itself) makes no request at all.
+    const toMove = filterMoveTargets(dragged, targetId, currentFolderId);
+    if (toMove.length > 0) onMoveItems(toMove, targetId);
   };
 
   // ---- rubber-band selection ----
@@ -238,11 +311,16 @@ export function FileList({
   });
 
   const onContainerMouseDown = (e: React.MouseEvent) => {
+    // Fallback: a stale suppression flag (e.g. the drag ended on
+    // blank area, so no row click consumed it) must never stick.
+    suppressNextSelectRef.current = false;
     if (e.button !== 0 || boxStartRef.current) return;
     const t = e.target as HTMLElement;
-    // Dragging on an item is drag-to-move; interactive elements
-    // keep their own behaviour. Only blank area starts a box.
-    if (t.closest("[data-item-id], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
+    // Only the file NAME is a drag-to-move handle; pressing
+    // anywhere else on a row/card (icon, size, time,
+    // empty row space) starts a rubber-band box. Interactive
+    // elements keep their own behaviour.
+    if (t.closest("[data-drag-handle], button, input, a, select, textarea, th, [role='menu'], [role='menuitem']")) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
     boxStartRef.current = {
@@ -274,6 +352,10 @@ export function FileList({
         if (!start.append) setSelected(new Set());
         return;
       }
+      // A real selection drag: suppress the row click-select that
+      // fires after this mouseup, or it would collapse the box
+      // selection to the row under the pointer.
+      suppressNextSelectRef.current = true;
       const host = containerRef.current;
       if (!host) return;
       const hostRect = host.getBoundingClientRect();
@@ -360,7 +442,10 @@ export function FileList({
       onDragTargetChange?.(null);
       if (drag?.targetId && onMoveItems) {
         const dragged = items.filter((i) => drag.ids.includes(i.id));
-        if (dragged.length > 0) onMoveItems(dragged, drag.targetId);
+        // A drop that changes nothing (already in the target
+        // folder, or a folder onto itself) makes no request at all.
+        const toMove = filterMoveTargets(dragged, drag.targetId, currentFolderId);
+        if (toMove.length > 0) onMoveItems(toMove, drag.targetId);
       }
     };
     window.addEventListener("touchmove", onMove, { passive: false });
@@ -371,7 +456,7 @@ export function FileList({
       window.removeEventListener("touchend", onEnd);
       window.removeEventListener("touchcancel", onEnd);
     };
-  }, [touchDrag !== null, items, onMoveItems, onDragTargetChange]);
+  }, [touchDrag !== null, items, onMoveItems, onDragTargetChange, currentFolderId]);
 
   // Cancel a pending long-press when the finger moves (scroll) or lifts.
   useEffect(() => {
@@ -410,7 +495,18 @@ export function FileList({
     selectionActive,
     timeFormat: variant === "recent" ? timeFormat : undefined,
     onToggleSelect: (_it: FileItem, e: React.MouseEvent) => toggleSelect(item, i, e),
-    onSelect: selectOne,
+    // After a real rubber-band drag, the click that fires on the
+    // row under the pointer is swallowed here (and the flag
+    // cleared) so the box selection is not collapsed to one row.
+    // A plain click never sets the flag, so it still selects just
+    // this row.
+    onSelect: (it: FileItem) => {
+      if (suppressNextSelectRef.current) {
+        suppressNextSelectRef.current = false;
+        return;
+      }
+      selectOne(it);
+    },
     onDoubleClick,
     onAction,
     onToggleStar,
@@ -476,7 +572,6 @@ export function FileList({
                     <span className="sr-only">星标</span>
                   </TableHead>
                   <TableHead className="hidden w-[100px] md:table-cell">大小</TableHead>
-                  <TableHead className="hidden w-[104px] md:table-cell">后端</TableHead>
                   <TableHead className="hidden w-[142px] md:table-cell">
                     {variant === "trash" ? "删除时间" : "时间"}
                   </TableHead>

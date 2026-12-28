@@ -31,7 +31,6 @@ export function StarredPage({
 }) {
   const [items, setItems] = useState<FileItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<FileSortKey>("name");
   const [sortDesc, setSortDesc] = useState(false);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
@@ -75,9 +74,8 @@ export function StarredPage({
     }
   };
 
-  const q = search.trim().toLowerCase();
   const filtered = useMemo(() => {
-    const list = items.filter((f) => !q || f.name.toLowerCase().includes(q));
+    const list = [...items];
     const cmp =
       sortKey === "name"
         ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
@@ -85,15 +83,12 @@ export function StarredPage({
           ? (a: FileItem, b: FileItem) => a.size - b.size
           : (a: FileItem, b: FileItem) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [items, q, sortKey, sortDesc]);
+  }, [items, sortKey, sortDesc]);
 
   return (
     <div className="flex flex-col gap-4">
       <FileToolbar
         readOnly={readOnly}
-        search={search}
-        onSearchChange={setSearch}
-        searchPlaceholder="搜索已加星标的文件…"
         sortKey={sortKey}
         onSortKeyChange={setSortKey}
         sortDesc={sortDesc}
@@ -111,8 +106,8 @@ export function StarredPage({
         empty={
           <EmptyState
             icon={Star}
-            title={q ? "没有匹配的文件" : "还没有加星标的文件"}
-            description={q ? "换个关键词再试。" : "在文件菜单里选择「加星标」，这里会列出来。"}
+            title="还没有加星标的文件"
+            description="在文件菜单里选择「加星标」，这里会列出来。"
           />
         }
         readOnly={readOnly}
