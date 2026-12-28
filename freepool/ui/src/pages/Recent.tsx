@@ -13,7 +13,6 @@ import {
   FileToolbar,
   fileItemFromSearch,
   type FileItem,
-  type FileSortKey,
 } from "@/components/file-manager";
 import { searchFiles } from "@/lib/api";
 import { useFileItemActions } from "./fileActions";
@@ -51,8 +50,6 @@ export function RecentPage({
 }) {
   const [items, setItems] = useState<FileItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [sortKey, setSortKey] = useState<FileSortKey>("time");
-  const [sortDesc, setSortDesc] = useState(true);
   const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
     try {
       return localStorage.getItem("freepool-files-view") === "grid" ? "grid" : "list";
@@ -94,16 +91,14 @@ export function RecentPage({
     }
   };
 
+  // The list is inherently ordered by recency: most recent first,
+  // always. There is no sort control on this page.
   const filtered = useMemo(() => {
     const list = [...items];
-    const cmp =
-      sortKey === "name"
-        ? (a: FileItem, b: FileItem) => a.name.localeCompare(b.name, "zh")
-        : sortKey === "size"
-          ? (a: FileItem, b: FileItem) => a.size - b.size
-          : (a: FileItem, b: FileItem) => (a.updatedAt || a.createdAt) - (b.updatedAt || b.createdAt);
-    return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
-  }, [items, sortKey, sortDesc]);
+    return list.sort(
+      (a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt),
+    );
+  }, [items]);
 
   const groups = useMemo(() => {
     const map = new Map<string, FileItem[]>();
@@ -120,10 +115,6 @@ export function RecentPage({
     <div className="flex flex-col gap-4">
       <FileToolbar
         readOnly={readOnly}
-        sortKey={sortKey}
-        onSortKeyChange={setSortKey}
-        sortDesc={sortDesc}
-        onSortDescChange={setSortDesc}
         viewMode={viewMode}
         onViewModeChange={setViewModePersist}
         showHelp
