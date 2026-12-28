@@ -1,8 +1,8 @@
 // Capacity bar (v0.14.0). Colour by threshold — <70% accent,
-// ≥70% amber, ≥85% red — and NO 85% vertical line: the 85% value
-// is only used for available-capacity math and the read-only
-// decision. Over-limit backends render red with a 只读 badge
-// (see Storage).
+// ≥70% amber, ≥85% red — and NO vertical line at the write-stop:
+// the write-stop fraction is a setting (default 100%) used for
+// available-capacity math and the read-only decision. Over-limit
+// backends render red with a 只读 badge (see Storage).
 //
 // v0.14.5: heightClassName and ariaLabel (overview bar exposes
 // role="img" + 已用容量占比). v0.14.9: all bars are 8px (h-2); the

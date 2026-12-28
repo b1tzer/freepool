@@ -109,6 +109,8 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("BestFitPick", func(t *testing.T) {
+		// Exercise the 85% cap explicitly; the default is 100% (no reserve).
+		setWriteStopFraction(t, 0.85)
 		s := newStore(t)
 		saveBackends(t, s,
 			Backend{Name: "c3-small", Endpoint: "https://s.example", Bucket: "b", Region: "auto", CapacityBytes: 100},
@@ -259,6 +261,8 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("QuotaWriteStop", func(t *testing.T) {
+		// Exercise the 85% cap explicitly; the default is 100% (no reserve).
+		setWriteStopFraction(t, 0.85)
 		s := newStore(t)
 		saveBackends(t, s, Backend{Name: "c6", Endpoint: "https://c6.example", Bucket: "b", Region: "auto", CapacityBytes: 1000})
 		now := time.Now().Unix()

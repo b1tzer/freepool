@@ -24,7 +24,8 @@
 // when empty. API calls are the same as the old Devices page.
 //
 // All numbers come from the quota/backends APIs (effective_free
-// = 85% write-stop capacity − used). No demo numbers anywhere.
+// = write-stop capacity − used; the write-stop fraction is the
+// global 保留空间 setting, default 100%). No demo numbers anywhere.
 import {
   ArrowRightLeft,
   Check,
@@ -90,6 +91,8 @@ import {
   fetchMigration,
   fetchMigrations,
   fetchQuota,
+  fetchSettings,
+  saveSettings,
   testBackend,
 } from "@/lib/api";
 import type {
@@ -170,7 +173,7 @@ export function StoragePage({
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
-  const [stopPct, setStopPct] = useState(85);
+  const [stopPct, setStopPct] = useState(100);
   const [totalUsed, setTotalUsed] = useState(0);
   const [totalCap, setTotalCap] = useState(0);
   const [totalFree, setTotalFree] = useState(0);
@@ -193,6 +196,13 @@ export function StoragePage({
   const [addPort, setAddPort] = useState("3900");
   const [addAdvOpen, setAddAdvOpen] = useState(false);
   const [addCapacityGiB, setAddCapacityGiB] = useState("");
+  // 保留空间 (the global write-stop fraction, surfaced at setup
+  // time). addFracBase is the value loaded from Settings when the
+  // dialog opens ("" = not loaded yet); doAdd saves only when the
+  // slider moved away from it. The setting stays global — there is
+  // no per-device reserve.
+  const [addFracPct, setAddFracPct] = useState("100");
+  const [addFracBase, setAddFracBase] = useState("");
   const [addBucket, setAddBucket] = useState("freepool");
   const [addRegion, setAddRegion] = useState("auto");
   const [addAccessKey, setAddAccessKey] = useState("");
@@ -242,7 +252,7 @@ export function StoragePage({
     setLoading(true);
     try {
       const [q] = await Promise.all([fetchQuota(), loadBackends(), loadJobs()]);
-      setStopPct(Math.round((q.write_stop_fraction ?? 0.85) * 100));
+      setStopPct(Math.round((q.write_stop_fraction ?? 1.0) * 100));
       setTotalCap((q.backends || []).reduce((s, b) => s + b.capacity_bytes, 0));
       setTotalUsed((q.backends || []).reduce((s, b) => s + b.used_bytes, 0));
       setTotalFree((q.backends || []).reduce((s, b) => s + b.effective_free_bytes, 0));
@@ -322,6 +332,8 @@ export function StoragePage({
     setTestResult(null);
     setTestNote("");
     setTestBusy(false);
+    setAddFracPct("100");
+    setAddFracBase("");
   };
 
   // The ⌘K palette's 添加设备 action navigates here with a request
@@ -332,6 +344,28 @@ export function StoragePage({
     setAddOpen(true);
     onAddOpenConsumed?.();
   }, [addOpenRequest, onAddOpenConsumed]);
+
+  // Pre-fill the 保留空间 slider with the current global
+  // write-stop fraction whenever the add dialog opens. If the load
+  // fails the slider stays at the 100% default and doAdd skips
+  // saving the fraction (addFracBase stays "").
+  useEffect(() => {
+    if (!addOpen) return;
+    let cancelled = false;
+    void fetchSettings()
+      .then((d) => {
+        if (cancelled) return;
+        const pct = String(Math.round(d.write_stop_fraction * 100));
+        setAddFracPct(pct);
+        setAddFracBase(pct);
+      })
+      .catch(() => {
+        // Keep the 100% default; the Settings page is the fallback.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [addOpen]);
 
   const nameError = (): string => {
     const n = addName.trim();
@@ -442,9 +476,24 @@ export function StoragePage({
       setAddError("S3 后端必须填写总容量。");
       return;
     }
+    // The 保留空间 slider is a global setting surfaced here; only
+    // validate when it moved away from the loaded value.
+    if (addFracBase !== "" && addFracPct !== addFracBase) {
+      const frac = parseFloat(addFracPct) / 100;
+      if (!(frac >= 0.5 && frac <= 1.0)) {
+        setAddError("保留空间要在 50–100 之间。");
+        return;
+      }
+    }
     setAddSaving(true);
     setAddError("");
     try {
+      // Save a changed global 保留空间 first; the setting stays
+      // global, the dialog only surfaces it at setup time.
+      if (addFracBase !== "" && addFracPct !== addFracBase) {
+        await saveSettings({ write_stop_fraction: parseFloat(addFracPct) / 100 });
+        setAddFracBase(addFracPct);
+      }
       const r = await createBackend({
         kind: addKind,
         name,
@@ -994,7 +1043,7 @@ export function StoragePage({
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-muted-foreground">写入上限</dt>
-                      <dd className="tabular-nums">{fmtGiB(detail.effective_capacity_bytes)} (85%)</dd>
+                      <dd className="tabular-nums">{fmtGiB(detail.effective_capacity_bytes)} ({stopPct}%)</dd>
                     </div>
                     <div className="flex justify-between gap-2">
                       <dt className="text-muted-foreground">写入状态</dt>
@@ -1291,6 +1340,34 @@ export function StoragePage({
                   <p className="text-xs text-muted-foreground">S3 无配额查询接口，必须填写总容量。</p>
                 </div>
               )}
+              <div className="flex flex-col gap-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <Label htmlFor="add-frac">保留空间（全局）</Label>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      全局设置，适用于全部后端。100% 表示不预留空间，全部容量均可用；后端已用容量达到该比例后停止写入。
+                    </p>
+                  </div>
+                  <span className="shrink-0 rounded-md bg-muted px-2 py-1 text-sm font-medium tabular-nums">
+                    {addFracPct}%
+                  </span>
+                </div>
+                <input
+                  id="add-frac"
+                  type="range"
+                  min={50}
+                  max={100}
+                  step={1}
+                  value={addFracPct}
+                  onChange={(e) => setAddFracPct(e.target.value)}
+                  className="w-full accent-primary"
+                  aria-label="保留空间（全局）"
+                />
+                <div className="flex justify-between text-xs text-muted-foreground">
+                  <span>50%</span>
+                  <span>100%</span>
+                </div>
+              </div>
               {addKind === "s3" && testResult && (
                 <p className={testResult.reachable ? "text-sm text-muted-foreground" : "text-sm text-destructive"}>
                   {testResult.reachable

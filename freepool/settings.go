@@ -55,7 +55,7 @@ const (
 // Defaults: the values a fresh install behaves with before anything
 // is saved. The allowlist defaults are the owner's own accounts.
 const (
-	defaultWriteStopFraction  = 0.85
+	defaultWriteStopFraction  = 1.0
 	defaultTrashRetentionDays = 7
 	defaultAllowGitHub        = "b1tzer"
 	defaultAllowGoogle        = "wk983843@gmail.com"
@@ -269,8 +269,8 @@ func loadSettings(s Store) (Settings, error) {
 	}
 	if fracStr != "" {
 		f, err := strconv.ParseFloat(fracStr, 64)
-		if err != nil || f < 0.5 || f > 0.95 {
-			return Settings{}, fmt.Errorf("stored %s=%q is out of range 0.5-0.95", keyWriteStopFraction, fracStr)
+		if err != nil || f < 0.5 || f > 1.0 {
+			return Settings{}, fmt.Errorf("stored %s=%q is out of range 0.5-1.0", keyWriteStopFraction, fracStr)
 		}
 		out.WriteStopFraction = f
 	}
@@ -369,8 +369,8 @@ func initSettings(s Store) error {
 // a secret is present — an enabled provider with empty credentials
 // simply cannot start a login; the login endpoint reports that.
 func validateSettings(st Settings) error {
-	if st.WriteStopFraction < 0.5 || st.WriteStopFraction > 0.95 {
-		return fmt.Errorf("write_stop_fraction must be 0.5-0.95")
+	if st.WriteStopFraction < 0.5 || st.WriteStopFraction > 1.0 {
+		return fmt.Errorf("write_stop_fraction must be 0.5-1.0")
 	}
 	if st.TrashRetentionDays < 1 || st.TrashRetentionDays > 90 {
 		return fmt.Errorf("trash_retention_days must be 1-90")

@@ -17,7 +17,6 @@
 import {
   AlertTriangle,
   Clock,
-  Database,
   Ellipsis,
   FolderOpen,
   HardDrive,
@@ -37,6 +36,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CommandPalette } from "@/components/command-palette";
 import { GlobalSearch } from "@/components/GlobalSearch";
 import { CapacityBar } from "@/components/CapacityBar";
+import { Logo } from "@/components/Logo";
 import { UploadTaskList } from "@/components/file-manager";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -147,9 +147,7 @@ function SidebarContent({
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2.5 px-4 pt-5 pb-2">
-        <span className="flex size-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-          <Database className="size-5" />
-        </span>
+        <Logo className="size-9 shrink-0" />
         <div className="leading-tight">
           <p className="text-[15px] font-semibold tracking-tight">FreePool</p>
           <p className="text-xs text-muted-foreground">存储池</p>

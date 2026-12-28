@@ -125,7 +125,7 @@ export function SettingsPage({
   const [allowGh, setAllowGh] = useState("");
   const [allowGg, setAllowGg] = useState("");
   const [verify, setVerify] = useState(true);
-  const [fracPct, setFracPct] = useState("85");
+  const [fracPct, setFracPct] = useState("100");
   const [trashDays, setTrashDays] = useState("7");
   const [davEnabled, setDavEnabled] = useState(false);
   const [davUsername, setDavUsername] = useState("");
@@ -348,8 +348,8 @@ export function SettingsPage({
 
   const doSaveStorage = async () => {
     const frac = parseFloat(fracPct) / 100;
-    if (!(frac >= 0.5 && frac <= 0.98)) {
-      toast.error("停写线要在 50–98 之间。");
+    if (!(frac >= 0.5 && frac <= 1.0)) {
+      toast.error("保留空间要在 50–100 之间。");
       return;
     }
     const days = parseInt(trashDays, 10);
@@ -952,9 +952,9 @@ export function SettingsPage({
         <div className="flex flex-col gap-2">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <p className="text-sm font-medium">写入停止阈值</p>
+              <p className="text-sm font-medium">保留空间</p>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                后端已用容量达到该比例后，停止向该后端写入。
+                100% 表示不预留空间，全部容量均可用；后端已用容量达到该比例后停止写入。
               </p>
             </div>
             <span className="shrink-0 rounded-md bg-muted px-2 py-1 text-sm font-medium tabular-nums">
@@ -965,16 +965,16 @@ export function SettingsPage({
             id="frac"
             type="range"
             min={50}
-            max={98}
+            max={100}
             step={1}
             value={fracPct}
             onChange={(e) => setFracPct(e.target.value)}
             className="w-full accent-primary"
-            aria-label="写入停止阈值"
+            aria-label="保留空间"
           />
           <div className="flex justify-between text-xs text-muted-foreground">
             <span>50%</span>
-            <span>98%</span>
+            <span>100%</span>
           </div>
         </div>
         <div className="h-px bg-border" />

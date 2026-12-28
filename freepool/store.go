@@ -5,7 +5,7 @@ package main
 //
 // The Store interface is the seam every storage backend implements:
 // SQLite (default, embedded), MySQL / PostgreSQL (via database/sql),
-// and Redis (KV). Placement (best-fit), the 85% write-stop and the
+// and Redis (KV). Placement (best-fit), the write-stop reserve and the
 // lease rules are shared code over the interface, so all backends
 // behave the same. Backend credentials are never stored here — they
 // stay in environment variables (see backendCreds in main.go).
@@ -449,8 +449,8 @@ func effectiveFree(store Store, b Backend) (int64, error) {
 
 // pickBackend implements best-fit placement (decided 2026-12-16,
 // superseding the 2026-12-14 tiered rule that preferred Oracle for
-// large files): among backends whose effective free space (85% cap
-// minus used minus reserved) fits the file, pick the one with the
+// large files): among backends whose effective free space (write-stop
+// cap minus used minus reserved) fits the file, pick the one with the
 // SMALLEST effective free space, so small pools fill first and large
 // pools stay available for files only they can hold. A backend only
 // qualifies if its effective free space fits the file; nothing fits

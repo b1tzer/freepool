@@ -9,7 +9,7 @@ package main
 // Protections, in the order they apply:
 //   - Pre-checks before anything moves: destination reachable,
 //     destination != source, total bytes fit in destination
-//     effective free space (85% cap minus used minus reserved,
+//     effective free space (write-stop cap minus used minus reserved,
 //     counting pre-existing unexpired intents), auto mode places
 //     every file by best-fit or refuses with the unplaceable list,
 //     fixed mode refuses with the shortfall, no other migration /
