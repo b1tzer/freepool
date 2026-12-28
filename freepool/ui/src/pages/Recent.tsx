@@ -5,11 +5,12 @@
 // (recent first); if the endpoint is unavailable the page renders
 // its empty state.
 import { Clock } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   EmptyState,
   FileList,
+  FileSelectionBar,
   FileToolbar,
   fileItemFromSearch,
   type FileItem,
@@ -57,6 +58,15 @@ export function RecentPage({
       return "list";
     }
   });
+
+  // Selection (Option B): each date group renders its own
+  // FileList with its own selection, and this page swaps the
+  // single toolbar above the groups for the selection bar while
+  // anything is selected. 取消选择 bumps the nonce and every
+  // FileList clears its set.
+  const [selection, setSelection] = useState<FileItem[]>([]);
+  const [clearSelectionNonce, setClearSelectionNonce] = useState(0);
+  const groupSelectionsRef = useRef(new Map<string, FileItem[]>());
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -111,14 +121,58 @@ export function RecentPage({
     return GROUP_ORDER.filter((g) => map.has(g)).map((g) => ({ label: g, items: map.get(g)! }));
   }, [filtered]);
 
+  // Merge the per-group selections into one, in group order,
+  // dropping items that are no longer in the list (a group that
+  // unmounts after a move/delete cannot report its own cleanup,
+  // so the live filter is what keeps the count honest).
+  const handleGroupSelection = useCallback(
+    (label: string) => (groupItems: FileItem[]) => {
+      const m = groupSelectionsRef.current;
+      if (groupItems.length === 0) m.delete(label);
+      else m.set(label, groupItems);
+      const live = new Set(items.map((i) => i.id));
+      const merged: FileItem[] = [];
+      for (const g of groups) {
+        const arr = m.get(g.label);
+        if (!arr) continue;
+        for (const it of arr) {
+          if (live.has(it.id)) merged.push(it);
+        }
+      }
+      setSelection(merged);
+    },
+    [groups, items],
+  );
+
+  // Drop per-group selections whose group no longer exists, so a
+  // stale entry cannot resurrect a selection if the same items
+  // come back in a later reload.
+  useEffect(() => {
+    const m = groupSelectionsRef.current;
+    const liveGroups = new Set(groups.map((g) => g.label));
+    for (const label of [...m.keys()]) {
+      if (!liveGroups.has(label)) m.delete(label);
+    }
+  }, [groups]);
+
   return (
     <div className="flex flex-col gap-4">
-      <FileToolbar
-        readOnly={readOnly}
-        viewMode={viewMode}
-        onViewModeChange={setViewModePersist}
-        showHelp
-      />
+      {selection.length > 0 ? (
+        <FileSelectionBar
+          items={selection}
+          variant="recent"
+          readOnly={readOnly}
+          onBulkAction={actions.handleBulkAction}
+          onClearSelection={() => setClearSelectionNonce((n) => n + 1)}
+        />
+      ) : (
+        <FileToolbar
+          readOnly={readOnly}
+          viewMode={viewMode}
+          onViewModeChange={setViewModePersist}
+          showHelp
+        />
+      )}
 
       {groups.length === 0 && !loading ? (
         <EmptyState
@@ -143,8 +197,9 @@ export function RecentPage({
               onDoubleClick={actions.handleDoubleClick}
               onAction={actions.handleAction}
               onToggleStar={actions.doStar}
-              onBulkAction={actions.handleBulkAction}
               onMoveItems={actions.moveItems}
+              onSelectionChange={handleGroupSelection(g.label)}
+              clearSelectionNonce={clearSelectionNonce}
             />
           </div>
         ))

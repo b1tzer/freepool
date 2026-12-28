@@ -22,6 +22,7 @@ export { FileTypeIcon, FolderBadge, fileType } from "./FileIcon";
 export { HelpButton, HELP_ITEMS } from "./HelpPopover";
 export { FileList } from "./FileList";
 export { FileRow } from "./FileRow";
+export { FileSelectionBar } from "./FileSelectionBar";
 export { FileToolbar } from "./FileToolbar";
 export type { ScopeBackend } from "./FileToolbar";
 export { StarButton } from "./StarButton";

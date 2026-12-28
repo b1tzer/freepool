@@ -16,6 +16,7 @@ import {
   FileBreadcrumbs,
   FileDetailsDialog,
   FileList,
+  FileSelectionBar,
   FileToolbar,
   fileItemFromRow,
   folderItemFromEntry,
@@ -62,6 +63,12 @@ export function TrashPage({
   const [detailsTarget, setDetailsTarget] = useState<FileItem | null>(null);
   const [sortKey, setSortKey] = useState<FileSortKey>("time");
   const [sortDesc, setSortDesc] = useState(true);
+  // Selection (Option B): FileList reports its selection up and
+  // this page swaps the toolbar above the list for the selection
+  // bar while anything is selected. 取消选择 bumps the nonce and
+  // FileList clears its set.
+  const [selection, setSelection] = useState<FileItem[]>([]);
+  const [clearSelectionNonce, setClearSelectionNonce] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -330,26 +337,36 @@ export function TrashPage({
 
   return (
     <div className="flex flex-col gap-4">
-      <FileToolbar
-        readOnly={readOnly}
-        extra={
-          <RoButton readOnly={readOnly}>
-            <span className="inline-flex gap-2">
-              <Button disabled={readOnly} onClick={() => void doRestoreAll()}>
-                <Undo2 className="size-4" />
-                全部恢复
-              </Button>
-              <Button variant="destructive" disabled={readOnly} onClick={() => setPurgeAllOpen(true)}>
-                <Trash2 className="size-4" />
-                清空回收站
-              </Button>
-            </span>
-          </RoButton>
-        }
-        viewMode={viewMode}
-        onViewModeChange={setViewModePersist}
-        hint="彻底删除会删掉远端文件，无法恢复。"
-      />
+      {selection.length > 0 ? (
+        <FileSelectionBar
+          items={selection}
+          variant="trash"
+          readOnly={readOnly}
+          onBulkAction={handleBulkAction}
+          onClearSelection={() => setClearSelectionNonce((n) => n + 1)}
+        />
+      ) : (
+        <FileToolbar
+          readOnly={readOnly}
+          extra={
+            <RoButton readOnly={readOnly}>
+              <span className="inline-flex gap-2">
+                <Button disabled={readOnly} onClick={() => void doRestoreAll()}>
+                  <Undo2 className="size-4" />
+                  全部恢复
+                </Button>
+                <Button variant="destructive" disabled={readOnly} onClick={() => setPurgeAllOpen(true)}>
+                  <Trash2 className="size-4" />
+                  清空回收站
+                </Button>
+              </span>
+            </RoButton>
+          }
+          viewMode={viewMode}
+          onViewModeChange={setViewModePersist}
+          hint="彻底删除会删掉远端文件，无法恢复。"
+        />
+      )}
 
       <FileBreadcrumbs items={breadcrumb} onNavigate={setFolderId} />
 
@@ -369,10 +386,11 @@ export function TrashPage({
         onDoubleClick={handleOpen}
         onAction={handleAction}
         onToggleStar={doStar}
-        onBulkAction={handleBulkAction}
         onMoveItems={() => {
           toast.error("回收站内不能移动。");
         }}
+        onSelectionChange={setSelection}
+        clearSelectionNonce={clearSelectionNonce}
         sortKey={sortKey}
         sortDesc={sortDesc}
         onSortChange={(key, desc) => {
