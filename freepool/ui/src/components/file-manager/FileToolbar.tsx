@@ -1,8 +1,10 @@
 // One toolbar for every file surface. Each surface renders the
-// subset it needs — upload, new folder, backend scope, search,
-// view toggle, help — in the same order and spacing, so
-// Files, 最近使用, 已加星标, search results and Trash read as one
-// product. Sections a surface doesn't need are simply not passed.
+// subset it needs, grouped left to right so Files, 最近使用,
+// 已加星标, search results and Trash read as one product:
+// left — actions (upload, new folder, extra); middle — search;
+// right (pushed to the far right) — view settings: backend
+// scope, help (?), and the view toggle last. Sections a surface
+// doesn't need are simply not passed.
 //
 // Sorting is NOT a toolbar section: it lives in the list-view
 // column headers (FileList), so the toolbar carries no sort
@@ -96,42 +98,6 @@ export function FileToolbar({
         </RoButton>
       )}
       {extra}
-      {backends && onScopeChange && (
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="outline" className="w-[158px] justify-between" title="后端范围">
-              <span className="truncate">{scopeLabel}</span>
-              <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start" className="w-72">
-            <DropdownMenuItem onClick={() => onScopeChange("")}>
-              <span className="flex flex-1 items-center gap-2">
-                全部后端
-              </span>
-              {!scope && <Check className="size-4 text-primary" />}
-            </DropdownMenuItem>
-            {backends.map((b) => {
-              const Icon = b.kind === "disk" ? Server : Cloud;
-              return (
-                <DropdownMenuItem key={b.name} onClick={() => onScopeChange(b.name)}>
-                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                    <Icon className="size-4 shrink-0 text-muted-foreground" />
-                    <span className="truncate font-medium">{b.name}</span>
-                    <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
-                      {fmtSize(b.usedBytes)}/{fmtSize(b.capacityBytes)}
-                    </span>
-                    {!b.writeAllowed && (
-                      <span className="shrink-0 rounded border px-1 text-[11px] text-destructive">只读</span>
-                    )}
-                  </span>
-                  {scope === b.name && <Check className="size-4 shrink-0 text-primary" />}
-                </DropdownMenuItem>
-              );
-            })}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
       {onSearchChange !== undefined && (
         <div className="relative min-w-44 flex-1 sm:max-w-xs">
           <Search className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -143,30 +109,68 @@ export function FileToolbar({
           />
         </div>
       )}
-      {viewMode && onViewModeChange && (
-        <div className="flex rounded-lg border p-0.5">
-          <Button
-            variant={viewMode === "list" ? "secondary" : "ghost"}
-            onClick={() => onViewModeChange("list")}
-            className="h-7 px-2"
-            title="列表视图"
-          >
-            <List className="size-4" />
-            <span className="sr-only">列表视图</span>
-          </Button>
-          <Button
-            variant={viewMode === "grid" ? "secondary" : "ghost"}
-            onClick={() => onViewModeChange("grid")}
-            className="h-7 px-2"
-            title="网格视图"
-          >
-            <LayoutGrid className="size-4" />
-            <span className="sr-only">网格视图</span>
-          </Button>
-        </div>
-      )}
-      {showHelp && <HelpButton />}
       {hint && <span className={cn("text-xs text-muted-foreground")}>{hint}</span>}
+      <div className="ml-auto flex items-center gap-2">
+        {backends && onScopeChange && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" className="w-[158px] justify-between" title="后端范围">
+                <span className="truncate">{scopeLabel}</span>
+                <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="w-72">
+              <DropdownMenuItem onClick={() => onScopeChange("")}>
+                <span className="flex flex-1 items-center gap-2">
+                  全部后端
+                </span>
+                {!scope && <Check className="size-4 text-primary" />}
+              </DropdownMenuItem>
+              {backends.map((b) => {
+                const Icon = b.kind === "disk" ? Server : Cloud;
+                return (
+                  <DropdownMenuItem key={b.name} onClick={() => onScopeChange(b.name)}>
+                    <span className="flex min-w-0 flex-1 items-center gap-2">
+                      <Icon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate font-medium">{b.name}</span>
+                      <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
+                        {fmtSize(b.usedBytes)}/{fmtSize(b.capacityBytes)}
+                      </span>
+                      {!b.writeAllowed && (
+                        <span className="shrink-0 rounded border px-1 text-[11px] text-destructive">只读</span>
+                      )}
+                    </span>
+                    {scope === b.name && <Check className="size-4 shrink-0 text-primary" />}
+                  </DropdownMenuItem>
+                );
+              })}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+        {showHelp && <HelpButton />}
+        {viewMode && onViewModeChange && (
+          <div className="flex rounded-lg border p-0.5">
+            <Button
+              variant={viewMode === "list" ? "secondary" : "ghost"}
+              onClick={() => onViewModeChange("list")}
+              className="h-7 px-2"
+              title="列表视图"
+            >
+              <List className="size-4" />
+              <span className="sr-only">列表视图</span>
+            </Button>
+            <Button
+              variant={viewMode === "grid" ? "secondary" : "ghost"}
+              onClick={() => onViewModeChange("grid")}
+              className="h-7 px-2"
+              title="网格视图"
+            >
+              <LayoutGrid className="size-4" />
+              <span className="sr-only">网格视图</span>
+            </Button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
