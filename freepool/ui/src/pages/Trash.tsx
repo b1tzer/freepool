@@ -14,6 +14,7 @@ import {
   ConfirmDialog,
   EmptyState,
   FileBreadcrumbs,
+  FileDetailsDialog,
   FileList,
   FileToolbar,
   fileItemFromRow,
@@ -58,6 +59,7 @@ export function TrashPage({
   const [purgeTarget, setPurgeTarget] = useState<{ id: string; name: string } | null>(null);
   const [bulkPurgeTargets, setBulkPurgeTargets] = useState<FileItem[] | null>(null);
   const [purgeAllOpen, setPurgeAllOpen] = useState(false);
+  const [detailsTarget, setDetailsTarget] = useState<FileItem | null>(null);
   const [sortKey, setSortKey] = useState<FileSortKey>("time");
   const [sortDesc, setSortDesc] = useState(true);
 
@@ -310,6 +312,9 @@ export function TrashPage({
       case "purge":
         setPurgeTarget({ id: item.id, name: item.name });
         break;
+      case "details":
+        setDetailsTarget(item);
+        break;
       case "star":
         void doStar(item);
         break;
@@ -423,6 +428,12 @@ export function TrashPage({
         items={(restoreAllConflicts ?? []).map((c) => formatConflictItem(c.path, c.existing.size))}
         onConfirm={() => void confirmRestoreAllConflicts()}
         onClose={cancelRestoreAllConflicts}
+      />
+
+      <FileDetailsDialog
+        open={detailsTarget !== null}
+        item={detailsTarget}
+        onClose={() => setDetailsTarget(null)}
       />
     </div>
   );

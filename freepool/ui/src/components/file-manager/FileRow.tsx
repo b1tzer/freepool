@@ -63,7 +63,11 @@ export function FileRow({
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
-  const timeValue = variant === "trash" ? item.deletedAt : item.createdAt;
+  // List time is the last upload time; rows written before
+  // updated_at existed fall back to the creation time. Trash
+  // shows when the file was deleted instead.
+  const timeValue =
+    variant === "trash" ? item.deletedAt : (item.updatedAt || item.createdAt);
   const fmtTimeCell = (ts: number) =>
     timeFormat === "relative" ? fmtTimeRelative(ts) : fmtTime(ts);
   const fmtTimeCellShort = (ts: number) =>

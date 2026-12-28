@@ -44,6 +44,11 @@ export interface FileRow {
   status: string;
   starred?: boolean;
   created_at: number;
+  // Last upload time (Unix seconds). Equals created_at until the
+  // file is overwritten. Optional: rows written before the column
+  // existed (or a stale cached response) omit it; callers fall
+  // back to created_at.
+  updated_at?: number;
   version: number;
   deleted_at?: number | null;
 }
@@ -93,6 +98,7 @@ export interface SearchResult {
   folder_id: string;
   path?: string;
   starred?: boolean;
+  created_at?: number;
   updated_at: number;
 }
 

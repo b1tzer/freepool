@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func testStore(t *testing.T) Store {
@@ -135,5 +136,42 @@ func TestClientEndpoint(t *testing.T) {
 	pub.PublicEndpoint = "http://localhost:3900"
 	if got := pub.clientEndpoint(); got != "http://localhost:3900" {
 		t.Fatalf("public endpoint: got %q", got)
+	}
+}
+
+// TestEnsureUpdatedAtColumnBackfills covers the updated_at
+// migration: rows whose updated_at is NULL (written before the
+// column existed) get updated_at = created_at when the migration
+// runs. It nulls the column on a fresh store and re-runs the
+// migration, which is the same code path openSQLStore runs on an
+// old database (probe, then backfill).
+func TestEnsureUpdatedAtColumnBackfills(t *testing.T) {
+	s := testStore(t)
+	ss, ok := s.(*sqlStore)
+	if !ok {
+		t.Fatalf("testStore is not *sqlStore")
+	}
+	saveBackends(t, s, Backend{Name: "m1", Endpoint: "https://m1.example", Bucket: "b", Region: "auto", CapacityBytes: 10000})
+	old := time.Now().Unix() - 3600
+	f := newFile("m1-f1", "m1", 100, "completed", old, nil)
+	f.Name = "a.txt"
+	if err := s.CreateFile(f); err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	// Simulate a pre-migration row: updated_at NULL.
+	if _, err := ss.db.Exec("UPDATE files SET updated_at = NULL WHERE id = ?", "m1-f1"); err != nil {
+		t.Fatalf("null out updated_at: %v", err)
+	}
+	// Re-run the migration (what openSQLStore does on startup).
+	ensureUpdatedAtColumn(ss.db)
+	got, err := s.GetFile("m1-f1")
+	if err != nil || got.UpdatedAt != old || got.CreatedAt != old {
+		t.Fatalf("backfill must set updated_at=created_at=%d, got %+v err %v", old, got, err)
+	}
+	// Idempotent: a second run leaves it alone.
+	ensureUpdatedAtColumn(ss.db)
+	got, err = s.GetFile("m1-f1")
+	if err != nil || got.UpdatedAt != old {
+		t.Fatalf("second migration run must keep updated_at=%d, got %+v err %v", old, got, err)
 	}
 }

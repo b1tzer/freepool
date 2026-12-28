@@ -23,7 +23,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { TreeFolder } from "@/lib/types";
-import { fmtSize } from "@/lib/utils";
+import { fmtSize, fmtTime } from "@/lib/utils";
+import type { FileItem } from "./types";
 
 export function validateFolderName(name: string, existingNames: string[]): string {
   const n = name.trim();
@@ -288,5 +289,56 @@ export function FolderDeletedDialog({
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+  );
+}
+
+// File details (read-only): the list shows only the last upload
+// time, so both times live here — first upload (created_at) and
+// last upload (updated_at). There was no file detail surface
+// before this dialog; it is opened from the file menu's 详情 item.
+export function FileDetailsDialog({
+  open,
+  item,
+  onClose,
+}: {
+  open: boolean;
+  item: FileItem | null;
+  onClose: () => void;
+}) {
+  if (!item) return null;
+  const firstUpload = item.createdAt;
+  const lastUpload = item.updatedAt || item.createdAt;
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>文件详情</DialogTitle>
+          <DialogDescription className="truncate">{item.name}</DialogDescription>
+        </DialogHeader>
+        <dl className="flex flex-col gap-2 text-sm">
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">大小</dt>
+            <dd className="tabular-nums">{fmtSize(item.size)}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">后端</dt>
+            <dd>{item.backend || "—"}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">首次上传</dt>
+            <dd className="tabular-nums">{firstUpload ? fmtTime(firstUpload) : "—"}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-4">
+            <dt className="text-muted-foreground">上次上传</dt>
+            <dd className="tabular-nums">{lastUpload ? fmtTime(lastUpload) : "—"}</dd>
+          </div>
+        </dl>
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            关闭
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -18,6 +18,7 @@ import {
   CreateFolderDialog,
   EmptyState,
   FileBreadcrumbs,
+  FileDetailsDialog,
   FileList,
   FileToolbar,
   FolderDeletedDialog,
@@ -105,6 +106,7 @@ export function FilesPage({
     { kind: "file" | "folder"; id: string; name: string; trashed?: number } | { kind: "folder-done"; name: string; trashed: number } | null
   >(null);
   const [bulkDeleteTargets, setBulkDeleteTargets] = useState<FileItem[] | null>(null);
+  const [detailsTarget, setDetailsTarget] = useState<FileItem | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const completedSeenRef = useRef<Set<string>>(new Set());
   const failedToastedRef = useRef<Set<string>>(new Set());
@@ -426,7 +428,7 @@ export function FilesPage({
         ? (a: FileRow, b: FileRow) => a.name.localeCompare(b.name, "zh")
         : sortKey === "size"
           ? (a: FileRow, b: FileRow) => a.size - b.size
-          : (a: FileRow, b: FileRow) => a.created_at - b.created_at;
+          : (a: FileRow, b: FileRow) => (a.updated_at || a.created_at) - (b.updated_at || b.created_at);
     return list.sort((a, b) => (sortDesc ? -cmp(a, b) : cmp(a, b)));
   }, [view, q, sortKey, sortDesc, backendScope]);
 
@@ -477,6 +479,9 @@ export function FilesPage({
         break;
       case "delete":
         setDeleteTarget({ kind: item.kind, id: item.id, name: item.name });
+        break;
+      case "details":
+        setDetailsTarget(item);
         break;
       case "star":
         void doStar(item);
@@ -695,6 +700,12 @@ export function FilesPage({
         name={deleteTarget?.kind === "folder-done" ? deleteTarget.name : ""}
         trashed={deleteTarget?.kind === "folder-done" ? deleteTarget.trashed : 0}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      <FileDetailsDialog
+        open={detailsTarget !== null}
+        item={detailsTarget}
+        onClose={() => setDetailsTarget(null)}
       />
     </div>
   );
