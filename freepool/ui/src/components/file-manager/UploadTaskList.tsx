@@ -424,7 +424,7 @@ export function UploadTaskList({ readOnly }: { readOnly?: boolean }) {
           role="dialog"
           aria-label="上传任务"
           style={{ width: "min(360px, calc(100vw - 24px))" }}
-          className={`fixed right-3 bottom-[152px] z-50 flex flex-col rounded-2xl border bg-popover/94 shadow-[0_24px_56px_rgb(15_23_42/0.18),0_6px_18px_rgb(15_23_42/0.10)] backdrop-blur-[18px] backdrop-saturate-150 md:right-6 md:bottom-24 ${
+          className={`fixed right-3 bottom-[152px] z-50 flex flex-col rounded-2xl border border-border bg-popover shadow-[0_24px_56px_rgb(15_23_42/0.18),0_6px_18px_rgb(15_23_42/0.10)] md:right-6 md:bottom-24 ${
             panelClosing ? "orb-panel-close" : "orb-panel-open"
           }`}
         >
@@ -472,7 +472,7 @@ export function UploadTaskList({ readOnly }: { readOnly?: boolean }) {
           if (panelOpen) closePanel();
           else openPanel();
         }}
-        className={`orb-in fixed right-4 bottom-20 z-50 flex size-[60px] items-center justify-center rounded-full border bg-popover/86 shadow-[0_16px_36px_rgb(15_23_42/0.16),0_4px_12px_rgb(15_23_42/0.10),inset_0_1px_0_rgb(255_255_255/0.65)] backdrop-blur-[14px] backdrop-saturate-150 transition-transform duration-100 hover:-translate-y-[1.5px] active:scale-[0.96] md:right-6 md:bottom-6 ${
+        className={`orb-in fixed right-4 bottom-20 z-50 flex size-[60px] items-center justify-center rounded-full border border-border bg-popover shadow-[0_16px_36px_rgb(15_23_42/0.16),0_4px_12px_rgb(15_23_42/0.10)] transition-transform duration-100 hover:-translate-y-[1.5px] active:scale-[0.96] md:right-6 md:bottom-6 ${
           orbFading ? "orb-fading" : ""
         }`}
       >
