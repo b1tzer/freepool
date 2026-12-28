@@ -25,6 +25,7 @@ import {
   MoveDialog,
   RenameDialog,
   fileItemFromRow,
+  filterMoveTargets,
   folderItemFromEntry,
   formatConflictItem,
   validateFolderName,
@@ -505,13 +506,16 @@ export function FilesPage({
   };
 
   // Breadcrumb drop: the dragged ids travel on the drag event
-  // (FileList sets them on dragstart).
+  // (FileList sets them on dragstart). A drop that changes
+  // nothing (already in this folder, or a folder onto itself)
+  // makes no request at all.
   const handleBreadcrumbDrop = (id: string, e: React.DragEvent) => {
     setDropTargetId(null);
     try {
       const ids = JSON.parse(e.dataTransfer.getData("text/freepool-items") || "[]") as string[];
       const targets = items.filter((i) => ids.includes(i.id));
-      if (targets.length > 0) void doMoveItems(targets, id);
+      const toMove = filterMoveTargets(targets, id, folderId);
+      if (toMove.length > 0) void doMoveItems(toMove, id);
     } catch {
       // Not a file drag — ignore.
     }
@@ -589,6 +593,7 @@ export function FilesPage({
         onDragTargetChange={setDropTargetId}
         dropTargetId={dropTargetId}
         preselect={preselect}
+        currentFolderId={folderId}
       />
 
       {/* Drop zone: full-width, ~198px tall on desktop, clickable

@@ -10,6 +10,8 @@
 // Interaction: single-click selects, double-click opens a folder
 // or renames a file (the page decides), F2 renames (handled in
 // FileList). Dragging a row onto a folder or a breadcrumb moves it.
+import { useState } from "react";
+
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { fmtSize, fmtTime, fmtTimeRelative, fmtTimeShort } from "@/lib/utils";
@@ -63,6 +65,9 @@ export function FileRow({
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
+  // While this row is being dragged its source dims slightly;
+  // the drag ghost itself is the chip set in FileList.
+  const [dragging, setDragging] = useState(false);
   // List time is the last upload time; rows written before
   // updated_at existed fall back to the creation time. Trash
   // shows when the file was deleted instead.
@@ -99,7 +104,7 @@ export function FileRow({
           : undefined
       }
       onTouchStart={(e) => onTouchStartItem(item, e)}
-      className={cn("group", isDropTarget && "bg-primary/10 outline-2 outline-primary/40")}
+      className={cn("group", dragging && "opacity-60", isDropTarget && "bg-primary/10 outline-2 outline-primary/40")}
       onClick={() => onSelect(item)}
       onDoubleClick={() => onDoubleClick(item)}
       onContextMenu={(e) => {
@@ -139,7 +144,11 @@ export function FileRow({
               )}
               data-drag-handle
               draggable={!readOnly && selectable}
-              onDragStart={(e) => onDragStartItem(item, e)}
+              onDragStart={(e) => {
+                setDragging(true);
+                onDragStartItem(item, e);
+              }}
+              onDragEnd={() => setDragging(false)}
             >
               {item.name}
               {item.kind === "folder" && item.count !== undefined && (

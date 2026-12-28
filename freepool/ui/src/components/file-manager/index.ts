@@ -30,6 +30,7 @@ export {
   fileItemFromRow,
   fileItemFromSearch,
   fileMenuItems,
+  filterMoveTargets,
   folderItemFromEntry,
 } from "./types";
 export type {

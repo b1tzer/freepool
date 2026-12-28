@@ -4,6 +4,8 @@
 // at the card top-right, left of the menu button, and is always
 // rendered so starring never shifts layout. Size stays under the
 // name (no columns here, no duplication).
+import { useState } from "react";
+
 import { cn } from "@/lib/utils";
 import { fmtSize } from "@/lib/utils";
 import { FileMenuButton } from "./FileContextMenu";
@@ -52,6 +54,9 @@ export function FileCard({
   const menuItems = fileMenuItems(item, variant, !!readOnly);
   const showCheckbox = selectable && (selected || selectionActive);
   const isDropTarget = item.kind === "folder" && dropTargetId === item.id;
+  // While this card is being dragged its source dims slightly;
+  // the drag ghost itself is the chip set in FileList.
+  const [dragging, setDragging] = useState(false);
   const meta =
     item.kind === "folder"
       ? `${fmtSize(item.size)} · ${item.count ?? 0} 个文件`
@@ -83,6 +88,7 @@ export function FileCard({
       className={cn(
         "group relative flex cursor-pointer flex-col gap-2 rounded-xl border p-3 transition-colors hover:border-primary/40 hover:bg-accent/40",
         selected && "border-primary/60 bg-primary/5",
+        dragging && "opacity-60",
         isDropTarget && "border-primary/60 bg-primary/10 outline-2 outline-primary/40",
       )}
       onClick={() => onSelect(item)}
@@ -126,7 +132,11 @@ export function FileCard({
         title={item.name}
         data-drag-handle
         draggable={!readOnly && selectable}
-        onDragStart={(e) => onDragStartItem(item, e)}
+        onDragStart={(e) => {
+          setDragging(true);
+          onDragStartItem(item, e);
+        }}
+        onDragEnd={() => setDragging(false)}
       >
         {item.name}
       </span>
