@@ -42,7 +42,7 @@ Mobile: the sidebar becomes a slide-over sheet.
 
 | Page | Contents |
 | --- | --- |
-| 概览 Dashboard | Stat cards (backends, total capacity, used, effective free) + per-backend usage bars with the 85% write-stop line + nodes table |
+| 概览 Dashboard | Stat cards (backends, total capacity, used, effective free) + per-backend usage bars with the write-stop line + nodes table |
 | 文件 Files | Breadcrumb, search (current folder), sort by name/size/time, upload with progress, folder create/rename/move/delete, file download/move/delete (→ trash) |
 | 回收站 Trash | Folder navigation, restore, per-file purge, purge-all, retention-days note |
 | 审计日志 Audit | Action filter + table |
@@ -58,9 +58,12 @@ Mobile: the sidebar becomes a slide-over sheet.
 - Settings saves: cookie sessions fetch `GET /api/csrf` first and
   send `X-CSRF-Token`; Bearer callers are exempt. Blank secrets
   keep the stored value (server-side rule, same as before).
-- Upload: single PUT, ≤ 5 GiB, intent → PUT direct to the backend
-  (XHR for progress) → `/api/complete`. Dedup is reported, not
-  re-uploaded. No multipart in the browser (same as before).
+- Upload: up to 3 files at a time, ≤ 5 GiB each. Up to 100 MiB:
+  intent → PUT direct to the backend (XHR for progress) →
+  `/api/complete`, or `/api/upload-relay` when a backend is selected.
+  Above 100 MiB: 32 MiB parts relayed through FreePool, one after
+  another; progress is kept in localStorage, so re-selecting the same
+  file resumes the upload within the 2-hour lease.
 - File move uses a dialog with the folder tree (`/api/folders?tree=1`);
   moving a folder excludes itself and its descendants.
 - Destructive actions (delete folder, purge, purge-all) use confirm

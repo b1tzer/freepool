@@ -12,15 +12,15 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 
 - `main.go` — 配置（全走环境变量）、启动、路由
 - `sigv4.go` — SigV4 预签名和签名请求。注意里面写明的两个 U3 实测教训：预签名 SignedHeaders 只能是客户端实际会发的头（PUT 是 `content-type;host`，GET 是 `host`）；签名请求要发一个中性 User-Agent，Cloudflare 会拦 Python/Go 默认 UA（1010）。
-- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和 85% 停写
+- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和停写线（默认 100%，可设 50%–100%）
 - `store_sql.go` — `Store` 的 SQL 实现：SQLite / MySQL / PostgreSQL（database/sql + 方言适配：占位符、`ord` 列、upsert）
 - `store_redis.go` — `Store` 的 Redis 实现：键设计、Lua 原子迁移、用量计数器 + 对账自愈
 - `handlers.go` — 全部 API
 - `auth.go` — OAuth 登录（GitHub / Google）、session cookie、白名单、CSRF、设置 API
 - `settings.go` — 设置的缓存、校验、落盘（secret 加密存）；`crypto.go` — 主密钥、AES-256-GCM 加密、HMAC 签名
 - `nodes.go` — GET /api/nodes：服务端逐个调 pool-agent 的 `GET /health`（无认证、无密钥），汇总三块本地盘的在线状态
-- `ui.go` + `ui/` — 管理界面（中文，v0.7.0：Vite + React + TypeScript + Tailwind CSS + shadcn/ui；`npm run build` 出 `ui/dist`，`go:embed` 编进二进制，`/` 直接输出；本地 `go build` 前要先在 `ui/` 里跑一次构建，Dockerfile 里有 node 构建阶段）；登录支持 GitHub / Google OAuth 或 API token，左侧导航分 存储（概览/文件/回收站）和 系统（审计日志/设置）
-- `sigv4_test.go`、`store_test.go`、`nodes_test.go`、`store_conformance_test.go` — AWS 官方示例签名、预签名结构、分层放置和 85% 停写、节点状态解析、文件列表/回收站、以及同一套场景在 SQLite 和 Redis（miniredis）上的 conformance 测试
+- `ui.go` + `ui/` — 管理界面（中文，v0.7.0：Vite + React + TypeScript + Tailwind CSS + shadcn/ui；`npm run build` 出 `ui/dist`，`go:embed` 编进二进制，`/` 直接输出；本地 `go build` 前要先在 `ui/` 里跑一次构建，Dockerfile 里有 node 构建阶段）；登录支持用户名密码或 GitHub / Google OAuth，左侧导航分 存储（概览/文件/回收站）和 系统（审计日志/设置）
+- `sigv4_test.go`、`store_test.go`、`nodes_test.go`、`store_conformance_test.go` — AWS 官方示例签名、预签名结构、best-fit 放置和停写线、节点状态解析、文件列表/回收站、以及同一套场景在 SQLite 和 Redis（miniredis）上的 conformance 测试
 
 ## 存储后端（元数据可替换）
 
@@ -43,9 +43,10 @@ Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序
 
 ## 登录与设置
 
-登录有两种，API 一律认：
+登录有三种，API 一律认：
 
-- **API token**（`FREEPOOL_TOKEN`）：调接口和网页 token 登录用，存在浏览器 localStorage。
+- **API token**（`FREEPOOL_TOKEN`）：调接口用。
+- **用户名密码**（v0.14.0）：网页登录用。没设过密码时，用户名是 `admin`、密码就是 API token；设过之后改用新密码。会话 30 天有效，只存在内存里，重启后要重新登录。
 - **OAuth 登录**（GitHub / Google）：授权码流程，成功后发一个 HMAC 签名的 session cookie（HttpOnly、SameSite=Lax、HTTPS 时 Secure，7 天有效），不用 token 也能进网页。OAuth 只验证“你是谁”，能不能进由本站的白名单判断。
 
 白名单默认只放 `b1tzer`（GitHub 用户名）和 `wk983843@gmail.com`（Google 邮箱），在设置里改，比较时忽略大小写。
@@ -66,8 +67,8 @@ Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序
 | GitHub / Google 登录开关、Client ID、Client Secret | 关闭、空 | Client Secret 存之前用 AES-256-GCM 加密，API 只返回“已设置 + 末 4 位”，留空表示不改 |
 | 登录白名单 | `b1tzer` / `wk983843@gmail.com` | 逗号分隔；GitHub 用户名、Google 邮箱 |
 | 上传完成时 HEAD 核对 | 开 | 关掉后 `/api/complete` 不校验远端大小 |
-| 停写线 | 85% | 0.5–0.95；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
-| 回收站保留天数 | 7 天 | 1–90；对账按这个天数彻底删除 |
+| 停写线（界面叫“保留空间”） | 100% | 0.5–1.0；回收站里的文件目前不计入已用空间；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
+| 回收站保留天数 | 7 天 | 1–90；后台每小时清理一次，手动对账也会清理，到期的彻底删除 |
 
 环境变量只负责**播种**：`FREEPOOL_GITHUB_CLIENT_ID` / `FREEPOOL_GITHUB_CLIENT_SECRET`、`FREEPOOL_GOOGLE_CLIENT_ID` / `FREEPOOL_GOOGLE_CLIENT_SECRET`、`FREEPOOL_ALLOWED_GITHUB_USERS` / `FREEPOOL_ALLOWED_GOOGLE_EMAILS`、`FREEPOOL_VERIFY`（播种 verify 开关），只有对应设置还是空的时候才写入，设置里一旦保存过，环境变量就不再覆盖。
 
@@ -131,14 +132,18 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 - **认证：** HTTP Basic（设置里的用户名/密码，密码 AES-GCM 加密存储，界面掩码、留空不改），Bearer token 和 OAuth session cookie 也可。未授权返回 401 + Basic challenge。
 - **方法：** OPTIONS（`DAV: 1, 2`）、PROPFIND（Depth 0/1，infinity 按 `dav_max_depth` 截到 1）、GET、HEAD、PUT、DELETE、MKCOL、MOVE、COPY、LOCK、UNLOCK、PROPPATCH。所有变更写审计（`dav-put`、`dav-delete` 等）。GET 文件夹返回纯 HTML 目录页（v0.6.3），浏览器打开 `/dav/` 能直接看到文件列表；GET 文件是下载（302 到预签名地址，Range 走中转）。
-- **上传——全部服务器中转（v0.9.2 起，重定向模式已删除）：** 请求体经 FreePool 流向后端，复用 intent → PUT → complete（HEAD 核对）流程。有 Content-Length 直接流式上传；chunked/无长度先落盘到 `<db 目录>/.dav-staging`（启动时清孤儿文件），再上传。单 PUT ≤ 5 GiB（`dav_max_upload_bytes`，超了 413），85% 停写线适用（507）。新建 201、覆盖 204（旧版进回收站）。PUT 不自动建中间文件夹，父目录不存在返回 409。REST 客户端直传预签名地址后没调 `/complete` 的，下次 DAV 访问时懒完成（HEAD 核对后发布）。
-- **GET：** 普通 GET 302 到预签名下载地址（同 `/api/download`）；Range GET 走服务器中转（重定向会丢 Range 头）。所有 DAV 响应带 `Cache-Control: no-store`，302 还带 `Accept-Ranges: bytes`，否则前面的 CDN（Cloudflare）可能为 Range 请求拉取整个对象而不带 Range 头，导致 Range GET 变成 302（v0.6.1 修复）。
+- **上传——全部服务器中转（v0.9.2 起，重定向模式已删除）：** 请求体经 FreePool 流向后端，复用 intent → PUT → complete（HEAD 核对）流程。有 Content-Length 直接流式上传；chunked/无长度先落盘到 `<db 目录>/.dav-staging`（启动时清孤儿文件），再上传。单 PUT ≤ 5 GiB（`dav_max_upload_bytes`，超了 413），停写线适用（507）。前面有 Cloudflare 代理时，Free/Pro 套餐的单个请求体上限是 100 MB，会先于这个限制生效。新建 201、覆盖 204（v0.14.6 起原地替换，旧内容不保留）。PUT 不自动建中间文件夹，父目录不存在返回 409。REST 客户端直传预签名地址后没调 `/complete` 的，下次 DAV 访问时懒完成（HEAD 核对后发布）。
+- **GET：** 小于 100 MiB 的文件由服务器中转、直接返回 200（floccus 等客户端把 3xx 当错误）；更大的 302 到预签名下载地址（同 `/api/download`）；Range GET 一律走服务器中转（重定向会丢 Range 头）。所有 DAV 响应带 `Cache-Control: no-store`，302 还带 `Accept-Ranges: bytes`，否则前面的 CDN（Cloudflare）可能为 Range 请求拉取整个对象而不带 Range 头，导致 Range GET 变成 302（v0.6.1 修复）。
 - **存储来源（`dav_backend`）：** 为空 = 与网页上传一样的最佳适配；填后端名（`u3` / `gaia-disk` / `titan-disk` / `sphinx-disk`）则 WebDAV 上传只进该后端，保存时校验名字存在。
 - **MOVE** 只改元数据，跨后端也行。**COPY** 只限同一后端（否则 502）：U3 用 S3 CopyObject，pool-agent 用服务器中转流式复制——pool-agent 没有 CopyObject（它对 CopyObject 返回 200 但存一个空对象），所以复制完一定 HEAD 核对大小，不对就回退到中转复制。文件夹 COPY 递归。
 - **LOCK：** 独占写锁，只在内存里（重启丢失），超时取 `dav_lock_timeout_seconds`（默认 3600），带 `If` 头的 LOCK 是刷新，PROPFIND 带 `lockdiscovery`。没带 token 对锁定资源 PUT/DELETE/MOVE 返回 423。
 - **PROPPATCH / 死属性：** 按文件/文件夹存（`dav_props` 表 / Redis hash），逐属性回状态；live 属性（resourcetype、getcontentlength 等）受保护（403）。`allprop` 会带上死属性。
 - **v1 限制：** 超过 5 GiB 没有分片中转上传，不支持 lock-null 资源，没有单独的 `dav.xpro.wang` 子域名。面向用户的 S3 兼容网关是另外的事。
 - **客户端：** rclone（`rclone config create fp webdav url https://files.xpro.wang/dav/ user dav pass …`；2026-12-17 已在本地测试实例上用 rclone 1.76.1 验证：MKCOL、PUT、GET 逐字节一致（含 20 MB 文件）、MOVE、COPY、中文名、LOCK 423/204）、macOS Finder（连接服务器）、任何支持 Basic 认证的 DAV 客户端。
+
+## 计划中的改动（未实现，待确认）
+
+上传下载全部由服务器中转、停写线默认 95%、去掉网页 5 GiB 上限、覆盖的旧内容进回收站。概要见根 README 的 “Planned changes” 一节；本文其余部分描述的都是当前行为。
 
 ## 实测
 

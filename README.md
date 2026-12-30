@@ -1,13 +1,23 @@
 # FreePool
 
-Aggregate free S3-compatible storage into one logical pool — without ever
-routing file bytes through your server.
+Aggregate free S3-compatible storage into one logical pool.
 
-FreePool is a control plane only. It stores file metadata and the
-file → backend mapping in a pluggable metadata store (SQLite by
-default; MySQL, PostgreSQL or Redis), picks a backend for each upload,
-and hands the client a presigned URL. The client uploads and downloads
-**directly** to/from the backend. Your server never sees a file byte.
+FreePool stores file metadata and the file → backend mapping in a
+pluggable metadata store (SQLite by default; MySQL, PostgreSQL or
+Redis) and picks a backend for each upload. File contents are never
+kept on the FreePool server (WebDAV uploads without a length are staged
+on disk until they finish), but some transfers do pass through it:
+
+| Transfer | Path today |
+|---|---|
+| Web upload ≤ 100 MiB, no backend selected | direct to the backend (presigned PUT) |
+| Web upload > 100 MiB, or with a backend selected | relayed through FreePool |
+| Web / API download | direct from the backend (presigned GET) |
+| WebDAV upload | relayed through FreePool |
+| WebDAV download < 100 MiB, or any Range request | relayed through FreePool |
+| WebDAV download ≥ 100 MiB without Range | direct (302 to a presigned GET) |
+
+Relaying everything is planned, see [Planned changes](#planned-changes-not-implemented-yet).
 
 Backends can be any S3-compatible storage (Cloudflare R2, Backblaze B2,
 Altare U3, Oracle Object Storage, …) plus local disks exposed through the
@@ -15,6 +25,7 @@ bundled `pool-agent`, a minimal S3-compatible store that keeps each object
 as exactly one whole file on disk.
 
 ```
+Direct path:
 browser / CLI ──POST /api/upload-intent──▶ FreePool
      │   ◀── presigned PUT URL (15 min) ──┘
      │   ──PUT file directly──▶ R2 / B2 / U3 / Oracle / pool-agent
@@ -26,21 +37,26 @@ browser / CLI ──POST /api/upload-intent──▶ FreePool
 
 Free tiers are small on their own — 10 GB here, 10 GB there — and each
 comes with its own console, keys and limits. Existing aggregators either
-stripe files across backends (one dead backend kills the file), route
-bytes through a middleman, or drag in OAuth token-refresh machinery for
-Drive-style storage. FreePool does the boring thing instead:
+stripe files across backends (one dead backend kills the file) or drag
+in OAuth token-refresh machinery for Drive-style storage. FreePool does
+the boring thing instead:
 
 - **Whole files, one backend each. Never split.** A file lives entirely
   in one backend, so losing a backend loses only the files on it.
 - **Best-fit placement.** A file goes to the backend with the *smallest*
   effective free space that can still hold it, so small pools fill first
   and large pools stay available for files only they can hold.
-- **85% hard write-stop.** Effective capacity is 85% of nominal; writes
-  stop there, so a free tier is never accidentally overrun into billing.
+- **Configurable write-stop.** Writes stop at a set fraction of nominal
+  capacity (50–100%, default 100%, i.e. no reserve). Lower it to keep a
+  margin below a free tier. Files in trash are **not** counted as used
+  today although they still occupy the backend, so actual usage can
+  exceed the write-stop.
 - **Two-phase upload.** Intent → presigned PUT (15 min lease) →
   `/complete` HEAD-verifies the size before publishing. Expired intents
   are swept by the reconciler.
-- **Copy-on-write versions, soft-delete trash (7 days), sha256 dedup.**
+- **Soft-delete trash (7 days by default), sha256 dedup.** Uploading
+  over an existing file replaces its object in place: the previous
+  content does **not** go to trash and cannot be recovered.
 - **WebDAV is native since v0.6.0** (same binary, same store, see
   below). SMB/NFS/FTP are left to rclone mounts.
 
@@ -74,7 +90,7 @@ Drive-style storage. FreePool does the boring thing instead:
 ├── docker-compose.test.yml # test override (test ports/volumes, no live data)
 ├── .env.example           # all settings, commented (Chinese)
 ├── install.sh             # one-click install: checks Docker, generates keys, starts stack
-├── .github/workflows/docker.yml  # tag/release → multi-arch images to GHCR
+├── .github/workflows/docker.yml  # published release / manual run → multi-arch images to GHCR
 ├── freepool.py            # original Python prototype (reference only)
 ├── backends.json.example  # backend list template — secrets never go here
 └── test_sigv4.py          # SigV4 test against the AWS docs example
@@ -157,7 +173,8 @@ Manual route: same two copies, then `docker compose up -d`.
 | `pool-agent` | `ghcr.io/b1tzer/pool-agent:latest` | One local disk as an S3 backend, port 3900 |
 
 Both images are multi-arch (linux/amd64, linux/arm64), built by GitHub
-Actions on every `v*` tag or published release, and run as non-root
+Actions when a release is published (pushing a tag alone does not
+build; a manual run is also possible), and run as non-root
 (uid 10001). Data lives in named volumes (`freepool-data` for the SQLite
 db + audit log, `pool-data` for the files) — upgrading only swaps the
 images, never the volumes.
@@ -237,11 +254,14 @@ profile, e.g. `docker compose --profile redis up -d`. DSN examples are in
 
 ## Login and settings
 
-Two ways in, both accepted by every `/api/*` endpoint (except
+Three ways in, all accepted by every `/api/*` endpoint (except
 `/api/health` and `/api/auth-config`, which are public):
 
-- **Bearer token** (`FREEPOOL_TOKEN`) — for API clients and the
-  token field on the login screen.
+- **Bearer token** (`FREEPOOL_TOKEN`) — for API clients.
+- **Username / password** (v0.14.0) — the web login. Until a password is
+  set, the username is `admin` and the password is the API token.
+  Sessions last 30 days and are kept in memory, so a restart logs them
+  out.
 - **OAuth login** (GitHub / Google) — authorization-code flow; on
   success the server sets an HMAC-signed session cookie (HttpOnly,
   SameSite=Lax, Secure on HTTPS, 7 days). OAuth only proves who you
@@ -250,7 +270,7 @@ Two ways in, both accepted by every `/api/*` endpoint (except
 
 The **Settings tab** in the UI edits the OAuth switches, client IDs
 and secrets, the allowlist, the verify toggle, the write-stop
-fraction (0.5–0.95, default 0.85) and the trash retention (1–90 days,
+fraction (0.5–1.0, default 1.0) and the trash retention (1–90 days,
 default 7). Changes apply immediately, no restart. Client secrets
 are stored AES-256-GCM-encrypted and the API only ever returns
 `has_secret` + the last 4 characters; a blank secret field keeps the
@@ -285,11 +305,15 @@ cookie.
 | `GET /api/download-url?id=` | Same URL as JSON (for the UI) |
 | `POST /api/upload-intent` | Pick backend, return `file_id` + presigned PUT URL; sha256 dedup; `folder_id` selects the folder, or a legacy `name` with `/` auto-creates the folders; the object key is the flat file id |
 | `POST /api/complete` | HEAD-verify size, then publish (conditional transition; concurrent completes are idempotent) |
+| `POST /api/upload-relay?backend=&name=&folder_id=` | Upload one file through FreePool to the given backend (Content-Length required, ≤ 5 GiB) |
 | `POST /api/multipart/start` | CreateMultipartUpload + per-part presigned URLs |
+| `POST /api/multipart/part` · `/complete` · `/abort` | Relay one part through FreePool / finish / cancel (what the web UI uses above 100 MiB) |
+| `GET /api/uploads/pending` · `POST /api/uploads/discard` | List unfinished uploads / drop an unfinished single upload |
 | `DELETE /api/files/<id>` | Soft-delete to trash (7 days); completed files only (409 otherwise) |
 | `POST /api/files/<id>/restore` | Restore from trash (re-parents to the root if its folder is gone) |
 | `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone |
-| `POST /api/files/purge-all` | Empty the trash, per-file results |
+| `POST /api/files/purge-all` | Purge trashed files, per-file results; at most the 200 most recently deleted per call |
+| `POST /api/files/restore-all` | Restore trashed files; same 200-file limit; 409 with the conflict list unless `{"overwrite": true}` |
 | `GET /api/audit?limit=100&action=` | Append-only audit log, newest first |
 | `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); report live files whose folder points at a missing row (`dangling_folders`); physically purge trash past the retention days; list orphan objects (reported only) |
 | `GET /auth/github` · `GET /auth/google` | Start OAuth login (redirect to the provider) |
@@ -304,13 +328,14 @@ The UI at `/` is a single-page Chinese management interface (v0.7.0:
 Vite + React + TypeScript + Tailwind CSS + shadcn/ui, built to
 `freepool/ui/dist` and embedded in the binary; `npm run build` in
 `freepool/ui` is required before `go build`, the Dockerfile does it
-in a node stage): login (GitHub / Google buttons or API token), a
+in a node stage): login (username / password or GitHub / Google), a
 sidebar with two sections — 存储 (概览：quota overview with the
 write-stop line + node status; 文件：upload/download/delete/restore
 with folder navigation, search and sorting; 回收站：per-file purge
 and empty-trash) and 系统 (审计日志 tab, 设置：OAuth, allowlist,
-parameters, WebDAV). Browser upload is single-PUT only (≤ 5 GiB);
-larger files need rclone or API multipart upload.
+parameters, WebDAV). Browser uploads above 100 MiB are sent in 32 MiB
+parts and can resume after a page refresh (within a 2-hour lease). The
+browser rejects files over 5 GiB; those need the multipart API.
 
 ## Folders (v0.5.0, metadata-only)
 
@@ -368,13 +393,17 @@ effect immediately.
   straight through; chunked/no-length: staged under
   `<db-dir>/.dav-staging` first (swept on startup), then uploaded.
   Single-PUT only, ≤ 5 GiB by default (`dav_max_upload_bytes`, 413
-  beyond), 85% write-stop applies (507). New file → 201, overwrite →
-  204 (old version goes to trash). PUT never auto-creates intermediate
+  beyond), the write-stop applies (507). New file → 201, overwrite →
+  204 (replaced in place since v0.14.6, the old content is not kept).
+  A proxy in front may impose a lower limit: Cloudflare caps a request
+  body at 100 MB on Free/Pro plans. PUT never auto-creates intermediate
   folders: missing parent is 409. A REST client that PUT directly to a
   presigned URL without calling /complete is completed lazily on next
   DAV access (HEAD-verified, then published).
-- **GET:** plain GET is a 302 to the presigned download URL (same as
-  `/api/download`); Range GET is relayed through the server, because a
+- **GET:** files under 100 MiB are relayed with a 200 (some clients,
+  notably floccus, treat any 3xx as an error); larger ones are a 302 to
+  the presigned download URL (same as `/api/download`). Range GET is
+  always relayed through the server, because a
   redirect would drop the Range header. All DAV responses carry
   `Cache-Control: no-store`, and the 302 advertises `Accept-Ranges:
   bytes`, so a CDN in front (Cloudflare) forwards Range requests
@@ -441,7 +470,7 @@ rejected.
 `FREEPOOL_STORE=sqlite` (default), `mysql`, `postgres` or `redis`;
 `FREEPOOL_DSN` carries the connection string for the last three (a
 driver DSN for MySQL/PostgreSQL, a `redis://` URL or `host:port` for
-Redis; SQLite keeps using `FREEPOOL_DB`). Placement, the 85%
+Redis; SQLite keeps using `FREEPOOL_DB`). Placement, the
 write-stop, leases, dedup and trash behave the same on every store —
 one conformance suite runs the same scenarios against SQLite and
 Redis; MySQL/PostgreSQL conformance is env-gated
@@ -458,15 +487,38 @@ layout and the honest migration path.
   rclone (see the WebDAV section).
 - No SMB / NFS / FTP native implementation. Logical folders exist only
   at the service layer (name prefixes); S3 itself has no folders.
-- Trash is physically purged by `/api/reconcile` past the configured
-  retention (default 7 days) and by hand via purge / purge-all; orphan
-  objects are reported, never auto-deleted.
+- Trash past the configured retention (default 7 days) is physically
+  purged by an hourly background sweep and by `/api/reconcile`, or by
+  hand via purge / purge-all; orphan objects are reported, never
+  auto-deleted.
+- Finishing a multipart upload waits at most 30 s for the backend.
+  `pool-agent` concatenates the parts at that point, which takes minutes
+  for multi-GiB files (~7 min observed for 9 GiB), so large web uploads
+  to a local disk can fail at the last step.
 - All status transitions are conditional updates (complete /
   soft-delete / restore / purge claim); concurrent races are covered
   by tests. Every mutation is written to an append-only audit log
   (store + `/srv/freepool/audit.log`).
 - The metadata store is the lifeline: back it up. It is not
   replicated anywhere by this project.
+
+## Planned changes (not implemented yet)
+
+Proposed, pending confirmation. Everything above describes the current
+behaviour.
+
+- **Relay all transfers.** Every upload and download goes through
+  FreePool. Clients no longer need to reach a backend, so
+  `public_endpoint` and bucket CORS rules stop mattering; the server
+  carries all traffic (each transfer counts once in and once out).
+- **Write-stop default 95%.** Applies where no value has been saved;
+  saved values are kept.
+- **No fixed web upload limit.** The 5 GiB check goes away. A file is
+  still stored whole on one backend, so the real limit is the free space
+  of the largest backend and that provider's own object limit.
+- **Trash covers overwrites.** Overwriting keeps the previous content as
+  a restorable trash entry, trash counts towards used space, and deleted
+  folders are restored with their structure.
 
 ## License
 
