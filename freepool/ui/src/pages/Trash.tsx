@@ -203,13 +203,15 @@ export function TrashPage({
     restored?: Array<{ overwrote?: string }>;
     skipped?: unknown[];
     failed?: unknown[];
+    remaining?: number;
   }) => {
     const ok = (d.restored || []).length;
     const overwritten = (d.restored || []).filter((r) => r.overwrote).length;
     const skipped = (d.skipped || []).length;
     const bad = (d.failed || []).length;
+    const remaining = d.remaining ?? 0;
     toast.success(
-      `已恢复 ${ok} 个文件${overwritten ? `，覆盖 ${overwritten} 个` : ""}${skipped ? `，跳过 ${skipped} 个重复文件` : ""}${bad ? `，失败 ${bad} 个` : ""}`,
+      `已恢复 ${ok} 个文件${overwritten ? `，覆盖 ${overwritten} 个` : ""}${skipped ? `，跳过 ${skipped} 个重复文件` : ""}${bad ? `，失败 ${bad} 个` : ""}${remaining > 0 ? `，还剩 ${remaining} 个，可再次点击全部恢复` : ""}`,
     );
   };
 
@@ -284,10 +286,23 @@ export function TrashPage({
 
   const doPurgeAll = async () => {
     try {
-      const d = await purgeAll();
-      const ok = (d.purged || []).length;
-      const bad = (d.failed || []).length;
-      toast.success(`清空完成：删掉 ${ok} 个${bad ? `，失败 ${bad} 个` : ""}`);
+      let ok = 0;
+      let bad = 0;
+      let remaining = 0;
+      // The backend purges at most 200 files per call: re-call
+      // until the trash is empty. Stop when a call purges nothing
+      // (the files left all failed) and never loop more than 50
+      // times, so a stuck batch cannot spin forever.
+      for (let i = 0; i < 50; i++) {
+        const d = await purgeAll();
+        const purged = (d.purged || []).length;
+        const failed = (d.failed || []).length;
+        ok += purged;
+        bad += failed;
+        remaining = d.remaining ?? 0;
+        if (!d.has_more || purged === 0) break;
+      }
+      toast.success(`清空完成：删掉 ${ok} 个${bad ? `，失败 ${bad} 个` : ""}${remaining > 0 ? `，还剩 ${remaining} 个` : ""}`);
       setPurgeAllOpen(false);
       void load();
     } catch (e) {

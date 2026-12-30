@@ -14,6 +14,7 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -431,6 +432,77 @@ func runConformance(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if !ids["c9-f2"] || ids["c9-f1"] {
 			t.Fatalf("ListBackendFiles: got %v, want [c9-f2] only", ids)
+		}
+	})
+
+	t.Run("TrashCountAndListPurging", func(t *testing.T) {
+		s := newStore(t)
+		saveBackends(t, s, Backend{Name: "c10", Endpoint: "https://c10.example", Bucket: "b", Region: "auto", CapacityBytes: 100000})
+		now := time.Now().Unix()
+		for i := 0; i < 3; i++ {
+			if err := s.CreateFile(newFile(fmt.Sprintf("c10-f%d", i), "c10", 100, "completed", now, nil)); err != nil {
+				t.Fatalf("CreateFile %d: %v", i, err)
+			}
+		}
+		if c, err := s.TrashCount(); err != nil || c != 0 {
+			t.Fatalf("TrashCount=%d err=%v, want 0", c, err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := s.SoftDelete(fmt.Sprintf("c10-f%d", i), now); err != nil {
+				t.Fatalf("SoftDelete %d: %v", i, err)
+			}
+		}
+		if c, err := s.TrashCount(); err != nil || c != 2 {
+			t.Fatalf("TrashCount=%d err=%v, want 2", c, err)
+		}
+		// Claiming one for purge removes it from the trash count
+		// (it is 'purging', not 'deleted') and ListPurging finds it.
+		if _, err := s.ClaimForPurge("c10-f0"); err != nil {
+			t.Fatalf("ClaimForPurge: %v", err)
+		}
+		if c, err := s.TrashCount(); err != nil || c != 1 {
+			t.Fatalf("TrashCount after claim=%d err=%v, want 1", c, err)
+		}
+		purging, err := s.ListPurging()
+		if err != nil || len(purging) != 1 || purging[0].ID != "c10-f0" {
+			t.Fatalf("ListPurging=%v err=%v, want [c10-f0]", purging, err)
+		}
+		if err := s.UnclaimPurge("c10-f0"); err != nil {
+			t.Fatalf("UnclaimPurge: %v", err)
+		}
+		if c, err := s.TrashCount(); err != nil || c != 2 {
+			t.Fatalf("TrashCount after unclaim=%d err=%v, want 2", c, err)
+		}
+		if purging, err := s.ListPurging(); err != nil || len(purging) != 0 {
+			t.Fatalf("ListPurging after unclaim=%v err=%v, want []", purging, err)
+		}
+		// TrashCandidates is capped at the batch limit: 205 expired
+		// files yield the oldest 200.
+		base := now - 8*24*3600
+		for i := 0; i < 205; i++ {
+			f := newFile(fmt.Sprintf("c10-x%d", i), "c10", 100, "completed", base, nil)
+			if err := s.CreateFile(f); err != nil {
+				t.Fatalf("CreateFile x%d: %v", i, err)
+			}
+			if err := s.SoftDelete(f.ID, base-int64(i)); err != nil {
+				t.Fatalf("SoftDelete x%d: %v", i, err)
+			}
+		}
+		cands, err := s.TrashCandidates(now - 7*24*3600)
+		if err != nil {
+			t.Fatalf("TrashCandidates: %v", err)
+		}
+		if len(cands) != 200 {
+			t.Fatalf("TrashCandidates=%d, want 200", len(cands))
+		}
+		seen := map[string]bool{}
+		for _, c := range cands {
+			seen[c.ID] = true
+		}
+		for i := 0; i < 5; i++ {
+			if seen[fmt.Sprintf("c10-x%d", i)] {
+				t.Fatalf("TrashCandidates includes c10-x%d, one of the 5 newest", i)
+			}
 		}
 	})
 

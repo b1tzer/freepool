@@ -311,9 +311,9 @@ cookie.
 | `GET /api/uploads/pending` · `POST /api/uploads/discard` | List unfinished uploads / drop an unfinished single upload |
 | `DELETE /api/files/<id>` | Soft-delete to trash (7 days); completed files only (409 otherwise) |
 | `POST /api/files/<id>/restore` | Restore from trash (re-parents to the root if its folder is gone) |
-| `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone |
-| `POST /api/files/purge-all` | Purge trashed files, per-file results; at most the 200 most recently deleted per call |
-| `POST /api/files/restore-all` | Restore trashed files; same 200-file limit; 409 with the conflict list unless `{"overwrite": true}` |
+| `POST /api/files/<id>/purge` | Permanently delete a trashed file: claim row → DELETE object → HEAD-verify 404 → delete row + audit, one transaction; 409 if not in trash, 409 `already_purged` if already gone; a row stranded in `purging` by a crash is reclaimed to trash at startup |
+| `POST /api/files/purge-all` | Purge trashed files, per-file results; at most the 200 most recently deleted per call; returns `remaining` + `has_more` |
+| `POST /api/files/restore-all` | Restore trashed files; same 200-file limit, returns `remaining` + `has_more`; 409 with the conflict list unless `{"overwrite": true}` |
 | `GET /api/audit?limit=100&action=` | Append-only audit log, newest first |
 | `POST /api/reconcile` | Expire stale intents; HEAD-check completed objects (missing reported only); report live files whose folder points at a missing row (`dangling_folders`); physically purge trash past the retention days; list orphan objects (reported only) |
 | `GET /auth/github` · `GET /auth/google` | Start OAuth login (redirect to the provider) |

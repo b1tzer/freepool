@@ -240,6 +240,11 @@ export interface RestoreAllResult {
   skipped?: Array<{ id: string; name: string; path: string; reason: string }>;
   failed?: Array<{ id: string; name: string; path: string; error: string }>;
   conflicts?: RestoreConflict[];
+  // Batch cap: each call restores at most 200 files. remaining
+  // is how many trashed files are still left, has_more whether
+  // another call is needed.
+  remaining?: number;
+  has_more?: boolean;
 }
 
 // checkConflicts asks the backend which of the given target paths
@@ -259,7 +264,7 @@ export function purgeFile(id: string): Promise<unknown> {
   return postJSON(`/api/files/${encodeURIComponent(id)}/purge`, {});
 }
 
-export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[] }> {
+export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[]; remaining?: number; has_more?: boolean }> {
   return postJSON("/api/files/purge-all", {});
 }
 

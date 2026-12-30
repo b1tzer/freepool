@@ -299,6 +299,11 @@ func main() {
 	// Sweep expired password sessions (v0.14.0); the API token and
 	// OAuth cookies are unaffected by restarts either way.
 	startPasswordSessionJanitor()
+	// A purge interrupted by a crash leaves its row in 'purging':
+	// invisible in every list and never re-driven. Reclaim those
+	// rows at startup, when no purge can be in flight — the next
+	// purge retries them (see reclaimStalePurging).
+	reclaimStalePurging()
 	// Sweep expired trash in the background (v0.14.6): the 7-day
 	// purge used to run only inside a manual POST /api/reconcile.
 	startTrashPurgeLoop()

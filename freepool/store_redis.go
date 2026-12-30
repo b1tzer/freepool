@@ -1482,7 +1482,7 @@ func (s *redisStore) ListBackendFiles(backend string) ([]FileRow, error) {
 func (s *redisStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 	ctx := context.Background()
 	ids, err := s.client.ZRangeByScore(ctx, redisPrefix+"files:trash",
-		&redis.ZRangeBy{Min: "0", Max: strconv.FormatInt(olderThan, 10)}).Result()
+		&redis.ZRangeBy{Min: "0", Max: strconv.FormatInt(olderThan, 10), Offset: 0, Count: trashBatchLimit}).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -1511,6 +1511,60 @@ func (s *redisStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 			ID: f.ID, Name: f.Name, Size: f.Size, Backend: f.Backend,
 			Bucket: f.Bucket, Key: f.ObjKey, DeletedAt: *f.DeletedAt,
 		})
+	}
+	return out, nil
+}
+
+func (s *redisStore) TrashCount() (int, error) {
+	ctx := context.Background()
+	// Count only rows whose status is 'deleted': a row claimed
+	// for purge stays in the trash set until FinishPurge removes
+	// it, so ZCARD alone would over-count it. The scan is fine
+	// here — TrashCount runs once per batch call, not per file.
+	ids, err := s.client.ZRange(ctx, redisPrefix+"files:trash", 0, -1).Result()
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.MapStringStringCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.HGetAll(ctx, fileKey(id))
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, cmd := range cmds {
+		m, err := cmd.Result()
+		if err != nil {
+			return 0, err
+		}
+		if m["status"] == "deleted" {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// ListPurging returns every row in the 'purging' state: a purge
+// was claimed but neither finished nor rolled back, which only
+// happens when the process died (or panicked) mid-purge.
+func (s *redisStore) ListPurging() ([]FileRow, error) {
+	recs, err := s.allFileRecords()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileRow, 0)
+	for _, f := range recs {
+		if f.Status != "purging" {
+			continue
+		}
+		fr := f.FileRow
+		fr.SHA256 = ""
+		out = append(out, fr)
 	}
 	return out, nil
 }

@@ -32,6 +32,13 @@ var ErrConflict = errors.New("freepool: name conflict")
 // restoring a file that is not in trash). Handlers map it to 409.
 var ErrWrongState = errors.New("freepool: wrong state for this operation")
 
+// trashBatchLimit is the most files any one trash batch call
+// processes: purge-all, restore-all and the background sweep each
+// handle at most this many per call (the SQL TrashCandidates query
+// hard-codes the same LIMIT 200). A larger trash drains over
+// repeated calls / sweeps instead of one unbounded run.
+const trashBatchLimit = 200
+
 // Folder is one metadata-only folder row. Folders live ONLY in the
 // metadata store — never as real directories/objects on a backend.
 // A file's storage key is independent of its folder (see ObjKey in
@@ -339,7 +346,21 @@ type Store interface {
 	// failed backend delete), so the file stays in trash and the
 	// purge can be retried.
 	UnclaimPurge(id string) error
+	// TrashCandidates returns trash entries whose deleted_at is
+	// older than olderThan, oldest first, at most trashBatchLimit
+	// of them. The background sweep re-runs hourly, so a larger
+	// expired trash drains over successive sweeps.
 	TrashCandidates(olderThan int64) ([]TrashEntry, error)
+	// TrashCount returns how many files are in trash (status
+	// deleted). Batch endpoints (purge-all, restore-all) use it
+	// to report how many files a capped batch left behind.
+	TrashCount() (int, error)
+	// ListPurging returns every row stuck in the 'purging' state.
+	// A row only sits there while a purge is in flight; one left
+	// behind means the process died mid-purge (see
+	// reclaimStalePurging). No cap: purging rows are transient
+	// and there should be none at rest.
+	ListPurging() ([]FileRow, error)
 	RecountUsage() error
 	// AppendAudit writes one audit entry (ID assigned by the
 	// store). ListAudit returns newest first, filtered by f;
