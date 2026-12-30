@@ -159,7 +159,7 @@ func resetSettingsCache(t *testing.T) {
 // setWriteStopFraction sets the cached write-stop fraction for a
 // test and restores the default when the test ends. Placement tests
 // that exercise the 85% cap use this instead of relying on the
-// default (which is 100%, i.e. no reserve).
+// default (which is 95%, i.e. a 5% reserve).
 func setWriteStopFraction(t *testing.T, f float64) {
 	t.Helper()
 	resetSettingsCache(t)

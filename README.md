@@ -47,7 +47,7 @@ the boring thing instead:
   effective free space that can still hold it, so small pools fill first
   and large pools stay available for files only they can hold.
 - **Configurable write-stop.** Writes stop at a set fraction of nominal
-  capacity (50–100%, default 100%, i.e. no reserve). Lower it to keep a
+  capacity (50–100%, default 95%, i.e. a 5% reserve). Lower it to keep a
   margin below a free tier. Files in trash are **not** counted as used
   today although they still occupy the backend, so actual usage can
   exceed the write-stop.
@@ -270,7 +270,7 @@ Three ways in, all accepted by every `/api/*` endpoint (except
 
 The **Settings tab** in the UI edits the OAuth switches, client IDs
 and secrets, the allowlist, the verify toggle, the write-stop
-fraction (0.5–1.0, default 1.0) and the trash retention (1–90 days,
+fraction (0.5–1.0, default 0.95) and the trash retention (1–90 days,
 default 7). Changes apply immediately, no restart. Client secrets
 are stored AES-256-GCM-encrypted and the API only ever returns
 `has_secret` + the last 4 characters; a blank secret field keeps the
@@ -511,8 +511,6 @@ behaviour.
   FreePool. Clients no longer need to reach a backend, so
   `public_endpoint` and bucket CORS rules stop mattering; the server
   carries all traffic (each transfer counts once in and once out).
-- **Write-stop default 95%.** Applies where no value has been saved;
-  saved values are kept.
 - **No fixed web upload limit.** The 5 GiB check goes away. A file is
   still stored whole on one backend, so the real limit is the free space
   of the largest backend and that provider's own object limit.

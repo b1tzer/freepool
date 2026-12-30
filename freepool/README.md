@@ -12,7 +12,7 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 
 - `main.go` — 配置（全走环境变量）、启动、路由
 - `sigv4.go` — SigV4 预签名和签名请求。注意里面写明的两个 U3 实测教训：预签名 SignedHeaders 只能是客户端实际会发的头（PUT 是 `content-type;host`，GET 是 `host`）；签名请求要发一个中性 User-Agent，Cloudflare 会拦 Python/Go 默认 UA（1010）。
-- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和停写线（默认 100%，可设 50%–100%）
+- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和停写线（默认 95%，可设 50%–100%）
 - `store_sql.go` — `Store` 的 SQL 实现：SQLite / MySQL / PostgreSQL（database/sql + 方言适配：占位符、`ord` 列、upsert）
 - `store_redis.go` — `Store` 的 Redis 实现：键设计、Lua 原子迁移、用量计数器 + 对账自愈
 - `handlers.go` — 全部 API
@@ -67,7 +67,7 @@ Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序
 | GitHub / Google 登录开关、Client ID、Client Secret | 关闭、空 | Client Secret 存之前用 AES-256-GCM 加密，API 只返回“已设置 + 末 4 位”，留空表示不改 |
 | 登录白名单 | `b1tzer` / `wk983843@gmail.com` | 逗号分隔；GitHub 用户名、Google 邮箱 |
 | 上传完成时 HEAD 核对 | 开 | 关掉后 `/api/complete` 不校验远端大小 |
-| 停写线（界面叫“保留空间”） | 100% | 0.5–1.0；回收站里的文件目前不计入已用空间；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
+| 停写线（界面叫“保留空间”） | 95% | 0.5–1.0；回收站里的文件目前不计入已用空间；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
 | 回收站保留天数 | 7 天 | 1–90；后台每小时清理一次，手动对账也会清理，到期的彻底删除 |
 
 环境变量只负责**播种**：`FREEPOOL_GITHUB_CLIENT_ID` / `FREEPOOL_GITHUB_CLIENT_SECRET`、`FREEPOOL_GOOGLE_CLIENT_ID` / `FREEPOOL_GOOGLE_CLIENT_SECRET`、`FREEPOOL_ALLOWED_GITHUB_USERS` / `FREEPOOL_ALLOWED_GOOGLE_EMAILS`、`FREEPOOL_VERIFY`（播种 verify 开关），只有对应设置还是空的时候才写入，设置里一旦保存过，环境变量就不再覆盖。
@@ -143,7 +143,7 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## 计划中的改动（未实现，待确认）
 
-上传下载全部由服务器中转、停写线默认 95%、去掉网页 5 GiB 上限、覆盖的旧内容进回收站。概要见根 README 的 “Planned changes” 一节；本文其余部分描述的都是当前行为。
+上传下载全部由服务器中转、去掉网页 5 GiB 上限、覆盖的旧内容进回收站。概要见根 README 的 “Planned changes” 一节；本文其余部分描述的都是当前行为。
 
 ## 实测
 

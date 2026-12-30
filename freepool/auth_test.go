@@ -402,8 +402,8 @@ func TestSettingsAPIValidation(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("days \"soon\": %d, want 400", rec.Code)
 	}
-	if got := writeStopFraction(); got != 1.0 {
-		t.Fatalf("fraction changed by bad input: %v, want 1.0", got)
+	if got := writeStopFraction(); got != 0.95 {
+		t.Fatalf("fraction changed by bad input: %v, want 0.95", got)
 	}
 	// Bad allowlist entry.
 	rec = doRequest(t, handleSettings, "POST", "/api/settings",
