@@ -25,7 +25,7 @@
 //
 // All numbers come from the quota/backends APIs (effective_free
 // = write-stop capacity − used; the write-stop fraction is the
-// global 保留空间 setting, default 100%). No demo numbers anywhere.
+// global 保留空间 setting, default 95%). No demo numbers anywhere.
 import {
   ArrowRightLeft,
   Check,
@@ -173,7 +173,7 @@ export function StoragePage({
 }) {
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [jobs, setJobs] = useState<MigrationJob[]>([]);
-  const [stopPct, setStopPct] = useState(100);
+  const [stopPct, setStopPct] = useState(95);
   const [totalUsed, setTotalUsed] = useState(0);
   const [totalCap, setTotalCap] = useState(0);
   const [totalFree, setTotalFree] = useState(0);
@@ -201,7 +201,7 @@ export function StoragePage({
   // dialog opens ("" = not loaded yet); doAdd saves only when the
   // slider moved away from it. The setting stays global — there is
   // no per-device reserve.
-  const [addFracPct, setAddFracPct] = useState("100");
+  const [addFracPct, setAddFracPct] = useState("95");
   const [addFracBase, setAddFracBase] = useState("");
   const [addBucket, setAddBucket] = useState("freepool");
   const [addRegion, setAddRegion] = useState("auto");
@@ -252,7 +252,7 @@ export function StoragePage({
     setLoading(true);
     try {
       const [q] = await Promise.all([fetchQuota(), loadBackends(), loadJobs()]);
-      setStopPct(Math.round((q.write_stop_fraction ?? 1.0) * 100));
+      setStopPct(Math.round((q.write_stop_fraction ?? 0.95) * 100));
       setTotalCap((q.backends || []).reduce((s, b) => s + b.capacity_bytes, 0));
       setTotalUsed((q.backends || []).reduce((s, b) => s + b.used_bytes, 0));
       setTotalFree((q.backends || []).reduce((s, b) => s + b.effective_free_bytes, 0));
@@ -332,7 +332,7 @@ export function StoragePage({
     setTestResult(null);
     setTestNote("");
     setTestBusy(false);
-    setAddFracPct("100");
+    setAddFracPct("95");
     setAddFracBase("");
   };
 
@@ -347,7 +347,7 @@ export function StoragePage({
 
   // Pre-fill the 保留空间 slider with the current global
   // write-stop fraction whenever the add dialog opens. If the load
-  // fails the slider stays at the 100% default and doAdd skips
+  // fails the slider stays at the 95% default and doAdd skips
   // saving the fraction (addFracBase stays "").
   useEffect(() => {
     if (!addOpen) return;
@@ -360,7 +360,7 @@ export function StoragePage({
         setAddFracBase(pct);
       })
       .catch(() => {
-        // Keep the 100% default; the Settings page is the fallback.
+        // Keep the 95% default; the Settings page is the fallback.
       });
     return () => {
       cancelled = true;

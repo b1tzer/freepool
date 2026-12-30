@@ -12,7 +12,7 @@ Python 原型 `../freepool.py` 的 Go 重写，同接口、同数据库结构、
 
 - `main.go` — 配置（全走环境变量）、启动、路由
 - `sigv4.go` — SigV4 预签名和签名请求。注意里面写明的两个 U3 实测教训：预签名 SignedHeaders 只能是客户端实际会发的头（PUT 是 `content-type;host`，GET 是 `host`）；签名请求要发一个中性 User-Agent，Cloudflare 会拦 Python/Go 默认 UA（1010）。
-- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和停写线（默认 100%，可设 50%–100%）
+- `store.go` — `Store` 接口（元数据读写）+ 共享的 best-fit 选盘和停写线（默认 95%，可设 50%–100%）
 - `store_sql.go` — `Store` 的 SQL 实现：SQLite / MySQL / PostgreSQL（database/sql + 方言适配：占位符、`ord` 列、upsert）
 - `store_redis.go` — `Store` 的 Redis 实现：键设计、Lua 原子迁移、用量计数器 + 对账自愈
 - `handlers.go` — 全部 API
@@ -67,7 +67,7 @@ Redis 的键（前缀 `fp:`）：`fp:backend:<name>` hash、`fp:backends` 有序
 | GitHub / Google 登录开关、Client ID、Client Secret | 关闭、空 | Client Secret 存之前用 AES-256-GCM 加密，API 只返回“已设置 + 末 4 位”，留空表示不改 |
 | 登录白名单 | `b1tzer` / `wk983843@gmail.com` | 逗号分隔；GitHub 用户名、Google 邮箱 |
 | 上传完成时 HEAD 核对 | 开 | 关掉后 `/api/complete` 不校验远端大小 |
-| 停写线（界面叫“保留空间”） | 100% | 0.5–1.0；回收站里的文件目前不计入已用空间；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
+| 停写线（界面叫“保留空间”） | 95% | 0.5–1.0；回收站里的文件目前不计入已用空间；`/api/quota` 返回的 `write_stop_fraction` 和界面红线都跟着变 |
 | 回收站保留天数 | 7 天 | 1–90；后台每小时清理一次，手动对账也会清理，到期的彻底删除 |
 
 环境变量只负责**播种**：`FREEPOOL_GITHUB_CLIENT_ID` / `FREEPOOL_GITHUB_CLIENT_SECRET`、`FREEPOOL_GOOGLE_CLIENT_ID` / `FREEPOOL_GOOGLE_CLIENT_SECRET`、`FREEPOOL_ALLOWED_GITHUB_USERS` / `FREEPOOL_ALLOWED_GOOGLE_EMAILS`、`FREEPOOL_VERIFY`（播种 verify 开关），只有对应设置还是空的时候才写入，设置里一旦保存过，环境变量就不再覆盖。
@@ -112,7 +112,7 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## API
 
-和 Python 版一致：`GET /api/health`、`GET /api/quota`（返回 `write_stop_fraction`，即当前停写线）、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?folder_id=<id>` 看一个文件夹并返回 `folders` 聚合 + 面包屑，`?prefix=目录/` 是旧版兼容）、`GET /api/folders`（子文件夹列表，`?tree=1` 返回整棵树）、`POST /api/folders`（新建文件夹）、`POST /api/folders/<id>/rename`、`POST /api/folders/<id>/move`、`DELETE /api/folders/<id>`（递归进回收站）、`POST /api/files/<id>/move`（移动文件）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，`folder_id` 指定文件夹，或旧版名字带 `/` 自动建文件夹；对象 key 是扁平的文件 id）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`（文件夹已删时恢复到根目录）、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计）、`POST /api/files/purge-all`（清空回收站）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、孤儿对象只上报不自动删、活文件 folder_id 指向缺失文件夹时上报 `dangling_folders`；旧字段 `trash_ready_for_physical_delete` 已取消）。
+和 Python 版一致：`GET /api/health`、`GET /api/quota`（返回 `write_stop_fraction`，即当前停写线）、`GET /api/nodes`、`GET /api/files`（`?trash=1` 看回收站，`?folder_id=<id>` 看一个文件夹并返回 `folders` 聚合 + 面包屑，`?prefix=目录/` 是旧版兼容）、`GET /api/folders`（子文件夹列表，`?tree=1` 返回整棵树）、`POST /api/folders`（新建文件夹）、`POST /api/folders/<id>/rename`、`POST /api/folders/<id>/move`、`DELETE /api/folders/<id>`（递归进回收站）、`POST /api/files/<id>/move`（移动文件）、`GET /api/download?id=`（302 到预签名 GET）、`GET /api/download-url?id=`、`POST /api/upload-intent`（带 sha256 时去重，`folder_id` 指定文件夹，或旧版名字带 `/` 自动建文件夹；对象 key 是扁平的文件 id）、`POST /api/complete`（VERIFY=1 时 HEAD 核对大小；条件更新，并发完成幂等）、`POST /api/multipart/start`、`DELETE /api/files/<id>`（软删除，仅已完成文件）、`POST /api/files/<id>/restore`（文件夹已删时恢复到根目录）、`POST /api/files/<id>/purge`（彻底删除回收站文件：抢占 → 删对象 → HEAD 验 404 → 删行 + 审计；崩溃后残留的 purging 行在启动时回滚到回收站）、`POST /api/files/purge-all`（清空回收站，每次最多 200 个，返回 `remaining` + `has_more`）、`POST /api/files/restore-all`（全部恢复，每次最多 200 个，返回 `remaining` + `has_more`）、`GET /api/audit?limit=100&action=`（审计日志）、`POST /api/reconcile`（过期意图标记、HEAD 核对已完成对象、孤儿对象只上报不自动删、活文件 folder_id 指向缺失文件夹时上报 `dangling_folders`；旧字段 `trash_ready_for_physical_delete` 已取消）。
 
 登录与设置：`GET /auth/github`、`/auth/google`（跳提供方登录）、`GET /auth/github/callback`、`/auth/google/callback`（校验 state、换 token、取身份、过白名单、发 session cookie，失败返回中文错误页）、`POST /api/logout`（清 session cookie）、`GET /api/auth-config`（公开，只返回两个登录开关）、`GET /api/csrf`（取 CSRF token）、`GET /api/settings`（secret 只返回 `has_secret` + 末 4 位）、`POST /api/settings`（保存并校验；cookie 会话要带 `X-CSRF-Token`，Bearer 免 CSRF；secret 留空表示不改）。除 `/api/health` 和 `/api/auth-config` 外，所有 `/api/*` 都要 Bearer token 或有效的 session cookie。
 
@@ -143,7 +143,7 @@ FREEPOOL_TOKEN=<token> FREEPOOL_VERIFY=1 FREEPOOL_PORT=8080 \
 
 ## 计划中的改动（未实现，待确认）
 
-上传下载全部由服务器中转、停写线默认 95%、去掉网页 5 GiB 上限、覆盖的旧内容进回收站。概要见根 README 的 “Planned changes” 一节；本文其余部分描述的都是当前行为。
+上传下载全部由服务器中转、去掉网页 5 GiB 上限、覆盖的旧内容进回收站。概要见根 README 的 “Planned changes” 一节；本文其余部分描述的都是当前行为。
 
 ## 实测
 

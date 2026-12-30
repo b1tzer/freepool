@@ -240,6 +240,11 @@ export interface RestoreAllResult {
   skipped?: Array<{ id: string; name: string; path: string; reason: string }>;
   failed?: Array<{ id: string; name: string; path: string; error: string }>;
   conflicts?: RestoreConflict[];
+  // Batch cap: each call restores at most 200 files. remaining
+  // is how many trashed files are still left, has_more whether
+  // another call is needed.
+  remaining?: number;
+  has_more?: boolean;
 }
 
 // checkConflicts asks the backend which of the given target paths
@@ -259,7 +264,7 @@ export function purgeFile(id: string): Promise<unknown> {
   return postJSON(`/api/files/${encodeURIComponent(id)}/purge`, {});
 }
 
-export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[] }> {
+export function purgeAll(): Promise<{ purged?: unknown[]; failed?: unknown[]; remaining?: number; has_more?: boolean }> {
   return postJSON("/api/files/purge-all", {});
 }
 
@@ -529,6 +534,7 @@ export function uploadFile(
 export function uploadFileViaRelay(
   file: File,
   backend: string,
+  folderId: string,
   onProgress: (p: UploadProgress) => void,
   // v0.12.0: hands the queue an abort handle (see uploadFile).
   onAbortHandle?: (abort: () => void) => void,
@@ -536,7 +542,7 @@ export function uploadFileViaRelay(
   trackUploadStart();
   const p = new Promise<{ file_id: string; backend: string; name: string; size: number }>((resolve, reject) => {
     const ctype = file.type || "application/octet-stream";
-    const q = new URLSearchParams({ backend, name: file.name });
+    const q = new URLSearchParams({ backend, name: file.name, folder_id: folderId });
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/upload-relay?${q.toString()}`);
     xhr.setRequestHeader("Content-Type", ctype);
@@ -1105,7 +1111,7 @@ async function runQueuedUpload(entry: QueuedEntry): Promise<void> {
         { persist: true, emit: true },
       );
     } else if (kind === "relay") {
-      const r = await uploadFileViaRelay(entry.file, entry.backendPin!, onProgress, onAbortHandle);
+      const r = await uploadFileViaRelay(entry.file, entry.backendPin!, entry.folderId, onProgress, onAbortHandle);
       updateTask(
         entry.taskId,
         { status: "completed", pct: 100, loaded: entry.file.size, finishedAt: Math.floor(Date.now() / 1000), backend: r.backend },

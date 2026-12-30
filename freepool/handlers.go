@@ -1739,6 +1739,17 @@ func purgeOne(r *http.Request, endpoint string, id string) (fileRecord, error) {
 	if err != nil {
 		return zero, err
 	}
+	// A panic (not just an error return) would otherwise strand
+	// the row in 'purging': invisible in every list and never
+	// re-driven. Roll it back to trash first, then re-panic so
+	// net/http still logs it. UnclaimPurge is a no-op once the
+	// row is finished or gone, so this is safe at any point.
+	defer func() {
+		if rec := recover(); rec != nil {
+			store.UnclaimPurge(id)
+			panic(rec)
+		}
+	}()
 	fail := func(err error) (fileRecord, error) {
 		store.UnclaimPurge(id)
 		recordAuditReq(r, endpoint, AuditEntry{Action: "purge", FileID: id, Name: displayName(f.FileRow),
@@ -1849,6 +1860,34 @@ func purgeExpiredTrash() (purged, failed int) {
 	return purged, failed
 }
 
+// reclaimStalePurging rolls every row stuck in 'purging' back to
+// trash. A row only sits in 'purging' while a purge is in flight,
+// so one left behind means the process died (or panicked) between
+// ClaimForPurge and FinishPurge — the row was invisible in every
+// list, unclaimable by any API, and skipped by every cleanup pass.
+// This runs once at startup, when no purge can possibly be in
+// flight, so unclaiming is always safe; the next purge (manual or
+// the hourly sweep) retries the file, and the backend DELETE is
+// idempotent (a 404 counts as gone).
+func reclaimStalePurging() {
+	rows, err := store.ListPurging()
+	if err != nil {
+		log.Printf("reclaim purging rows: ListPurging: %v", err)
+		return
+	}
+	reclaimed := 0
+	for _, f := range rows {
+		if err := store.UnclaimPurge(f.ID); err != nil {
+			log.Printf("reclaim purging row %s: %v", f.ID, err)
+			continue
+		}
+		reclaimed++
+	}
+	if reclaimed > 0 {
+		log.Printf("reclaimed %d stale purging row(s) back to trash", reclaimed)
+	}
+}
+
 // trashPurgeInterval is the background trash sweep cadence.
 const trashPurgeInterval = time.Hour
 
@@ -1880,10 +1919,17 @@ func startTrashPurgeLoop() {
 
 // purgeAll purges every trashed file, one by one, and returns the
 // per-file outcome. Failures stay in trash.
-func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []purgeResult) {
+// purgeAll physically purges at most trashBatchLimit trashed
+// files per call and reports how many remain in trash, so the UI
+// can re-call until the trash is empty instead of one unbounded
+// run (each purgeOne does a backend DELETE plus HEAD verification).
+func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []purgeResult, remaining int) {
 	trash, err := store.ListFiles(true)
 	if err != nil {
-		return nil, []purgeResult{{Error: err.Error()}}
+		return nil, []purgeResult{{Error: err.Error()}}, 0
+	}
+	if len(trash) > trashBatchLimit {
+		trash = trash[:trashBatchLimit]
 	}
 	for _, f := range trash {
 		rec, err := purgeOne(r, endpoint, f.ID)
@@ -1899,7 +1945,19 @@ func purgeAll(r *http.Request, endpoint string) (purged []purgeResult, failed []
 	if failed == nil {
 		failed = []purgeResult{}
 	}
-	return purged, failed
+	return purged, failed, trashRemaining(len(failed))
+}
+
+// trashRemaining returns how many files are still in trash after a
+// capped batch call. On a count error it falls back to failed, the
+// files this batch definitely left behind.
+func trashRemaining(failed int) int {
+	if n, err := store.TrashCount(); err == nil {
+		return n
+	} else {
+		log.Printf("trashRemaining: TrashCount: %v", err)
+	}
+	return failed
 }
 
 // conflictExisting is the live file an overwrite prompt names:
@@ -1965,13 +2023,13 @@ type checkConflict struct {
 //     stays recoverable), then the trashed file is restored.
 //
 // Failures stay in trash. All four lists are non-nil.
-func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkipped, failed []purgeResult, conflicts []restoreConflict) {
+func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkipped, failed []purgeResult, conflicts []restoreConflict, remaining int) {
 	restored = []restoreResult{}
 	skipped = []restoreSkipped{}
 	failed = []purgeResult{}
 	trash, err := store.ListFiles(true)
 	if err != nil {
-		return restored, skipped, []purgeResult{{Error: err.Error()}}, nil
+		return restored, skipped, []purgeResult{{Error: err.Error()}}, nil, 0
 	}
 	// Newest first: the newest trashed copy of a path is the one
 	// that comes back (it was deleted last, so it is the latest
@@ -1986,6 +2044,12 @@ func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkip
 		}
 		return trash[i].ID > trash[j].ID
 	})
+	// Cap the batch before conflict detection, so the 200-file
+	// batch keeps its all-or-nothing conflict semantics and the
+	// remainder stays in trash for the next call.
+	if len(trash) > trashBatchLimit {
+		trash = trash[:trashBatchLimit]
+	}
 	// Resolve each item's target folder (dangling -> root) and
 	// detect live conflicts + intra-trash duplicates before
 	// restoring anything.
@@ -2027,7 +2091,7 @@ func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkip
 	if !overwrite && len(conflicts) > 0 {
 		// Nothing restored: the retry after the prompt sees the
 		// same trash.
-		return []restoreResult{}, []restoreSkipped{}, []purgeResult{}, conflicts
+		return []restoreResult{}, []restoreSkipped{}, []purgeResult{}, conflicts, trashRemaining(0)
 	}
 	now := time.Now().Unix()
 	for _, it := range items {
@@ -2052,7 +2116,7 @@ func restoreAll(overwrite bool) (restored []restoreResult, skipped []restoreSkip
 		}
 		restored = append(restored, restoreResult{ID: f.ID, Name: f.Name, Overwrote: overwrote})
 	}
-	return restored, skipped, failed, nil
+	return restored, skipped, failed, nil, trashRemaining(len(failed))
 }
 
 // handleReconcile now does real reconciliation work (serialized by
@@ -2593,12 +2657,12 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 	// outcomes. Serialized with reconcile by the same mutex.
 	if len(parts) == 1 && parts[0] == "purge-all" && r.Method == http.MethodPost {
 		reconcileMu.Lock()
-		purged, failed := purgeAll(r, restEndpoint(r))
+		purged, failed, remaining := purgeAll(r, restEndpoint(r))
 		reconcileMu.Unlock()
 		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "purge-all", Result: "ok",
-			Detail: fmt.Sprintf(`{"purged":%d,"failed":%d}`, len(purged), len(failed))})
+			Detail: fmt.Sprintf(`{"purged":%d,"failed":%d,"remaining":%d}`, len(purged), len(failed), remaining)})
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "purged": purged, "failed": failed})
+			"ok": true, "purged": purged, "failed": failed, "remaining": remaining, "has_more": remaining > 0})
 		return
 	}
 	// Restore the whole trash: every trashed file back to completed,
@@ -2615,15 +2679,15 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reconcileMu.Lock()
-		restored, skipped, failed, conflicts := restoreAll(overwrite)
+		restored, skipped, failed, conflicts, remaining := restoreAll(overwrite)
 		reconcileMu.Unlock()
 		if len(conflicts) > 0 {
 			recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore-all", Result: "failed",
 				Error:   "target already has a live file with this name",
-				Detail:  fmt.Sprintf(`{"conflicts":%d}`, len(conflicts))})
+				Detail:  fmt.Sprintf(`{"conflicts":%d,"remaining":%d}`, len(conflicts), remaining)})
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error":     "some files already exist at their target location",
-				"conflicts": conflicts})
+				"conflicts": conflicts, "remaining": remaining, "has_more": remaining > 0})
 			return
 		}
 		overwritten := 0
@@ -2633,9 +2697,9 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		recordAuditReq(r, restEndpoint(r), AuditEntry{Action: "restore-all", Result: "ok",
-			Detail: fmt.Sprintf(`{"restored":%d,"skipped":%d,"failed":%d,"overwritten":%d}`, len(restored), len(skipped), len(failed), overwritten)})
+			Detail: fmt.Sprintf(`{"restored":%d,"skipped":%d,"failed":%d,"overwritten":%d,"remaining":%d}`, len(restored), len(skipped), len(failed), overwritten, remaining)})
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "restored": restored, "skipped": skipped, "failed": failed})
+			"ok": true, "restored": restored, "skipped": skipped, "failed": failed, "remaining": remaining, "has_more": remaining > 0})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "purge" && r.Method == http.MethodPost {
@@ -2713,9 +2777,15 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		// A trashed file whose folder was deleted while it sat in
 		// trash comes back to the root: its folder_id would dangle
 		// otherwise (folders have no trash state of their own).
-		if f.FolderID != "" {
-			if _, err := store.GetFolder(f.FolderID); err != nil {
-				store.MoveFile(fid, "")
+		// Resolve the target folder first: the same-name check
+		// below must look at the folder the file will actually
+		// land in, not the deleted folder it came from — checking
+		// the stale folder id let a second live file with the
+		// same name appear in root.
+		target := f.FolderID
+		if target != "" {
+			if _, err := store.GetFolder(target); err != nil {
+				target = ""
 			}
 		}
 		// Restoring onto a live file at the same path would make
@@ -2725,7 +2795,7 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		// first, so the displaced version stays recoverable.
 		now := time.Now().Unix()
 		overwrote := ""
-		if live, err := store.LiveFileByPath(f.FolderID, f.Name); err == nil && live.ID != fid {
+		if live, err := store.LiveFileByPath(target, f.Name); err == nil && live.ID != fid {
 			if !overwrite {
 				writeJSON(w, http.StatusConflict, map[string]any{
 					"error": "target already has a live file with this name",
@@ -2743,6 +2813,9 @@ func handleFileByID(w http.ResponseWriter, r *http.Request) {
 		} else if err != nil && !errors.Is(err, ErrNotFound) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if target != f.FolderID {
+			store.MoveFile(fid, target)
 		}
 		if err := store.Restore(fid); err != nil {
 			if errors.Is(err, ErrWrongState) {

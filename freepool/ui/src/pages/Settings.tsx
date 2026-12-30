@@ -125,7 +125,7 @@ export function SettingsPage({
   const [allowGh, setAllowGh] = useState("");
   const [allowGg, setAllowGg] = useState("");
   const [verify, setVerify] = useState(true);
-  const [fracPct, setFracPct] = useState("100");
+  const [fracPct, setFracPct] = useState("95");
   const [trashDays, setTrashDays] = useState("7");
   const [davEnabled, setDavEnabled] = useState(false);
   const [davUsername, setDavUsername] = useState("");

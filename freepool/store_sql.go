@@ -1486,7 +1486,8 @@ func (s *sqlStore) CountAudit(f AuditFilter) (int, error) {
 func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 	rows, err := s.db.Query(s.dialect.q(
 		"SELECT id,name,size,backend,bucket,obj_key,deleted_at FROM files "+
-			"WHERE status='deleted' AND deleted_at IS NOT NULL AND deleted_at < ?"),
+			"WHERE status='deleted' AND deleted_at IS NOT NULL AND deleted_at < ? "+
+			"ORDER BY deleted_at ASC LIMIT 200"),
 		olderThan)
 	if err != nil {
 		return nil, err
@@ -1499,6 +1500,45 @@ func (s *sqlStore) TrashCandidates(olderThan int64) ([]TrashEntry, error) {
 			return nil, err
 		}
 		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) TrashCount() (int, error) {
+	var n int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM files WHERE status='deleted'").Scan(&n)
+	return n, err
+}
+
+// ListPurging returns every row in the 'purging' state: a purge
+// was claimed but neither finished nor rolled back, which only
+// happens when the process died (or panicked) mid-purge.
+func (s *sqlStore) ListPurging() ([]FileRow, error) {
+	rows, err := s.db.Query(
+		"SELECT "+fileListColumns+" "+
+			"FROM files WHERE status='purging' ORDER BY created_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FileRow
+	for rows.Next() {
+		var f FileRow
+		var deletedAt, updatedAt sql.NullInt64
+		if err := rows.Scan(&f.ID, &f.Name, &f.FolderID, &f.Size, &f.ContentType, &f.Backend,
+			&f.Bucket, &f.ObjKey, &f.Status, &f.Starred, &f.CreatedAt, &updatedAt, &f.Version, &deletedAt); err != nil {
+			return nil, err
+		}
+		if updatedAt.Valid {
+			f.UpdatedAt = updatedAt.Int64
+		} else {
+			f.UpdatedAt = f.CreatedAt
+		}
+		if deletedAt.Valid {
+			v := deletedAt.Int64
+			f.DeletedAt = &v
+		}
+		out = append(out, f)
 	}
 	return out, rows.Err()
 }

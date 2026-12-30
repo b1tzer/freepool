@@ -55,7 +55,7 @@ const (
 // Defaults: the values a fresh install behaves with before anything
 // is saved. The allowlist defaults are the owner's own accounts.
 const (
-	defaultWriteStopFraction  = 1.0
+	defaultWriteStopFraction  = 0.95
 	defaultTrashRetentionDays = 7
 	defaultAllowGitHub        = "b1tzer"
 	defaultAllowGoogle        = "wk983843@gmail.com"
