@@ -251,19 +251,10 @@ func (f *fakeS3) get(key string) ([]byte, bool) {
 // setupDavTest installs a SQLite store, one fake backend and DAV
 // settings (enabled, user dav / password secret) as the process
 // globals, and returns the store and the fake backend.
-// withSmallRelayThreshold lowers the download-relay threshold to
-// 1 MiB for the duration of the test, so the 302 branch stays
-// reachable with small files (the production threshold is 100 MiB;
-// a >100 MiB test file would be wasteful). Restored by cleanup.
-func withSmallRelayThreshold(t *testing.T) {
-	t.Helper()
-	old := davRelayDownloadThreshold
-	davRelayDownloadThreshold = 1 << 20
-	t.Cleanup(func() { davRelayDownloadThreshold = old })
-}
-
 func setupDavTest(t *testing.T) (Store, *fakeS3) {
 	t.Helper()
+	// Intents mint relay tickets, which need the master key.
+	testSecretKey(t)
 	s := testStore(t)
 	fake, srv := newFakeS3(t)
 	saveBackends(t, s, Backend{Name: "fake", Endpoint: srv.URL, Bucket: "b", Region: "auto", CapacityBytes: 100 << 20})
@@ -425,7 +416,6 @@ func TestDavIfParsing(t *testing.T) {
 }
 
 func TestDavRoundTrip(t *testing.T) {
-	withSmallRelayThreshold(t)
 	s, fake := setupDavTest(t)
 	_ = s
 	// MKCOL, twice: 201 then 405.
@@ -487,41 +477,26 @@ func TestDavRoundTrip(t *testing.T) {
 	if loc := rec.Header().Get("Location"); loc != "" {
 		t.Fatalf("small GET must not redirect, got Location %q", loc)
 	}
-	// Large GET redirects to the presigned URL; following it serves
-	// the bytes. (The threshold is lowered to 1 MiB for this test,
-	// so the 2 MiB file is above it; at the production 100 MiB
-	// threshold it would relay — see TestDavSmallGetRelays.)
+	// A large GET is relayed too (batch 2): every DAV download
+	// streams through FreePool, whatever the size — no 302, no
+	// presigned URL, so clients that reject any 3xx keep working.
 	big := strings.Repeat("x", 2<<20)
 	rec = davReq(t, "PUT", "/dav/docs/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("PUT big: got %d, want 201: %s", rec.Code, rec.Body.String())
 	}
 	rec = davReq(t, "GET", "/dav/docs/big.bin", "", nil)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("large GET: got %d, want 302", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("large GET: got %d, want 200 (relayed)", rec.Code)
 	}
-	// The redirect must advertise range support and never be cached:
-	// a CDN in front (Cloudflare) otherwise fetches the full object
-	// for a Range request, dropping Range and landing here as a plain
-	// GET -> 302 instead of the 206 the client asked for.
+	if rec.Body.String() != big {
+		t.Fatalf("large GET body length %d, want %d", rec.Body.Len(), len(big))
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("large GET must not redirect, got Location %q", loc)
+	}
 	if ar := rec.Header().Get("Accept-Ranges"); ar != "bytes" {
-		t.Fatalf("GET 302 Accept-Ranges %q, want \"bytes\"", ar)
-	}
-	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("GET 302 Cache-Control %q, want \"no-store\"", cc)
-	}
-	loc := rec.Header().Get("Location")
-	if !strings.HasPrefix(loc, "http://127.0.0.1:") && !strings.HasPrefix(loc, "http://[::1]:") {
-		t.Fatalf("GET Location %q should point at the fake backend", loc)
-	}
-	resp, err := http.Get(loc)
-	if err != nil {
-		t.Fatalf("following presigned GET: %v", err)
-	}
-	defer resp.Body.Close()
-	got, _ := io.ReadAll(resp.Body)
-	if string(got) != big {
-		t.Fatalf("presigned GET body length %d, want %d", len(got), len(big))
+		t.Fatalf("large GET Accept-Ranges %q, want \"bytes\"", ar)
 	}
 	// Range GET is relayed: 206 with the exact slice.
 	req := httptest.NewRequest("GET", "/dav/docs/hello.txt", nil)
@@ -890,11 +865,12 @@ func TestDavLargePutRelays(t *testing.T) {
 	}
 }
 
-// TestDavSmallGetRelays: a plain GET on a file under the relay
-// threshold is relayed (200 with the bytes, never a redirect) —
-// floccus sets fetch redirect:'manual' and treats ANY 3xx as E033,
-// so a 302 on download broke its sync the same way a 307 on upload
-// did. A GET above the threshold still 302s to the presigned URL.
+// TestDavSmallGetRelays: a plain GET on a file is relayed (200
+// with the bytes, never a redirect) — floccus sets fetch
+// redirect:'manual' and treats ANY 3xx as E033, so a 302 on
+// download broke its sync the same way a 307 on upload did.
+// Since batch 2 every DAV GET relays, whatever the size; the old
+// 100 MiB relay threshold (and its 302 branch) is gone.
 func TestDavSmallGetRelays(t *testing.T) {
 	s, fake := setupDavTest(t)
 	_ = s
@@ -916,8 +892,7 @@ func TestDavSmallGetRelays(t *testing.T) {
 	if cl := rec.Header().Get("Content-Length"); cl != "11" {
 		t.Fatalf("small GET Content-Length %q, want \"11\"", cl)
 	}
-	// A 2 MiB file is under the production 100 MiB threshold, so it
-	// relays too.
+	// A 2 MiB file relays too: there is no size split any more.
 	big := strings.Repeat("x", 2<<20)
 	rec = davReq(t, "PUT", "/dav/g/big.bin", big, map[string]string{"Content-Type": "application/octet-stream"})
 	if rec.Code != http.StatusCreated {
@@ -925,29 +900,21 @@ func TestDavSmallGetRelays(t *testing.T) {
 	}
 	rec = davReq(t, "GET", "/dav/g/big.bin", "", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("2 MiB GET: got %d, want 200 (relayed, under 100 MiB): %s", rec.Code, rec.Body.String())
+		t.Fatalf("2 MiB GET: got %d, want 200 (relayed): %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != big {
+		t.Fatalf("2 MiB GET body length %d, want %d", rec.Body.Len(), len(big))
 	}
 	if loc := rec.Header().Get("Location"); loc != "" {
 		t.Fatalf("2 MiB GET must not redirect, got Location %q", loc)
-	}
-	// With the threshold lowered to 1 MiB, the same file is above it
-	// and takes the presigned-URL redirect.
-	withSmallRelayThreshold(t)
-	rec = davReq(t, "GET", "/dav/g/big.bin", "", nil)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("large GET: got %d, want 302", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc == "" {
-		t.Fatal("large GET has no Location")
 	}
 	_ = fake
 }
 
 // TestDavLazyCompleteRestIntent: davLazyComplete still serves REST
-// intents whose client PUT to the presigned URL but never called
+// intents whose client PUT to the relay URL but never called
 // /complete — the upload becomes visible on next DAV access.
 func TestDavLazyCompleteRestIntent(t *testing.T) {
-	withSmallRelayThreshold(t)
 	s, fake := setupDavTest(t)
 	big := strings.Repeat("y", 1<<20)
 	intent, ierr := createUploadIntent(uploadIntentRequest{
@@ -956,17 +923,9 @@ func TestDavLazyCompleteRestIntent(t *testing.T) {
 	if ierr != nil {
 		t.Fatalf("createUploadIntent: %v", ierr)
 	}
-	// The REST client PUTs the bytes directly, then never completes.
-	putReq, _ := http.NewRequest("PUT", intent.UploadURL, strings.NewReader(big))
-	putReq.Header.Set("Content-Type", "text/plain")
-	putResp, err := http.DefaultClient.Do(putReq)
-	if err != nil {
-		t.Fatalf("direct PUT to presigned URL: %v", err)
-	}
-	putResp.Body.Close()
-	if putResp.StatusCode != 200 {
-		t.Fatalf("direct PUT: got %d, want 200", putResp.StatusCode)
-	}
+	// The REST client PUTs the bytes through the relay, then never
+	// completes.
+	putRelayUpload(t, intent.UploadURL, big, "text/plain")
 	// The row is still initiated — nothing is live yet.
 	all, _ := s.ListAllFiles()
 	for _, f := range all {
@@ -974,10 +933,17 @@ func TestDavLazyCompleteRestIntent(t *testing.T) {
 			t.Fatal("file completed before any DAV access, want initiated only")
 		}
 	}
-	// Next DAV access lazily completes it: GET redirects to download.
+	// Next DAV access lazily completes it and serves the bytes
+	// through the relay (200, no redirect).
 	rec := davReq(t, "GET", "/dav/lazy.txt", "", nil)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("GET after direct PUT: got %d, want 302 (lazy complete): %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after relay PUT: got %d, want 200 (lazy complete + relay): %s", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != big {
+		t.Fatalf("GET after lazy complete: body length %d, want %d", rec.Body.Len(), len(big))
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Fatalf("GET after lazy complete must not redirect, got Location %q", loc)
 	}
 	all, _ = s.ListAllFiles()
 	live := 0

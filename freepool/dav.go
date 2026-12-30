@@ -33,10 +33,8 @@
 //     (v0.6.3): browsers speak GET, not PROPFIND, so opening /dav/
 //     in a browser used to hit 405 "GET on a collection is not
 //     supported". Folder links open the sub-collection, file links
-//     download through the normal GET flow (302 to presigned URL,
-//     except files under 100 MiB, which are relayed — see
-//     davRelayDownloadThreshold — because floccus treats any 3xx
-//     as E033).
+//     download through the unified streaming relay (batch 2, all
+//     sizes — no 302, because floccus treats any 3xx as E033).
 //   - XML bodies are capped at 1 MiB and rejected when they
 //     contain <!DOCTYPE or <!ENTITY (XXE/entity-expansion guard;
 //     Go's encoding/xml never fetches external entities either).
@@ -495,7 +493,7 @@ func davNewestCompletedFile(folderID, name string) (*fileRecord, error) {
 // completed: if no completed file exists at (folderID, name) but an
 // unexpired initiated row does, HEAD-check the backend object and
 // complete it in place. This covers REST API intents whose client
-// PUT to the presigned URL but never called /complete — the upload
+// PUT to the relay URL but never called /complete — the upload
 // becomes visible on next DAV access instead of being swept as an
 // expired intent. With row reuse (v0.14.6) the initiated row IS the
 // live row, so there is normally no older completed file; the
@@ -1256,20 +1254,13 @@ func davHandlePropfind(w http.ResponseWriter, r *http.Request, p davParsedPath, 
 // GET / HEAD
 // ---------------------------------------------------------------------------
 
-// davPresignedDownloadURL builds the presigned GET URL for a file,
-// exactly like /api/download: client-facing endpoint, DownloadExpires.
-func davPresignedDownloadURL(f *fileRecord) (string, error) {
-	b, err := store.BackendByName(f.Backend)
-	if err != nil {
-		return "", err
-	}
-	ak, sk := backendCreds(f.Backend)
-	if ak == "" {
-		return "", fmt.Errorf("no credentials for %s", f.Backend)
-	}
-	return presignURL(ak, sk, "GET", b.clientEndpoint(), s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil), nil
-}
-
+// davHandleGet serves GET / HEAD on a DAV path. Files always
+// stream through FreePool now (batch 2): one unified relay with
+// Range support, whatever the size — the old size split (small
+// files relayed, large files 302ed to a presigned URL) is gone,
+// because some DAV clients treat any 3xx as an error and a
+// redirect drops the Range header. A collection still renders
+// its HTML listing; HEAD still answers from metadata.
 func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Settings, head bool) {
 	t, err := davResolve(p.segments, p.trailingSlash)
 	if err != nil {
@@ -1296,30 +1287,12 @@ func davHandleGet(w http.ResponseWriter, r *http.Request, p davParsedPath, st Se
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	if rng := r.Header.Get("Range"); rng != "" {
-		// A redirect would drop the Range header, so range GETs
-		// are relayed through FreePool instead.
-		davRelayRange(w, r, t, rng)
-		return
+	if derr := serveDownload(w, r, t.file, davGuessContentType(t.file.Name, t.file.ContentType), davEtag(t)); derr != nil {
+		if derr.contentRange != "" {
+			w.Header().Set("Content-Range", derr.contentRange)
+		}
+		davError(w, derr.code, derr.msg)
 	}
-	if t.file.Size < davRelayDownloadThreshold {
-		// Small downloads are relayed, not redirected: some DAV
-		// clients (notably floccus) treat any 3xx as an error.
-		davRelayFull(w, r, t)
-		return
-	}
-	url, err := davPresignedDownloadURL(t.file)
-	if err != nil {
-		davError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Advertise range support on the redirect itself: a CDN in front
-	// (Cloudflare) may otherwise fetch the full object for a Range
-	// request, dropping Range and landing here as a plain GET.
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Location", url)
-	w.Header().Set("Content-Length", "0")
-	w.WriteHeader(http.StatusFound)
 }
 
 // davHumanSize formats a byte count for the HTML listing.
@@ -1434,95 +1407,12 @@ func davParseRange(header string, size int64) (start, end int64, ok bool) {
 	return start, end, true
 }
 
-func davRelayRange(w http.ResponseWriter, r *http.Request, t *davTarget, rng string) {
-	size := t.file.Size
-	start, end, ok := davParseRange(rng, size)
-	if !ok {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
-		davError(w, http.StatusRequestedRangeNotSatisfiable, "invalid range")
-		return
-	}
-	b, err := store.BackendByName(t.file.Backend)
-	if err != nil {
-		davError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	ak, sk := backendCreds(t.file.Backend)
-	if ak == "" {
-		davError(w, http.StatusInternalServerError, "no credentials for "+t.file.Backend)
-		return
-	}
-	// The Range header is sent but NOT signed (extraHeaders): the
-	// signature covers host + x-amz-content-sha256 only, exactly
-	// like the presigned-URL rule for signed headers.
-	resp, err := signedRequestStream(r.Context(), ak, sk, "GET", b.Endpoint, s3URI(t.file.Bucket, t.file.ObjKey), "", b.Region,
-		map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", start, end)})
-	if err != nil {
-		davError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusPartialContent {
-		davError(w, http.StatusBadGateway, fmt.Sprintf("backend range GET returned %d", resp.StatusCode))
-		return
-	}
-	w.Header().Set("Content-Type", davGuessContentType(t.file.Name, t.file.ContentType))
-	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
-	w.Header().Set("ETag", davEtag(t))
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.WriteHeader(http.StatusPartialContent)
-	io.Copy(w, resp.Body)
-}
-
-// davRelayFull streams a whole small object through FreePool with a
-// 200, instead of 302ing to the presigned URL (see
-// davRelayDownloadThreshold). Used for plain GETs on small files.
-func davRelayFull(w http.ResponseWriter, r *http.Request, t *davTarget) {
-	size := t.file.Size
-	b, err := store.BackendByName(t.file.Backend)
-	if err != nil {
-		davError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	ak, sk := backendCreds(t.file.Backend)
-	if ak == "" {
-		davError(w, http.StatusInternalServerError, "no credentials for "+t.file.Backend)
-		return
-	}
-	resp, err := signedRequestStream(r.Context(), ak, sk, "GET", b.Endpoint, s3URI(t.file.Bucket, t.file.ObjKey), "", b.Region, nil)
-	if err != nil {
-		davError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		davError(w, http.StatusBadGateway, fmt.Sprintf("backend GET returned %d", resp.StatusCode))
-		return
-	}
-	w.Header().Set("Content-Type", davGuessContentType(t.file.Name, t.file.ContentType))
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	w.Header().Set("ETag", davEtag(t))
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.WriteHeader(http.StatusOK)
-	io.Copy(w, resp.Body)
-}
-
 // ---------------------------------------------------------------------------
 // PUT
 // ---------------------------------------------------------------------------
 
-// davRelayDownloadThreshold: a plain DAV GET on a file smaller than
-// this is relayed through FreePool instead of 302ing to the
-// presigned URL. Floccus sets fetch redirect:'manual' and treats ANY
-// 3xx as E033 (redirect detected), so a 302 on download breaks its
-// sync the same way a 307 on upload did (v0.9.1/v0.9.2). Files under
-// the threshold are cheap to proxy; larger downloads still take the
-// presigned URL, keeping big files fast and off the server. A var,
-// not a const, so tests can lower it to reach the 302 branch with
-// small files (see withSmallRelayThreshold in dav_test.go).
-var davRelayDownloadThreshold int64 = 100 << 20
-// are staged before the intent + backend PUT: <db-dir>/.dav-staging
+// davStagingDir returns the directory where DAV uploads are
+// staged before the intent + backend PUT: <db-dir>/.dav-staging
 // (inside the /data volume live). FREEPOOL_DAV_STAGING overrides it
 // (tests, and operators who want it elsewhere).
 func davStagingDir() string {

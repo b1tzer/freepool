@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -40,23 +39,18 @@ func setupOverwriteTest(t *testing.T) (Store, *fakeS3) {
 	return s, fake
 }
 
-// putIntentBytes PUTs body to the intent's presigned URL (the fake
-// backend ignores signatures) and completes the upload.
+// putIntentBytes PUTs body to the intent's relay upload_url (the
+// fake backend ignores signatures) and completes the upload.
+// The relay enforces the intent's Content-Type (the presigned URL
+// used to enforce it via its signature), so the PUT carries the
+// row's stored type. See putRelayUpload in relay_test.go.
 func putIntentBytes(t *testing.T, intent *uploadIntent, body string) {
 	t.Helper()
-	req, err := http.NewRequest("PUT", intent.UploadURL, strings.NewReader(body))
+	f, err := store.GetFile(intent.FileID)
 	if err != nil {
-		t.Fatalf("PUT request: %v", err)
+		t.Fatalf("GetFile %s: %v", intent.FileID, err)
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("PUT bytes: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("PUT bytes: status %d, want 200", resp.StatusCode)
-	}
+	putRelayUpload(t, intent.UploadURL, body, f.ContentType)
 	if _, ierr := completeUpload(nil, "", intent.FileID); ierr != nil {
 		t.Fatalf("complete: %v", ierr)
 	}

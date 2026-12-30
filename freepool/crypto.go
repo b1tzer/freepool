@@ -35,6 +35,7 @@ var (
 	masterKey     []byte
 	encryptKey    []byte // SHA256("freepool-encrypt-v1" || masterKey)
 	sessionKey    []byte // SHA256("freepool-session-v1" || masterKey)
+	ticketKey     []byte // SHA256("freepool-ticket-v1" || masterKey)
 	secretKeyPath string
 )
 
@@ -113,6 +114,7 @@ func initSecretKey() error {
 	}
 	encryptKey = deriveKey("freepool-encrypt-v1", masterKey)
 	sessionKey = deriveKey("freepool-session-v1", masterKey)
+	ticketKey = deriveKey("freepool-ticket-v1", masterKey)
 	return nil
 }
 

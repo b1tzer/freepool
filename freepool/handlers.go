@@ -667,11 +667,13 @@ func resolveUploadTarget(name, folderID string) (string, string, error) {
 	return fid, basename, nil
 }
 
-// returns the presigned GET URL as JSON instead of a 302. Browsers
-// cannot read a 302 Location from a fetch with an Authorization header
-// (and following it would carry the Bearer token to the backend,
-// which the backend rejects as a second auth method), so the UI opens
-// the returned URL with a plain navigation instead.
+// returns the relay download URL as JSON instead of a 302.
+// Browsers cannot read a 302 Location from a fetch with an
+// Authorization header (and following it would carry the Bearer
+// token to the backend, which the backend rejects as a second
+// auth method), so the UI opens the returned URL with a plain
+// navigation instead. The URL carries a short-lived download
+// ticket, so the new tab needs no login header.
 func handleDownloadURL(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || !requireAuth(w, r) {
 		return
@@ -682,18 +684,13 @@ func handleDownloadURL(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
-	b, err := store.BackendByName(f.Backend)
+	ticket, err := mintRelayTicket(ticketPurposeDownload, f.ID, "", 0, TicketDownloadTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ak, sk := backendCreds(f.Backend)
-	if ak == "" {
-		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
-		return
-	}
-	url := presignURL(ak, sk, "GET", b.clientEndpoint(), s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"url": url, "expires_in": DownloadExpires})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url": relayURL(r, relayDownloadPath, ticket), "expires_in": int(TicketDownloadTTL.Seconds())})
 }
 
 func handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -706,18 +703,15 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
-	b, err := store.BackendByName(f.Backend)
+	// 302 to the FreePool relay, not to the backend: the relay
+	// URL carries a short-lived download ticket, so the client
+	// that follows it needs no Authorization header.
+	ticket, err := mintRelayTicket(ticketPurposeDownload, f.ID, "", 0, TicketDownloadTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ak, sk := backendCreds(f.Backend)
-	if ak == "" {
-		writeErr(w, http.StatusInternalServerError, "no credentials for "+f.Backend)
-		return
-	}
-	url := presignURL(ak, sk, "GET", b.clientEndpoint(), s3URI(f.Bucket, f.ObjKey), b.Region, DownloadExpires, "", nil)
-	w.Header().Set("Location", url)
+	w.Header().Set("Location", relayURL(r, relayDownloadPath, ticket))
 	w.Header().Set("Content-Length", "0")
 	w.WriteHeader(http.StatusFound)
 }
@@ -729,8 +723,11 @@ func handleDownload(w http.ResponseWriter, r *http.Request) {
 // content on top. Some S3 buckets (Oracle) have no CORS rule either.
 // So the file bytes stream through FreePool to the pinned backend
 // instead — same intent -> PUT -> complete flow as the WebDAV relay,
-// same-origin for the browser. The global Files upload stays direct
-// (intent -> presigned PUT -> complete) and is unchanged.
+// same-origin for the browser. All uploads now relay through
+// FreePool (batch 2); this endpoint stays as the device-view
+// spelling (one POST with the bytes, auth header, no intent round
+// trip), while the global Files upload goes intent -> relay PUT ->
+// complete.
 func handleUploadRelay(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !requireAuth(w, r) {
 		return
@@ -846,11 +843,11 @@ type uploadIntentRequest struct {
 	SHA256         string
 	// BackendName pins the placement to one backend ("" = best-fit).
 	BackendName string
-	// ServerEndpoint signs the presigned URL with the backend's
-	// server-side Endpoint instead of the client-facing endpoint:
-	// for FreePool itself as the PUT client (WebDAV relay), which
-	// cannot reach a client-facing address like its own Tailscale
-	// IP from inside the container.
+	// ServerEndpoint is retained for callers that PUT through
+	// FreePool itself (WebDAV relay, upload-relay): it used to
+	// pick the endpoint the presigned URL pointed at. Relay URLs
+	// point at FreePool, so it no longer affects the URL; the
+	// server-side PUTs still use the server-side endpoint.
 	ServerEndpoint bool
 	// LeaseSeconds overrides the 15-min intent lease (0 = default).
 	// WebDAV relay uses the 2-h multipart lease so a slow large
@@ -918,7 +915,7 @@ func overwriteTarget(folderID, basename string, size int64) (*fileRecord, *Backe
 
 // createUploadIntent runs the shared single-PUT intent flow:
 // folder resolution, size checks, dedup (when SHA256 is given),
-// backend placement, presigned URL, the initiated row, audit.
+// backend placement, relay ticket, the initiated row, audit.
 // The whole call runs under uploadMu (see above): the live /
 // pending lookup and the row write must be one atomic decision,
 // or two concurrent uploads to the same path publish two rows.
@@ -958,7 +955,7 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 	if live, b, ierr := overwriteTarget(folderID, basename, req.Size); ierr != nil {
 		return nil, ierr
 	} else if live != nil {
-		ak, sk := backendCreds(b.Name)
+		ak, _ := backendCreds(b.Name)
 		if ak == "" {
 			return nil, &intentError{http.StatusInternalServerError, "no credentials for " + b.Name}
 		}
@@ -967,6 +964,13 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 			lease = req.LeaseSeconds
 		}
 		expires := now + lease
+		// The ticket lives exactly as long as the lease, and is
+		// minted before the row flips so a mint failure changes
+		// nothing.
+		ticket, terr := mintRelayTicket(ticketPurposeUpload, live.ID, "", 0, time.Duration(lease)*time.Second)
+		if terr != nil {
+			return nil, &intentError{http.StatusInternalServerError, terr.Error()}
+		}
 		if err := store.BeginOverwrite(live.ID, "initiated", req.Size, req.SHA256, req.ContentType, expires); err != nil {
 			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrWrongState) {
 				// Lost a race (deleted, or a concurrent overwrite
@@ -977,11 +981,7 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 				return nil, &intentError{http.StatusInternalServerError, err.Error()}
 			}
 		} else {
-			endpoint := b.clientEndpoint()
-			if req.ServerEndpoint {
-				endpoint = b.Endpoint
-			}
-			url := presignURL(ak, sk, "PUT", endpoint, s3URI(b.Bucket, live.ObjKey), b.Region, int(lease), req.ContentType, nil)
+			url := relayURL(req.R, relayUploadPath, ticket)
 			recordAuditReq(req.R, req.Endpoint, AuditEntry{Action: "upload-intent", FileID: live.ID, Name: displayName(FileRow{ID: live.ID, Name: basename, FolderID: folderID}),
 				Backend: b.Name, ObjKey: live.ObjKey, Result: "ok",
 				Detail: fmt.Sprintf(`{"size":%d,"overwrite":true,"old_size":%d}`, req.Size, live.Size)})
@@ -1017,7 +1017,7 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 			return nil, &intentError{507, fmt.Sprintf("no backend has room (%.0f%% write-stop)", writeStopFraction()*100)}
 		}
 	}
-	ak, sk := backendCreds(b.Name)
+	ak, _ := backendCreds(b.Name)
 	if ak == "" {
 		return nil, &intentError{http.StatusInternalServerError, "no credentials for " + b.Name}
 	}
@@ -1027,16 +1027,20 @@ func createUploadIntent(req uploadIntentRequest) (*uploadIntent, *intentError) {
 	// it, and the old single-PUT vs multipart key-encoding split
 	// (one %2F-encoded the name, the other used it raw) is gone.
 	key := fid
-	endpoint := b.clientEndpoint()
-	if req.ServerEndpoint {
-		endpoint = b.Endpoint
-	}
 	lease := int64(UploadExpires)
 	if req.LeaseSeconds > 0 {
 		lease = req.LeaseSeconds
 	}
-	url := presignURL(ak, sk, "PUT", endpoint, s3URI(b.Bucket, key), b.Region, int(lease), req.ContentType, nil)
 	expires := now + lease
+	// Relay URL with a ticket that lives exactly as long as the
+	// lease, minted before the row is created so a mint failure
+	// changes nothing. The client PUTs to FreePool, never to the
+	// backend directly.
+	ticket, terr := mintRelayTicket(ticketPurposeUpload, fid, "", 0, time.Duration(lease)*time.Second)
+	if terr != nil {
+		return nil, &intentError{http.StatusInternalServerError, terr.Error()}
+	}
+	url := relayURL(req.R, relayUploadPath, ticket)
 	if err := store.CreateFile(&fileRecord{FileRow: FileRow{
 		ID: fid, Name: basename, FolderID: folderID, Size: req.Size, SHA256: req.SHA256, ContentType: req.ContentType,
 		Backend: b.Name, Bucket: b.Bucket, ObjKey: key, Status: "initiated",
@@ -1294,17 +1298,29 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "could not parse UploadId from CreateMultipartUpload response")
 		return
 	}
+	// Relay part URLs: each part PUT goes through FreePool with a
+	// short-lived ticket bound to this file, UploadID and part
+	// number (15 min, like the per-part presigned URLs before).
+	// Direct part PUTs only work for backends with CORS, so the
+	// relay is the one code path for all backends.
 	urls := make([]string, 0, parts)
 	for i := int64(1); i <= parts; i++ {
-		urls = append(urls, presignURL(ak, sk, "PUT", b.clientEndpoint(), uri, b.Region, UploadExpires, ctype,
-			map[string]string{"partNumber": strconv.FormatInt(i, 10), "uploadId": result.UploadID}))
+		ticket, terr := mintRelayTicket(ticketPurposePart, fid, result.UploadID, int(i), TicketPartTTL)
+		if terr != nil {
+			writeErr(w, http.StatusInternalServerError, terr.Error())
+			return
+		}
+		urls = append(urls, relayURL(r, relayPartPath, ticket))
 	}
 	// Multipart rows get a much longer lease than single-PUT intents:
 	// a 9 GiB multipart takes ~17 min on these disks (~10 min uploading
 	// parts + ~7 min server-side concatenation), which already exceeds
 	// the 15-min intent lease — observed 2026-12-17, /api/complete then
-	// 410s even though the object exists. The per-part presigned URLs
-	// stay at 15 min; only the DB lease is longer.
+	// 410s even though the object exists. The per-part relay tickets
+	// stay at 15 min; only the DB lease is longer. A part PUT whose
+	// ticket expired just needs a fresh start call for new part
+	// URLs (same UploadID, same row) — or the POST
+	// /api/multipart/part relay, which takes the UploadID directly.
 	now := time.Now().Unix()
 	expires := now + MultipartLeaseSeconds
 	// The row write re-checks under uploadMu: the backend call
@@ -1369,7 +1385,7 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 		Detail: detail})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"file_id": fid, "upload_id": result.UploadID, "backend": b.Name, "part_urls": urls,
-		"howto": "PUT each part to its URL, collect ETags, then complete via the S3 CompleteMultipartUpload call (client-side; see MVP-DESIGN.md)"})
+		"howto": "PUT each part to its URL (ETag in the response header), then POST /api/multipart/complete with file_id, upload_id and the part ETags"})
 }
 
 // --- resumable multipart relay (v0.11.0) ---
@@ -1383,13 +1399,14 @@ func handleMultipartStart(w http.ResponseWriter, r *http.Request) {
 // backends (plain-http Tailscale endpoints) and Oracle (no CORS
 // rule) cannot take them from the browser, so every part goes
 // through the server — one code path for all backends, and resume
-// never depends on presigned-URL expiry.
+// never depends on ticket expiry (a fresh start call re-mints
+// part URLs for the same UploadID).
 //
 // The client holds the UploadID (returned by /api/multipart/start,
 // persisted in localStorage with the per-part ETags); the server
 // takes it from the request and never stores it. /api/multipart/
-// start is unchanged for API/CLI clients using its presigned
-// direct part URLs.
+// start returns relay part URLs (PUT with the ticket in the URL,
+// ETag in the response header) for API/CLI clients.
 
 // multipartPartRequest is the validated identity of one relayed part.
 type multipartPartRequest struct {

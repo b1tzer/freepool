@@ -2,13 +2,20 @@
 // aggregator middleware.
 //
 // It stores ONLY metadata and the file -> backend mapping, in a
-// pluggable store (see store.go; default SQLite). File bytes never
-// pass through this server:
+// pluggable store (see store.go; default SQLite). All file bytes
+// pass through this server (batch 2, upload/download relay):
 //
-//	client -> POST /api/upload-intent  (middleware picks backend, signs URL)
-//	client -> PUT <presigned URL>      (direct to R2 / B2 / U3 / Oracle)
+//	client -> POST /api/upload-intent  (middleware picks backend, mints a ticket)
+//	client -> PUT  /api/relay/upload?ticket=... (FreePool streams it to the backend)
 //	client -> POST /api/complete       (middleware HEAD-verifies, records it)
-//	client -> GET  /api/download?id=  (302 redirect to a presigned GET URL)
+//	client -> GET  /api/download?id=  (302 to /api/relay/download?ticket=...)
+//	client -> GET  /api/relay/download?ticket=... (FreePool streams it back)
+//
+// The ticket in the relay URL is the whole authorisation (see
+// tickets.go): no login header is needed, so a new browser tab
+// can download and the existing scripts work unchanged — they
+// just PUT/GET the returned URL. Cost: every transfer crosses
+// the server, counted once in and once out of its bandwidth.
 //
 // Business trade-offs (locked 2026-12-14, see ../MVP-DESIGN.md §2;
 // placement changed to best-fit on 2026-12-16, see store.go):
@@ -70,9 +77,8 @@ import (
 )
 
 const (
-	UploadExpires         = 900                    // 15 min presigned PUT = intent lease
+	UploadExpires         = 900                    // 15 min relay upload ticket = intent lease
 	MultipartLeaseSeconds = 7200                   // 2 h multipart lease (see below)
-	DownloadExpires       = 3600                   // 1 h presigned GET
 	MaxSinglePut          = 5 * 1024 * 1024 * 1024 // 5 GiB
 	// TrashRetentionSeconds is the default trash retention; the live
 	// value comes from settings (trash_retention_days, default 7).
@@ -270,6 +276,9 @@ func main() {
 	mux.HandleFunc("/api/folders/", handleFolderByID)
 	mux.HandleFunc("/api/download", handleDownload)
 	mux.HandleFunc("/api/download-url", handleDownloadURL)
+	mux.HandleFunc("/api/relay/upload", handleRelayUpload)
+	mux.HandleFunc("/api/relay/part", handleRelayPart)
+	mux.HandleFunc("/api/relay/download", handleRelayDownload)
 	mux.HandleFunc("/api/upload-intent", handleUploadIntent)
 	mux.HandleFunc("/api/upload-relay", handleUploadRelay)
 	mux.HandleFunc("/api/complete", handleComplete)
